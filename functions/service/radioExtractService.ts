@@ -857,7 +857,7 @@ const callGemini = async (
     }
     lastStatus = response.status;
     if (response.ok) return response.json();
-    if (response.status !== 429 && response.status < 500) break;
+    if (response.status < 500) break;
     await new Promise((resolve) => setTimeout(
       resolve,
       (attempt + 1) * 1000,

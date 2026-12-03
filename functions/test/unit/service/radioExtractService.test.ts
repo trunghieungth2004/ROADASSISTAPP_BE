@@ -787,6 +787,19 @@ describe("radioExtractService.extractRadio", () => {
     expect(result.incidents[0].type).toBe("ACCIDENT");
   });
 
+  it("does not retry a Gemini 429", async () => {
+    const fetchMock = jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 429,
+    } as never);
+    await expect(extractRadio({
+      source,
+      transcript: "Ngập nặng",
+      candidates,
+    })).rejects.toMatchObject({statusCode: 429});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects malformed Gemini JSON", async () => {
     jest.mocked(global.fetch).mockResolvedValue({
       ok: true,
