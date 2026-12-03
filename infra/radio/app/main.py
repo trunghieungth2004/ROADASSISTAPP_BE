@@ -179,8 +179,10 @@ def _today_health(incidents, timezone_name: str) -> dict:
     states = Counter(
         str(record.get("candidateState") or "?") for record in today
     )
+    engines = Counter(str(record.get("engine") or "?") for record in today)
     return {
         "incidents": len(today),
+        "engines": dict(engines),
         "accident": types.get("ACCIDENT", 0),
         "congestion": types.get("CONGESTION", 0),
         "flood": types.get("FLOOD", 0),

@@ -187,8 +187,15 @@ class ProviderBar(Static):
             cloudflare,
             "Cloudflare",
         )
+        today_engines = today.get("engines") or {}
         if int(cloudflare.get("success") or 0) > 0:
             cloudflare_text = cloudflare_text.replace("ok ", "fallback ")
+        elif int(today_engines.get("cloudflare") or 0) > 0:
+            cloudflare_text = (
+                f"Cloudflare fallback today "
+                f"{today_engines.get('cloudflare')}"
+            )
+            cloudflare_style = "bold green"
 
         calls = int(gemini.get("calls") or 0) + int(
             cloudflare.get("calls") or 0,
@@ -253,6 +260,7 @@ class ProviderScreen(ModalScreen[None]):
             f"  congestion  {today.get('congestion', 0)}",
             f"  flood       {today.get('flood', 0)}",
             f"  obstruction {today.get('obstruction', 0)}",
+            f"  engines     {today.get('engines') or {}}",
             "",
             "Esc / q close",
         ])
