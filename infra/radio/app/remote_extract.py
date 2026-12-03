@@ -442,7 +442,7 @@ class RemoteExtractor:
             "text": request["transcript"],
             "incidents": incidents,
             "matches": [item["name"] for item in candidates],
-            "engine": "gemini",
+            "engine": str(data.get("provider") or "gemini"),
             "decision": decision,
             "request": request,
             "shadow": gate.shadow,

@@ -99,6 +99,7 @@ describe("radioExtractService.extractRadio", () => {
         isTrafficIncident: true,
         reason: "test",
       },
+      provider: "gemini",
     });
     expect(mapTilerGeocoder.geocodeLocation).toHaveBeenCalledWith(
       "Cầu Sài Gòn",
@@ -785,6 +786,54 @@ describe("radioExtractService.extractRadio", () => {
     });
     expect(result.incidents).toHaveLength(1);
     expect(result.incidents[0].type).toBe("ACCIDENT");
+  });
+
+  it("falls back to Cloudflare when Gemini is rate limited", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      const fetchMock = jest.mocked(global.fetch)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+        } as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "fallback",
+                  type: "ACCIDENT",
+                  roadText: "Cầu Sài Gòn",
+                  locationText: "Cầu Sài Gòn",
+                  evidenceQuote: "Va chạm ở Cầu Sài Gòn",
+                  confidence: 0.95,
+                  cleared: false,
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript: "Va chạm ở Cầu Sài Gòn",
+        candidates,
+      });
+      expect(result.provider).toBe("cloudflare");
+      expect(result.incidents[0].confidence).toBeLessThanOrEqual(0.85);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
   });
 
   it("does not retry a Gemini 429", async () => {

@@ -1,4 +1,5 @@
 import {AppError, ValidationError} from "../utils/errors";
+import {callCloudflare, cloudflareConfig} from "./cloudflareExtract";
 import {insideHcmc} from "./hcmcBoundary";
 import {geocodeLocation} from "./mapTilerGeocoder";
 
@@ -869,6 +870,12 @@ const callGemini = async (
   throw new AppError(`Gemini request failed: ${lastStatus}`, 502);
 };
 
+const capFallbackConfidence = (incidents: Incident[]): Incident[] =>
+  incidents.map((incident) => ({
+    ...incident,
+    confidence: Math.min(incident.confidence, 0.85),
+  }));
+
 const extractRadio = async ({
   source,
   transcript,
@@ -880,31 +887,96 @@ const extractRadio = async ({
 }) => {
   const apiKey = process.env.GEMINI_API_KEY ?? "";
   const model = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
-  if (apiKey === "") {
-    throw new AppError("Gemini is not configured", 503);
-  }
+  const provider = (
+    process.env.RADIO_EXTRACT_PROVIDER ?? "gemini"
+  ).trim().toLowerCase();
+  const fallback = (
+    process.env.RADIO_EXTRACT_FALLBACK ?? ""
+  ).trim().toLowerCase();
+  const cloudflare = cloudflareConfig();
+  const fallbackEnabled = fallback === "cloudflare" ||
+    provider === "auto";
   const provided = candidates ?? [];
   if (provided.length > MAX_CANDIDATES) {
     throw new ValidationError("Invalid candidate count");
   }
   const limited = provided.slice(0, MAX_CANDIDATES);
-  const payload = await callGemini(
-    apiKey,
-    model,
-    promptFor(transcript, limited),
-  );
-  const text = modelText(payload);
-  const resolved = await resolveIncidents(
-    parseJson(text),
-    limited,
-    transcript,
-  );
-  return {
-    source,
-    transcript,
-    incidents: resolved.incidents,
-    decision: resolved.decision,
+
+  const runGemini = async () => {
+    if (apiKey === "") {
+      throw new AppError("Gemini is not configured", 503);
+    }
+    const payload = await callGemini(
+      apiKey,
+      model,
+      promptFor(transcript, limited),
+    );
+    const text = modelText(payload);
+    const resolved = await resolveIncidents(
+      parseJson(text),
+      limited,
+      transcript,
+    );
+    return {
+      source,
+      transcript,
+      incidents: resolved.incidents,
+      decision: resolved.decision,
+      provider: "gemini",
+    };
   };
+
+  const runCloudflare = async () => {
+    if (!cloudflare) {
+      throw new AppError("Cloudflare is not configured", 503);
+    }
+    const raw = await callCloudflare(
+      cloudflare,
+      transcript,
+      limited,
+    );
+    const resolved = await resolveIncidents(
+      raw,
+      limited,
+      transcript,
+    );
+    return {
+      source,
+      transcript,
+      incidents: capFallbackConfidence(resolved.incidents),
+      decision: resolved.decision,
+      provider: "cloudflare",
+    };
+  };
+
+  if (provider === "cloudflare") {
+    return runCloudflare();
+  }
+
+  if (apiKey === "") {
+    if (cloudflare && fallbackEnabled) {
+      return runCloudflare();
+    }
+    throw new AppError("Gemini is not configured", 503);
+  }
+
+  try {
+    return await runGemini();
+  } catch (error) {
+    if (
+      cloudflare &&
+      fallbackEnabled &&
+      error instanceof AppError &&
+      (error.statusCode === 429 || error.statusCode === 502)
+    ) {
+      try {
+        return await runCloudflare();
+      } catch {
+        throw error;
+      }
+    }
+    throw error;
+  }
 };
 
 export {

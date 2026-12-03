@@ -715,10 +715,16 @@ The radio container sends `source`, `transcript` and optional gazetteer
 candidates, including up to 100 sampled way centres and their spatial
 components per candidate. The backend endpoint:
 
-- owns `GEMINI_API_KEY` and `MAPTILER_KEY`; neither key reaches the radio
-  container;
+- owns `GEMINI_API_KEY`, `MAPTILER_KEY` and the optional Cloudflare token;
+  none of these keys reach the radio container;
 - asks Gemini for schema-constrained JSON with `isTrafficIncident`, `reason`,
   `evidenceQuote` and location anchors;
+- can fall back to Cloudflare Workers AI when Gemini returns 429/502. Set
+  `RADIO_EXTRACT_FALLBACK=cloudflare` and `CLOUDFLARE_ACCOUNT_ID`,
+  `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_MODEL`; the default fallback model is
+  `@cf/mistralai/mistral-small-3.1-24b-instruct`. Fallback incidents are
+  capped at confidence `0.85`, so they stay watch/candidate and cannot
+  auto-confirm. `RADIO_EXTRACT_PROVIDER=cloudflare` forces the fallback path;
 - rejects non-traffic transcripts such as history, health, ads and music;
   accepts congestion when it has a specific HCMC location and active wording;
 - verifies that `evidenceQuote` is a verbatim substring of the transcript;
