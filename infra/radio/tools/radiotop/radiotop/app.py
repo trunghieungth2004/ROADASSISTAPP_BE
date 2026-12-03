@@ -665,12 +665,14 @@ class RadiotopApp(App[None]):
         background: $surface;
     }
     #header {
-        height: 3;
+        height: auto;
+        min-height: 1;
         padding: 0 1;
         background: $panel;
     }
     #providers {
-        height: 2;
+        height: auto;
+        min-height: 2;
         padding: 0 1;
         background: $panel;
     }
