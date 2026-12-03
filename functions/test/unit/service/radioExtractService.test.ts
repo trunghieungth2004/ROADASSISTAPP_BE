@@ -261,6 +261,285 @@ describe("radioExtractService.extractRadio", () => {
     expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
   });
 
+  it("resolves a stretch between two named intersections", async () => {
+    const pointCandidates = [
+      {
+        name: "Lũy Bán Bích",
+        aliases: ["luy ban bich"],
+        lat: 10.783,
+        lng: 106.635,
+        kind: "road",
+        points: [
+          [10.7958, 106.6383],
+          [10.783, 106.635],
+          [10.7703, 106.6318],
+        ],
+      },
+      {
+        name: "Âu Cơ",
+        aliases: ["au co"],
+        lat: 10.7958,
+        lng: 106.6383,
+        kind: "road",
+        points: [[10.7958, 106.6383], [10.79, 106.64]],
+      },
+      {
+        name: "Hòa Bình",
+        aliases: ["hoa binh"],
+        lat: 10.7703,
+        lng: 106.6318,
+        kind: "road",
+        points: [[10.7703, 106.6318], [10.775, 106.632]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Lũy Bán Bích",
+        fromText: "Âu Cơ",
+        toText: "Hòa Bình",
+        locationText: "Lũy Bán Bích, Âu Cơ, Hòa Bình",
+        evidenceQuote: "xe đông và di chuyển rất chậm",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Trên Lũy Bán Bích từ giao lộ Âu Cơ đến giao lộ Hòa Bình " +
+        "xe đông và di chuyển rất chậm.",
+      candidates: pointCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Lũy Bán Bích",
+      locationPrecision: "segment",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7831, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.635, 2);
+    expect(result.incidents[0].segmentId).toBeDefined();
+  });
+
+  it("snaps a named crossing to the exact intersection", async () => {
+    const crossingCandidates = [
+      {
+        name: "Nguyễn Tất Thành",
+        aliases: ["nguyen tat thanh"],
+        lat: 10.7646,
+        lng: 106.7074,
+        kind: "road",
+        points: [
+          [10.7646, 106.7074],
+          [10.77, 106.71],
+          [10.78, 106.715],
+        ],
+      },
+      {
+        name: "Lê Văn Linh",
+        aliases: ["le van linh"],
+        lat: 10.7646,
+        lng: 106.7074,
+        kind: "road",
+        points: [[10.7646, 106.7074], [10.76, 106.70]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Nguyễn Tất Thành",
+        fromText: "Lê Văn Linh",
+        locationText: "Nguyễn Tất Thành, Lê Văn Linh",
+        evidenceQuote: "xe đông di chuyển chậm ở cả hai hướng",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Nguyễn Tất Thành đi qua Lê Văn Linh " +
+        "xe đông di chuyển chậm ở cả hai hướng.",
+      candidates: crossingCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Nguyễn Tất Thành",
+      locationPrecision: "intersection",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7646, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.7074, 2);
+  });
+
+  it("resolves a stretch when the second crossing is a landmark", async () => {
+    const pointCandidates = [
+      {
+        name: "Lũy Bán Bích",
+        aliases: ["luy ban bich"],
+        lat: 10.783,
+        lng: 106.635,
+        kind: "road",
+        points: [
+          [10.7958, 106.6383],
+          [10.783, 106.635],
+          [10.7703, 106.6318],
+        ],
+      },
+      {
+        name: "Âu Cơ",
+        aliases: ["au co"],
+        lat: 10.7958,
+        lng: 106.6383,
+        kind: "road",
+        points: [[10.7958, 106.6383], [10.79, 106.64]],
+      },
+      {
+        name: "Hòa Bình",
+        aliases: ["hoa binh"],
+        lat: 10.7703,
+        lng: 106.6318,
+        kind: "road",
+        points: [[10.7703, 106.6318], [10.775, 106.632]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Lũy Bán Bích",
+        fromText: "Âu Cơ",
+        landmarkText: "Hòa Bình",
+        locationText: "Lũy Bán Bích, Âu Cơ, Hòa Bình",
+        evidenceQuote: "xe đông và di chuyển rất chậm",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Trên Lũy Bán Bích từ giao lộ Âu Cơ đến giao lộ Hòa Bình " +
+        "xe đông và di chuyển rất chậm.",
+      candidates: pointCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Lũy Bán Bích",
+      locationPrecision: "segment",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7831, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.635, 2);
+  });
+
+  it("snaps a named crossing from the landmark field", async () => {
+    const crossingCandidates = [
+      {
+        name: "Nguyễn Tất Thành",
+        aliases: ["nguyen tat thanh"],
+        lat: 10.7646,
+        lng: 106.7074,
+        kind: "road",
+        points: [
+          [10.7646, 106.7074],
+          [10.77, 106.71],
+          [10.78, 106.715],
+        ],
+      },
+      {
+        name: "Lê Văn Linh",
+        aliases: ["le van linh"],
+        lat: 10.7646,
+        lng: 106.7074,
+        kind: "road",
+        points: [[10.7646, 106.7074], [10.76, 106.70]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Nguyễn Tất Thành",
+        landmarkText: "Lê Văn Linh",
+        locationText: "Nguyễn Tất Thành, Lê Văn Linh",
+        evidenceQuote: "xe đông di chuyển chậm ở cả hai hướng",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Nguyễn Tất Thành tại giao lộ với Lê Văn Linh " +
+        "xe đông di chuyển chậm ở cả hai hướng.",
+      candidates: crossingCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Nguyễn Tất Thành",
+      locationPrecision: "intersection",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7646, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.7074, 2);
+  });
+
+  it("ignores a non-road landmark for intersection snapping", async () => {
+    const candidates = [
+      {
+        name: "Lê Lợi",
+        aliases: ["le loi"],
+        lat: 10.773,
+        lng: 106.7,
+        kind: "road",
+        points: [[10.772, 106.699], [10.774, 106.701]],
+      },
+      {
+        name: "Chợ Bến Thành",
+        aliases: ["cho ben thanh"],
+        lat: 10.7725,
+        lng: 106.698,
+        kind: "landmark",
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Lê Lợi",
+        landmarkText: "Chợ Bến Thành",
+        locationText: "Lê Lợi, Chợ Bến Thành",
+        evidenceQuote: "xe đông và di chuyển rất chậm",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Lê Lợi gần Chợ Bến Thành xe đông và di chuyển rất chậm.",
+      candidates,
+    });
+    expect(
+      result.incidents.every(
+        (incident) => incident.locationPrecision === undefined,
+      ),
+    ).toBe(true);
+  });
+
+  it("instructs the model to fill both range endpoints", async () => {
+    jest.mocked(global.fetch).mockResolvedValue(
+      geminiResponse([]) as never,
+    );
+    await extractRadio({
+      source,
+      transcript: "Kẹt xe trên đường Lũy Bán Bích.",
+      candidates,
+    });
+    const init = jest.mocked(global.fetch).mock.calls[0][1] as {
+      body?: unknown;
+    };
+    const body = JSON.parse(String(init.body));
+    const prompt = body.contents[0].parts[0].text as string;
+    expect(prompt).toContain("Luôn điền cả hai");
+    expect(prompt).toContain("Lũy Bán Bích");
+  });
+
   it("treats a vehicle breakdown as obstruction", async () => {
     jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
       {
@@ -828,6 +1107,368 @@ describe("radioExtractService.extractRadio", () => {
       expect(result.provider).toBe("cloudflare");
       expect(result.incidents[0].confidence).toBeLessThanOrEqual(0.85);
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
+  });
+
+  it("drops a Cloudflare forecast that is not a current incident", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      jest.mocked(global.fetch)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+        } as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "forecast",
+                  type: "CONGESTION",
+                  severity: "MEDIUM",
+                  roadText: "Ngã Tư Công Nghệ",
+                  locationText: "Ngã Tư Công Nghệ",
+                  evidenceQuote:
+                    "ùn tắc sẽ còn tăng ở công viên công nghệ quốc tế",
+                  confidence: 0.85,
+                  cleared: false,
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript:
+          "Ùn tắc sẽ còn tăng ở công viên công nghệ quốc tế.",
+        candidates: [{
+          name: "Ngã Tư Công Nghệ",
+          aliases: ["nga tu cong nghe"],
+          lat: 10.8389551,
+          lng: 106.8114806,
+          kind: "road",
+          points: [
+            [10.8389551, 106.8114806],
+            [10.839, 106.8115],
+          ],
+        }],
+      });
+      expect(result.provider).toBe("cloudflare");
+      expect(result.incidents).toEqual([]);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
+  });
+
+  it("drops a junction label that is not in the transcript", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      jest.mocked(global.fetch)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+        } as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "congestion",
+                  type: "CONGESTION",
+                  severity: "MEDIUM",
+                  roadText: "Ngã Tư Công Nghệ",
+                  locationText: "Ngã Tư Công Nghệ",
+                  evidenceQuote: "xe đông và di chuyển rất chậm",
+                  confidence: 0.85,
+                  cleared: false,
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript: "Khu công nghệ xe đông và di chuyển rất chậm.",
+        candidates: [{
+          name: "Ngã Tư Công Nghệ",
+          aliases: ["nga tu cong nghe"],
+          lat: 10.8389551,
+          lng: 106.8114806,
+          kind: "road",
+          points: [
+            [10.8389551, 106.8114806],
+            [10.839, 106.8115],
+          ],
+        }],
+      });
+      expect(result.incidents).toEqual([]);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
+  });
+
+  it("derives range anchors from the transcript when the model omits them", async () => {
+    const pointCandidates = [
+      {
+        name: "Lũy Bán Bích",
+        aliases: ["luy ban bich"],
+        lat: 10.783,
+        lng: 106.635,
+        kind: "road",
+        points: [
+          [10.7958, 106.6383],
+          [10.783, 106.635],
+          [10.7703, 106.6318],
+        ],
+      },
+      {
+        name: "Âu Cơ",
+        aliases: ["au co"],
+        lat: 10.7958,
+        lng: 106.6383,
+        kind: "road",
+        points: [[10.7958, 106.6383], [10.79, 106.64]],
+      },
+      {
+        name: "Hòa Bình",
+        aliases: ["hoa binh"],
+        lat: 10.7703,
+        lng: 106.6318,
+        kind: "road",
+        points: [[10.7703, 106.6318], [10.775, 106.632]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Lũy Bán Bích",
+        locationText: "Lũy Bán Bích",
+        evidenceQuote: "xe đông và di chuyển rất chậm",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Trên Lũy Bán Bích từ giao lộ Âu Cơ đến giao lộ Hòa Bình " +
+        "xe đông và di chuyển rất chậm.",
+      candidates: pointCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Lũy Bán Bích",
+      locationPrecision: "segment",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7831, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.635, 2);
+  });
+
+  it("derives a single crossing from the transcript when the model omits it", async () => {
+    const crossingCandidates = [
+      {
+        name: "Nguyễn Tất Thành",
+        aliases: ["nguyen tat thanh"],
+        lat: 10.7646,
+        lng: 106.7074,
+        kind: "road",
+        points: [
+          [10.7646, 106.7074],
+          [10.77, 106.71],
+          [10.78, 106.715],
+        ],
+      },
+      {
+        name: "Lê Văn Linh",
+        aliases: ["le van linh"],
+        lat: 10.7646,
+        lng: 106.7074,
+        kind: "road",
+        points: [[10.7646, 106.7074], [10.76, 106.70]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Nguyễn Tất Thành",
+        locationText: "Nguyễn Tất Thành",
+        evidenceQuote: "xe đông di chuyển chậm ở cả hai hướng",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Nguyễn Tất Thành tại giao lộ với Lê Văn Linh " +
+        "xe đông di chuyển chậm ở cả hai hướng.",
+      candidates: crossingCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Nguyễn Tất Thành",
+      locationPrecision: "intersection",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7646, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.7074, 2);
+  });
+
+  it("tops up one explicit anchor from the transcript", async () => {
+    const pointCandidates = [
+      {
+        name: "Lũy Bán Bích",
+        aliases: ["luy ban bich"],
+        lat: 10.783,
+        lng: 106.635,
+        kind: "road",
+        points: [
+          [10.7958, 106.6383],
+          [10.783, 106.635],
+          [10.7703, 106.6318],
+        ],
+      },
+      {
+        name: "Âu Cơ",
+        aliases: ["au co"],
+        lat: 10.7958,
+        lng: 106.6383,
+        kind: "road",
+        points: [[10.7958, 106.6383], [10.79, 106.64]],
+      },
+      {
+        name: "Hòa Bình",
+        aliases: ["hoa binh"],
+        lat: 10.7703,
+        lng: 106.6318,
+        kind: "road",
+        points: [[10.7703, 106.6318], [10.775, 106.632]],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Lũy Bán Bích",
+        toText: "Hòa Bình",
+        locationText: "Lũy Bán Bích, Hòa Bình",
+        evidenceQuote: "xe đông và di chuyển rất chậm",
+        confidence: 0.85,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript:
+        "Trên Lũy Bán Bích từ giao lộ Âu Cơ đến giao lộ Hòa Bình " +
+        "xe đông và di chuyển rất chậm.",
+      candidates: pointCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Lũy Bán Bích",
+      locationPrecision: "segment",
+    }));
+    expect(result.incidents[0].lat).toBeCloseTo(10.7831, 2);
+    expect(result.incidents[0].lng).toBeCloseTo(106.635, 2);
+  });
+
+  it("resolves a Cloudflare range through the segment index", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      jest.mocked(global.fetch)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+        } as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "fallback",
+                  type: "CONGESTION",
+                  roadText: "Lũy Bán Bích",
+                  fromText: "Âu Cơ",
+                  toText: "Hòa Bình",
+                  locationText: "Lũy Bán Bích, Âu Cơ, Hòa Bình",
+                  evidenceQuote: "xe đông và di chuyển rất chậm",
+                  confidence: 0.95,
+                  cleared: false,
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript:
+          "Trên Lũy Bán Bích từ giao lộ Âu Cơ đến giao lộ Hòa Bình " +
+          "xe đông và di chuyển rất chậm.",
+        candidates: [{
+          name: "Lũy Bán Bích",
+          aliases: ["luy ban bich"],
+          lat: 10.783,
+          lng: 106.635,
+          kind: "road",
+          points: [
+            [10.7958, 106.6383],
+            [10.783, 106.635],
+            [10.7703, 106.6318],
+          ],
+        }, {
+          name: "Âu Cơ",
+          aliases: ["au co"],
+          lat: 10.7958,
+          lng: 106.6383,
+          kind: "road",
+          points: [[10.7958, 106.6383], [10.79, 106.64]],
+        }, {
+          name: "Hòa Bình",
+          aliases: ["hoa binh"],
+          lat: 10.7703,
+          lng: 106.6318,
+          kind: "road",
+          points: [[10.7703, 106.6318], [10.775, 106.632]],
+        }],
+      });
+      expect(result.provider).toBe("cloudflare");
+      expect(result.incidents[0]).toEqual(expect.objectContaining({
+        matchedLabel: "Lũy Bán Bích",
+        locationPrecision: "segment",
+      }));
+      expect(result.incidents[0].confidence).toBeLessThanOrEqual(0.85);
+      expect(result.incidents[0].lat).toBeCloseTo(10.7831, 2);
     } finally {
       delete process.env.RADIO_EXTRACT_FALLBACK;
       delete process.env.CLOUDFLARE_ACCOUNT_ID;

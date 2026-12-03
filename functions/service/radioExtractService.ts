@@ -2,6 +2,15 @@ import {AppError, ValidationError} from "../utils/errors";
 import {callCloudflare, cloudflareConfig} from "./cloudflareExtract";
 import {insideHcmc} from "./hcmcBoundary";
 import {geocodeLocation} from "./mapTilerGeocoder";
+import {
+  classifyType,
+  isForecastQuote,
+  labelSupported,
+} from "./radioIncidentRules";
+import {derivedAnchors} from "./radioAnchors";
+import {resolveIntersectionLocation} from "./radioLocation";
+import {normalise} from "./radioText";
+import {roadIndexFor} from "./segmentIndex";
 
 const GEMINI_URL =
   "https://generativelanguage.googleapis.com/v1beta/models";
@@ -93,6 +102,8 @@ type Incident = {
   quote?: string;
   matchedLabel?: string;
   kind?: string;
+  segmentId?: string;
+  locationPrecision?: string;
 };
 
 type Decision = {
@@ -143,15 +154,6 @@ const RESPONSE_SCHEMA = {
   },
   required: ["isTrafficIncident", "reason", "incidents"],
 };
-
-const normalise = (value: string): string =>
-  value
-    .toLowerCase()
-    .replace(/đ/g, "d")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
 
 const inHcmc = (lat: number, lng: number): boolean =>
   insideHcmc(lat, lng);
@@ -204,8 +206,14 @@ evidenceQuote, confidence, cleared.
 roadText là tên đường/cầu/hầm/ngã tư chính, không dùng tên phường/xã/quận.
 Nếu bản tin có cả tên đường và tên phường, chọn đường/cầu làm roadText
 và chỉ đưa phường vào locationText.
-fromText và toText là mốc 'từ/qua ... hướng về ...'.
-landmarkText là mốc cụ thể khác.
+fromText và toText là hai đầu của đoạn đường được nêu.
+Luôn điền cả hai khi bản tin nêu một đoạn giữa hai mốc:
+'từ A đến B', 'từ A tới B', 'từ A qua B', 'từ A hướng về B',
+'giữa A và B', 'đoạn A đến B', 'qua A đến B'.
+Chỉ điền một mốc khi bản tin chỉ nêu một mốc.
+Không đặt tên đường chính vào fromText/toText; chỉ đặt tên giao lộ,
+cầu, ngã tư hoặc mốc giao cắt. Bỏ tiền tố 'giao lộ', 'ngã tư', 'ngã ba'.
+landmarkText là mốc cụ thể khác không phải đầu/cuối đoạn.
 locationText là tên đầy đủ để geocode, gồm đường và các mốc nếu có.
 evidenceQuote phải là một đoạn nguyên văn trong bản tin, tối đa 300 ký tự.
 confidence từ 0.90 đến 0.99 khi rõ ràng; từ 0.70 đến 0.89 khi còn mơ hồ;
@@ -217,6 +225,13 @@ Ví dụ dương: 'Trên tuyến đường Trường Chinh, đoạn qua nút gia
 hướng về ngã tư An Sương đã xảy ra va chạm liên hoàn.'
 → ACCIDENT, roadText='Trường Chinh', fromText='Tây Thạnh',
 toText='An Sương', locationText='Trường Chinh, Tây Thạnh, An Sương'.
+Ví dụ dương: 'Trên Lũy Bán Bích từ giao lộ Âu Cơ đến giao lộ Hòa Bình
+đang kẹt xe kéo dài.'
+→ CONGESTION, roadText='Lũy Bán Bích', fromText='Âu Cơ',
+toText='Hòa Bình', locationText='Lũy Bán Bích, Âu Cơ, Hòa Bình'.
+Ví dụ dương: 'Nguyễn Tất Thành tại giao lộ với Lê Văn Linh đang ùn tắc.'
+→ CONGESTION, roadText='Nguyễn Tất Thành', landmarkText='Lê Văn Linh',
+locationText='Nguyễn Tất Thành, Lê Văn Linh'.
 Ví dụ âm: 'Trung đoàn hành quân qua suối, chặn đường rút của đối phương.'
 → false, vì là chương trình lịch sử.
 Ví dụ âm: 'Đôi mắt của bác tài thường phải làm việc với cường độ cao.'
@@ -486,6 +501,8 @@ type ResolvedLocation = {
   lng: number;
   label: string;
   kind?: string;
+  segmentId?: string;
+  locationPrecision?: string;
 };
 
 const safeGeocode = async (
@@ -596,9 +613,64 @@ const resolveByGeocode = async (
   };
 };
 
+const snapAnchor = (
+  road: Candidate,
+  anchor: Candidate,
+): {point: number[]; distance: number} | null => {
+  const anchored = anchoredPoint(road, [anchor]);
+  if (!anchored) return null;
+  if (anchored.anchorDistance > MAX_ANCHOR_DISTANCE_METERS) return null;
+  return {point: anchored.point, distance: anchored.anchorDistance};
+};
+
+const intersectionAnchorsFor = (
+  road: Candidate | undefined,
+  texts: {from: string; to: string; landmark: string},
+  index: Map<string, Candidate>,
+  transcript: string,
+  quote: string,
+): Candidate[] => {
+  const anchors: Candidate[] = [];
+  const seen = new Set<string>();
+  const add = (
+    candidate: Candidate | undefined,
+    roadLikeOnly: boolean,
+  ): void => {
+    if (!candidate) return;
+    if (road && candidate.name === road.name) return;
+    if (roadLikeOnly && roadIndexFor(candidate.name) === undefined) return;
+    const key = normalise(candidate.name);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    anchors.push(candidate);
+  };
+  add(findCandidate(texts.from, index), false);
+  add(findCandidate(texts.to, index), false);
+  if (anchors.length < 2) {
+    add(findCandidate(texts.landmark, index), true);
+  }
+  const known = new Set(anchors.map((anchor) => normalise(anchor.name)));
+  const derived = derivedAnchors(
+    road,
+    transcript,
+    quote,
+    [...new Set(index.values())],
+    known,
+  );
+  for (const candidate of derived) {
+    const key = normalise(candidate.name);
+    if (known.has(key)) continue;
+    known.add(key);
+    anchors.push(candidate);
+  }
+  return anchors;
+};
+
 const resolveLocation = async (
   row: Record<string, unknown>,
   index: Map<string, Candidate>,
+  transcript: string,
+  quote: string,
 ): Promise<ResolvedLocation | null> => {
   const roadText = textValue(row.roadText);
   const fromText = textValue(row.fromText);
@@ -612,6 +684,18 @@ const resolveLocation = async (
     roadCandidate = findSpecificCandidate(locationText, index) ??
       roadCandidate;
   }
+  const intersected = resolveIntersectionLocation(
+    roadCandidate,
+    intersectionAnchorsFor(
+      roadCandidate,
+      {from: fromText, to: toText, landmark: landmarkText},
+      index,
+      transcript,
+      quote,
+    ),
+    snapAnchor,
+  );
+  if (intersected) return intersected;
   const anchorCandidates: Candidate[] = [];
   const anchorNames = new Set<string>();
   for (const anchorText of anchorTexts) {
@@ -667,60 +751,12 @@ const resolveLocation = async (
   };
 };
 
-const COLLISION_TERMS = [
-  "va cham",
-  "va quet",
-  "tong vao",
-  "tong nhau",
-  "tong lien hoan",
-  "lat xe",
-  "tai nan",
-  "dung do",
-];
-const BREAKDOWN_TERMS = [
-  "gap su co",
-  "chet may",
-  "xe hong",
-  "bi hong",
-  "hu hong",
-  "chiet may",
-  "hong may",
-  "no may",
-  "gay can tro",
-  "can tro giao thong",
-];
-
-const containsTerm = (text: string, term: string): boolean =>
-  ` ${text} `.includes(` ${term} `);
-
-const classifyType = (
-  declared: string,
-  quoteText: string,
-  transcriptText: string,
-): string => {
-  if (declared !== "ACCIDENT") return declared;
-  const quoteCollision = COLLISION_TERMS.some(
-    (term) => containsTerm(quoteText, term),
-  );
-  if (quoteCollision) return declared;
-  const quoteBreakdown = BREAKDOWN_TERMS.some(
-    (term) => containsTerm(quoteText, term),
-  );
-  if (quoteBreakdown) return "OBSTRUCTION";
-  const transcriptCollision = COLLISION_TERMS.some(
-    (term) => containsTerm(transcriptText, term),
-  );
-  if (transcriptCollision) return declared;
-  const transcriptBreakdown = BREAKDOWN_TERMS.some(
-    (term) => containsTerm(transcriptText, term),
-  );
-  return transcriptBreakdown ? "OBSTRUCTION" : declared;
-};
-
 const parseIncident = async (
   row: Record<string, unknown>,
   transcriptText: string,
+  transcript: string,
   index: Map<string, Candidate>,
+  strict: boolean,
 ): Promise<Incident | null> => {
   const declaredType = String(row.type ?? "").toUpperCase();
   const confidence = Number(row.confidence);
@@ -729,12 +765,19 @@ const parseIncident = async (
   const quoteText = normalise(quote);
   if (!TYPES.has(declaredType) || !quoteText) return null;
   if (!transcriptText.includes(quoteText)) return null;
+  if (isForecastQuote(quoteText)) {
+    return null;
+  }
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
     return null;
   }
   const type = classifyType(declaredType, quoteText, transcriptText);
-  const resolved = await resolveLocation(row, index);
+  const resolved = await resolveLocation(row, index, transcript, quote);
   if (resolved === null || !inHcmc(resolved.lat, resolved.lng)) {
+    return null;
+  }
+  if (!labelSupported(resolved.label, resolved.kind, transcriptText) &&
+      strict) {
     return null;
   }
   const regional = [resolved.label, textValue(row.roadText)]
@@ -754,6 +797,10 @@ const parseIncident = async (
     quote,
     matchedLabel: resolved.label,
     kind: resolved.kind,
+    ...(resolved.segmentId !== undefined ?
+      {segmentId: resolved.segmentId} : {}),
+    ...(resolved.locationPrecision !== undefined ?
+      {locationPrecision: resolved.locationPrecision} : {}),
   };
 };
 
@@ -761,6 +808,7 @@ const resolveIncidents = async (
   raw: unknown,
   candidates: Candidate[],
   transcript: string,
+  strict = false,
 ): Promise<{incidents: Incident[]; decision: Decision}> => {
   if (typeof raw !== "object" || raw === null) {
     throw new AppError("Gemini returned an invalid incident list", 502);
@@ -789,7 +837,9 @@ const resolveIncidents = async (
     const incident = await parseIncident(
       item as Record<string, unknown>,
       transcriptText,
+      transcript,
       index,
+      strict,
     );
     if (incident === null) continue;
     const key = `${incident.type}:${normalise(incident.matchedLabel ?? "")}`;
@@ -939,6 +989,7 @@ const extractRadio = async ({
       raw,
       limited,
       transcript,
+      true,
     );
     return {
       source,

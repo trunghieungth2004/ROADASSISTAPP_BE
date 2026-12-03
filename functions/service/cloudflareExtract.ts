@@ -15,6 +15,9 @@ const SCHEMA = {
     },
     roadText: {type: ["string", "null"]},
     locationText: {type: ["string", "null"]},
+    fromText: {type: ["string", "null"]},
+    toText: {type: ["string", "null"]},
+    landmarkText: {type: ["string", "null"]},
     evidenceQuote: {type: ["string", "null"]},
     confidence: {type: "number", minimum: 0, maximum: 1},
     cleared: {type: "boolean"},
@@ -35,6 +38,10 @@ Chỉ true nếu có sự cố thực tế đang xảy ra tại TP.HCM với đ�
 Nếu bản tin có tai nạn/ngập/chắn đường, chọn đúng loại gốc, không chọn CONGESTION phụ.
 Nếu chỉ ùn tắc, chọn CONGESTION.
 roadText là tên đường/cầu/ngã tư chính, không dùng tên phường/quận.
+Nếu bản tin nêu đoạn giữa hai mốc ('từ A đến B', 'từ A hướng về B',
+'giữa A và B'), điền fromText và toText bằng hai mốc.
+Nếu chỉ nêu một mốc giao cắt, điền landmarkText.
+Không đặt tên đường chính vào fromText/toText.
 Nếu có danh sách ứng viên, chọn đúng một tên ứng viên
 làm roadText.
 locationText là roadText kèm mốc giao lộ/hướng đi nếu có.
@@ -167,6 +174,9 @@ const callCloudflare = async (
       type: parsed.type,
       roadText: parsed.roadText,
       locationText: parsed.locationText,
+      fromText: parsed.fromText,
+      toText: parsed.toText,
+      landmarkText: parsed.landmarkText,
       evidenceQuote: parsed.evidenceQuote,
       confidence: parsed.confidence,
       cleared: parsed.cleared === true,
