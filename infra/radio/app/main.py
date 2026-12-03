@@ -180,9 +180,13 @@ def _today_health(incidents, timezone_name: str) -> dict:
         str(record.get("candidateState") or "?") for record in today
     )
     engines = Counter(str(record.get("engine") or "?") for record in today)
+    precision = Counter(
+        str(record.get("locationPrecision") or "none") for record in today
+    )
     return {
         "incidents": len(today),
         "engines": dict(engines),
+        "precision": dict(precision),
         "accident": types.get("ACCIDENT", 0),
         "congestion": types.get("CONGESTION", 0),
         "flood": types.get("FLOOD", 0),
@@ -238,6 +242,19 @@ def health():
         "queue": app.state.worker.queue_stats(),
         "storage": app.state.worker.storage_stats(),
     }
+
+
+@app.get("/analytics/hotspots")
+def analytics_hotspots(days: int = 7):
+    from tools import hotspots as hotspot_report
+
+    settings = app.state.settings
+    window = max(1, min(int(days), 90))
+    return hotspot_report.build(
+        settings.data_dir,
+        window,
+        settings.timezone,
+    )
 
 
 def _check_control(secret: str | None) -> None:

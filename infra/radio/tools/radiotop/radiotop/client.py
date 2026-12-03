@@ -116,6 +116,14 @@ class RadioClient:
     def audit(self) -> dict:
         return self._request("GET", "/audit")
 
+    def hotspots(self, days: int = 7) -> dict:
+        return self._request(
+            "GET",
+            "/analytics/hotspots",
+            control=False,
+            params={"days": max(1, min(int(days), 90))},
+        )
+
     def set_source(self, source_id: str, enabled: bool) -> dict:
         return self._request(
             "PATCH",

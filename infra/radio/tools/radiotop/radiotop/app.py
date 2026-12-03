@@ -261,6 +261,7 @@ class ProviderScreen(ModalScreen[None]):
             f"  flood       {today.get('flood', 0)}",
             f"  obstruction {today.get('obstruction', 0)}",
             f"  engines     {today.get('engines') or {}}",
+            f"  precision   {today.get('precision') or {}}",
             "",
             "Esc / q close",
         ])
@@ -268,6 +269,62 @@ class ProviderScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         yield Static(self._body(), id="provider-dialog")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class HotspotScreen(ModalScreen[None]):
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close"),
+    ]
+
+    def __init__(self, report: dict):
+        super().__init__()
+        self.report = report
+
+    def _body(self) -> str:
+        totals = self.report.get("totals") or {}
+        rows = self.report.get("roads") or []
+        lines = [
+            (
+                f"HOTSPOTS  incidents {totals.get('incidents', 0)}  "
+                f"segments {totals.get('segments', 0)}  "
+                f"blackspots {totals.get('blackspots', 0)}  "
+                f"bottlenecks {totals.get('bottlenecks', 0)}"
+            ),
+            "",
+            (
+                f"{'road':34} {'inc':>4} {'acc':>4} {'con':>4} "
+                f"{'peak':>7} {'seg':>3} {'flag':>10}"
+            ),
+        ]
+        for item in rows[:40]:
+            flag = ""
+            if item.get("blackspot"):
+                flag += "BLACKSPOT"
+            if item.get("bottleneck"):
+                flag += " BOTTLENECK"
+            peak_hour = int(item.get("peakHour", -1) or -1)
+            peak = (
+                f"{peak_hour:02d}h {float(item.get('peakShare') or 0):.0%}"
+                if peak_hour >= 0 else "-"
+            )
+            lines.append(
+                f"{str(item.get('road') or '?')[:34]:34} "
+                f"{int(item.get('incidents') or 0):>4} "
+                f"{int(item.get('accident') or 0):>4} "
+                f"{int(item.get('congestion') or 0):>4} "
+                f"{peak:>7} "
+                f"{'Y' if item.get('segmentId') else '-':>3} "
+                f"{flag:>10}"
+            )
+        lines.extend(["", "Esc / q close"])
+        return "\n".join(lines)
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._body(), id="hotspot-dialog")
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -476,6 +533,7 @@ class HelpScreen(ModalScreen[None]):
             "p                    pause or resume publishing\n"
             "R                    restart selected source capture\n"
             "P                    provider status and today totals\n"
+            "H                    hotspot report\n"
             "i                    focus incidents\n"
             "e                    focus event log\n"
             "f                    filter incidents by source\n"
@@ -686,6 +744,14 @@ class RadiotopApp(App[None]):
         border: solid $accent;
         background: $surface;
     }
+    #hotspot-dialog {
+        width: 96;
+        height: auto;
+        max-height: 34;
+        padding: 1 2;
+        border: solid $accent;
+        background: $surface;
+    }
     #sources {
         height: 2fr;
         layout: horizontal;
@@ -750,6 +816,7 @@ class RadiotopApp(App[None]):
         Binding("p", "toggle_publish", "Pause"),
         Binding("R", "restart_source", "Restart"),
         Binding("P", "provider_details", "Providers"),
+        Binding("H", "hotspot_details", "Hotspots"),
         Binding("i", "focus_incidents", "Incidents"),
         Binding("e", "focus_events", "Events"),
         Binding("f", "cycle_source_filter", "Filter"),
@@ -1217,6 +1284,14 @@ class RadiotopApp(App[None]):
             self.health,
             self.tz_offset_hours,
         ))
+
+    def action_hotspot_details(self) -> None:
+        try:
+            report = self.client.hotspots(7)
+        except RadioError as error:
+            self.notify(f"hotspots: {error}", severity="error")
+            return
+        self.push_screen(HotspotScreen(report))
 
     def action_help(self) -> None:
         self.push_screen(HelpScreen())

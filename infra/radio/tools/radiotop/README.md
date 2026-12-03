@@ -33,6 +33,7 @@ space                enable or disable source
 p                    pause or resume publishing
 R                    restart source capture
 P                    provider status and today totals
+H                    hotspot report
 i                    focus confirmed incidents
 e                    focus event log
 f                    filter incidents by source

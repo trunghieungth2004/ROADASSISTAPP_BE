@@ -206,12 +206,20 @@ def aliases_for(tags: dict[str, str], name: str) -> set[str]:
             values.add(value)
     aliases = {normalise(value) for value in values if value}
     base = normalise(name)
-    for prefix in STRIP_PREFIXES:
-        if base.startswith(f"{prefix} "):
-            stripped = base[len(prefix) + 1:]
-            if stripped not in EXCLUDED_NAMES:
-                aliases.add(stripped)
-    return {alias for alias in aliases if len(alias) >= 4}
+    junction = any(
+        base.startswith(f"{prefix} ")
+        for prefix in ("nga ba", "nga tu", "nut giao", "giao lo")
+    )
+    if not junction:
+        for prefix in STRIP_PREFIXES:
+            if base.startswith(f"{prefix} "):
+                stripped = base[len(prefix) + 1:]
+                if stripped not in EXCLUDED_NAMES:
+                    aliases.add(stripped)
+    return {
+        alias for alias in aliases
+        if len(alias) >= 4 and (" " in alias or len(alias) >= 6)
+    }
 
 
 class GazetteerBuilder(osmium.SimpleHandler):

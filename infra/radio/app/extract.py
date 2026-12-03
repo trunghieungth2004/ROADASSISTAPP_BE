@@ -1,3 +1,4 @@
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -10,6 +11,7 @@ from .geocode import (
     haversine_meters,
     normalise,
 )
+from .segments import Segments
 
 
 def _phrases(*values: str) -> tuple[str, ...]:
@@ -663,10 +665,39 @@ def _ambiguous_road(
     )
 
 
+_SEGMENTS: Segments | None | bool = None
+
+
+def _segment_point(
+    primary: GazetteerMatch,
+    anchors: list[_Anchor],
+) -> tuple[float, float] | None:
+    global _SEGMENTS
+    if _SEGMENTS is None:
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "data",
+            "hcmc_segments.json",
+        )
+        _SEGMENTS = Segments(path) if os.path.exists(path) else False
+    if not _SEGMENTS:
+        return None
+    return _SEGMENTS.resolve(
+        primary.entry.name,
+        [
+            (anchor.match.entry.name, anchor.lat, anchor.lng)
+            for anchor in anchors
+        ],
+    )
+
+
 def _entry_point(
     primary: GazetteerMatch,
     anchors: list[_Anchor],
 ) -> tuple[float, float] | tuple[None, None]:
+    resolved = _segment_point(primary, anchors)
+    if resolved is not None:
+        return resolved
     if _ambiguous_road(primary, anchors):
         return None, None
     if len(primary.entry.points) <= 1 or not anchors:

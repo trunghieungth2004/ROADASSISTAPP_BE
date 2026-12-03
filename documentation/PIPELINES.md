@@ -627,6 +627,77 @@ the cross-check for ambiguous long roads and the fallback when no component
 is available. The OSM data is ODbL and the gazetteer should be rebuilt when
 the extract is refreshed.
 
+### Segment index
+
+The gazetteer gives each road a polyline, but an incident needs a point, not
+a whole street. `infra/radio/scripts/build_geo.sh` rebuilds the gazetteer,
+the segment index and the compact backend index in one pass:
+
+```bash
+cd infra/radio
+PYTHON_BIN=.venv-gazetteer/bin/python bash scripts/build_geo.sh
+```
+
+The individual steps are `build_gazetteer.py`, `build_segments.py` and
+`compact_segments.py`; the segment step writes `data/hcmc_segments.json` and
+the compact step writes `functions/service/segment_index.json`.
+
+The builder treats an OSM node shared by two or more named roads as an
+intersection, adds named `motorway_junction` and `junction` nodes, and splits
+each road at those nodes into segments. The current build has about 44,800
+intersections, 19,200 roads and 88,900 segments.
+
+The full artifact (`data/hcmc_segments.json`) keeps dense segment geometry
+for analytics. The compact artifact (`functions/service/segment_index.json`)
+is the backend lookup table: road keys, intersection coordinates and road
+indices, plus segment endpoints, midpoints and lengths. It is about 5 MB.
+
+The backend resolver uses the index before the polyline heuristics:
+
+- anchors come from `fromText`, `toText`, and a road-like `landmarkText`;
+- when two anchors snap to distinct intersections on the same road, the
+  incident point is the midpoint of that stretch and `locationPrecision`
+  is `segment`;
+- when only one anchor is named, the point is the exact intersection and
+  `locationPrecision` is `intersection`;
+- otherwise the existing component and MapTiler logic runs.
+
+The Gemini prompt asks for both `fromText` and `toText` on range phrases
+such as `từ A đến B`, `từ A hướng về B` and `giữa A và B`, and for
+`landmarkText` when only one crossing is named. A landmark is only used as
+a crossing anchor when it is a known road or junction in the segment index.
+
+If the model still omits every anchor, the resolver can derive up to two
+candidates from the transcript sentence around the quote. A derived anchor
+is used only when it is a road-like candidate and it shares a real crossing
+with the incident road; three or more matches are treated as ambiguous and
+the older component path runs instead.
+
+Each incident now persists `segmentId` and `locationPrecision` alongside
+`lat` and `lng`, so later aggregation can work at segment level instead of
+road level.
+
+### Hotspot report
+
+`infra/radio/tools/hotspots.py` aggregates incidents and transcript exposure
+into a descriptive hotspot report:
+
+```bash
+cd infra/radio
+python3 tools/hotspots.py --days 7 --limit 25
+python3 tools/hotspots.py --days 30 --output runtime/analytics/hotspots.json
+```
+
+For each road it reports incident count, type split, confirmed/watch counts,
+transcript mentions, the busiest local hour window and its share. A road is
+flagged `BLACKSPOT` when it has at least two accidents and `BOTTLENECK` when
+it has at least three congestion incidents with at least half of them in a
+two-hour window.
+
+This is a frequency report, not a prediction. It reflects what the two radio
+stations covered in the window; a road that was never mentioned is not proven
+clear. Use it as a prior and for validation, not as a routing guarantee.
+
 ### Extraction and Gemini
 
 Local rules remain the default and work offline:
@@ -725,6 +796,10 @@ components per candidate. The backend endpoint:
   `@cf/mistralai/mistral-small-3.1-24b-instruct`. Fallback incidents are
   capped at confidence `0.85`, so they stay watch/candidate and cannot
   auto-confirm. `RADIO_EXTRACT_PROVIDER=cloudflare` forces the fallback path;
+  the fallback schema also returns `fromText`, `toText` and `landmarkText`,
+  so it uses the same intersection and segment resolver;
+  `node scripts/cloudflareBenchmark.js --samples=20` replays transcripts
+  through the fallback and reports valid JSON and latency;
 - rejects non-traffic transcripts such as history, health, ads and music;
   accepts congestion when it has a specific HCMC location and active wording;
 - verifies that `evidenceQuote` is a verbatim substring of the transcript;
@@ -892,9 +967,9 @@ The publish endpoint and flag source fields are in place. Remaining work:
   classifier are not implemented yet.
 - The gazetteer is OSM-derived but still needs periodic rebuilds; name
   collisions across districts remain ambiguous without district context.
-- A long road without a cross-street or landmark anchor still falls back to
-  the road centroid, so the result is approximate and only the radius marks
-  the uncertainty.
+- A long road without any named cross-street or landmark still falls back to
+  the road component, so the result is approximate. A named anchor now snaps
+  to the exact intersection, and two anchors resolve to the segment midpoint.
 - The backend publish path and engine control panel are in place; radio
   candidate review, the flag source badge and the live radio monitor are
   still pending.
@@ -925,4 +1000,5 @@ The publish endpoint and flag source fields are in place. Remaining work:
 | `test/unit/service/pushService.test.ts` | Skipped when FCM off / unknown / non-pushable flag; suggested flags deliver; reporter excluded; live geometry re-match notifies only crossing routes; dead-token prune |
 | `test/integration/push.test.ts` | Register 201 + 5-token cap + dedupe; unregister true/false; deliver 403 without queue header; skipped with FCM off; `POST /routes` writes the `active_routes` doc |
 | `test/unit/service/radioService.test.ts` | Radio publish validation, dedupe, clearing and push enqueue |
+| `test/unit/service/radioExtractService.test.ts` | Gemini/Cloudflare routing, intersection and segment resolution, forecast and junction-label guards |
 | `test/unit/utils/valhalla.test.ts`, `test/unit/service/routing/corridor.test.ts` | Valhalla request shape, alternates, exclusion rings and corridor steering |

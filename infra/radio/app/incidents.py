@@ -419,6 +419,10 @@ class IncidentStore:
                             "matchedLabel": incident.get("matchedLabel"),
                             "lat": incident.get("lat"),
                             "lng": incident.get("lng"),
+                            "segmentId": incident.get("segmentId"),
+                            "locationPrecision": incident.get(
+                                "locationPrecision"
+                            ),
                             "confidence": incident.get("confidence"),
                             "cleared": bool(incident.get("cleared")),
                             "quote": incident.get("quote"),
@@ -490,6 +494,8 @@ class IncidentStore:
                     "matchedLabel": incident.get("matchedLabel"),
                     "lat": incident.get("lat"),
                     "lng": incident.get("lng"),
+                    "segmentId": incident.get("segmentId"),
+                    "locationPrecision": incident.get("locationPrecision"),
                     "confidence": incident.get("confidence"),
                     "cleared": bool(incident.get("cleared")),
                     "quote": incident.get("quote"),
