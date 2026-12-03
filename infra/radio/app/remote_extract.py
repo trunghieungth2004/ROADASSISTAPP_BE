@@ -31,10 +31,7 @@ def _post_with_retry(settings: Settings, body: dict[str, Any]):
                 raise
             time.sleep(1.5 * (attempt + 1))
             continue
-        if (
-            response.status_code == 429 or
-            response.status_code >= 500
-        ) and attempt + 1 < RETRY_ATTEMPTS:
+        if response.status_code >= 500 and attempt + 1 < RETRY_ATTEMPTS:
             time.sleep(1.5 * (attempt + 1))
             continue
         return response
@@ -56,6 +53,7 @@ class RemoteExtractor:
         self.gate = gate or TrafficGate(settings)
         self.store = store or TranscriptStore(settings)
         self.deduper = TranscriptDeduper(settings)
+        self._cooldown_until = 0.0
 
     def health(self) -> dict[str, Any]:
         return {
@@ -63,6 +61,10 @@ class RemoteExtractor:
             "configured": bool(
                 self.settings.radio_extract_url
                 and self.settings.radio_extract_secret
+            ),
+            "cooldownSeconds": max(
+                0,
+                int(self._cooldown_until - time.monotonic()),
             ),
             "gate": self.gate.health(),
             "dedupe": self.deduper.health(),
@@ -331,6 +333,30 @@ class RemoteExtractor:
                 False,
                 gate.score,
             )
+        if time.monotonic() < self._cooldown_until:
+            self.gate.record(False, gate.shadow)
+            cooldown_payload = {
+                **gate_payload,
+                "action": "skip",
+                "reason": "rate_limit_cooldown",
+            }
+            result = self._skipped(
+                "rate limit cooldown",
+                transcript,
+                candidates,
+                source,
+                gate.shadow,
+                gate.reason,
+            )
+            self._record(
+                source,
+                transcript,
+                candidates,
+                cooldown_payload,
+                result,
+                timing=timing,
+            )
+            return result
         body = {
             "source": source or {},
             "transcript": transcript,
@@ -361,6 +387,9 @@ class RemoteExtractor:
             return result
         if response.status_code == 429:
             LOGGER.warning("radio extract API rate limited")
+            cooldown = int(self.settings.radio_extract_cooldown_seconds)
+            if cooldown > 0:
+                self._cooldown_until = time.monotonic() + cooldown
             self.gate.record(True, gate.shadow)
             result = self._skipped(
                 "Gemini rate limited",
@@ -394,6 +423,7 @@ class RemoteExtractor:
                 f"radio extract API returned {response.status_code}: "
                 f"{response.text[:300]}"
             )
+        self._cooldown_until = 0.0
         payload = response.json()
         data = payload.get("data", payload)
         if not isinstance(data, dict):

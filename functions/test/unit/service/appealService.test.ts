@@ -37,6 +37,10 @@ jest.mock("../../../service/push/user", () => ({
   sendUserPush: jest.fn(async () => undefined),
 }));
 
+const recentRatingAt = new Date(
+  Date.now() - 24 * 60 * 60 * 1000,
+).toISOString();
+
 const rating = (patch: Record<string, unknown> = {}) => ({
   id: "rate1",
   targetId: "rider1",
@@ -46,8 +50,8 @@ const rating = (patch: Record<string, unknown> = {}) => ({
   score: 2,
   text: "Late",
   excluded: false,
-  createdAt: "2026-11-01T00:00:00.000Z",
-  updatedAt: "2026-11-01T00:00:00.000Z",
+  createdAt: recentRatingAt,
+  updatedAt: recentRatingAt,
   ...patch,
 });
 

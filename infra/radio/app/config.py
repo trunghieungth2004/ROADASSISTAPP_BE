@@ -92,6 +92,7 @@ class Settings:
     radio_extract_url: str
     radio_extract_secret: str
     radio_extract_timeout_seconds: int
+    radio_extract_cooldown_seconds: int
     dry_run: bool
     publish_enabled: bool
     gazetteer_path: str
@@ -237,6 +238,10 @@ def load_settings() -> Settings:
             or str(radio_config.get("apiSecret", ""))
         ).strip(),
         radio_extract_timeout_seconds=_int("RADIO_EXTRACT_TIMEOUT_SECONDS", 30),
+        radio_extract_cooldown_seconds=_int(
+            "RADIO_EXTRACT_COOLDOWN_SECONDS",
+            600,
+        ),
         dry_run=_bool("RADIO_DRY_RUN", True),
         publish_enabled=_bool("RADIO_PUBLISH_ENABLED", False),
         gazetteer_path=os.getenv(

@@ -13,10 +13,9 @@ from app.remote_extract import RemoteExtractor
 
 
 class FakeResponse:
-    status_code = 200
-
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200):
         self.payload = payload
+        self.status_code = status_code
 
     def json(self):
         return self.payload
@@ -76,6 +75,23 @@ class RemoteExtractorTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["candidates"], [])
         self.assertEqual(result["incidents"], [])
         self.assertFalse(result["decision"]["isTrafficIncident"])
+
+    @patch("app.remote_extract.httpx.post")
+    def test_rate_limit_starts_cooldown(self, post):
+        post.return_value = FakeResponse({}, status_code=429)
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        first = extractor.extract("Ngập nặng ở Cầu Sài Gòn")
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(
+            first["decision"]["reason"],
+            "Gemini rate limited",
+        )
+        second = extractor.extract("Ngập nặng ở Cầu Sài Gòn")
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(
+            second["decision"]["reason"],
+            "rate limit cooldown",
+        )
 
     @patch("app.remote_extract.httpx.post")
     def test_empty_transcript_skips_backend(self, post):

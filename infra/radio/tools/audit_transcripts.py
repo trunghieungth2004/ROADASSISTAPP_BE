@@ -243,6 +243,11 @@ def incident_summary(root: str) -> dict:
         load_settings(),
         data_dir=os.path.join(root, "runtime"),
         transcript_dir=os.path.join(root, "runtime", "transcripts"),
+        gazetteer_path=os.path.join(
+            root,
+            "data",
+            "hcmc_gazetteer.json",
+        ),
     )
     return IncidentStore(settings).since(0)["summary"]
 
