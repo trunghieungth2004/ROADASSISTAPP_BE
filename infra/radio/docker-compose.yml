@@ -1,0 +1,40 @@
+services:
+  radio:
+    image: roadassist-radio:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    dns:
+      - ${RADIO_DNS_PRIMARY:-192.168.50.1}
+      - ${RADIO_DNS_SECONDARY:-1.1.1.1}
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./runtime:/data
+      - ./models:/models
+      - ./config:/config:ro
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  valhalla:
+    profiles:
+      - routing
+    build:
+      context: ../valhalla
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8002:8002"
+    restart: unless-stopped
+    mem_limit: 4g

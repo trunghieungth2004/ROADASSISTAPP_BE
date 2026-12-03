@@ -14,9 +14,12 @@ Cloud Run deploy, smoke test) → push queues + IAM (`push:setup`, both
 queues; warn-and-continue) → storage bucket + rules
 (`scripts/lib/setup-storage.sh`: enable APIs, verify/create the default
 bucket, `firebase deploy --only storage`; warn-and-continue) →
-`firebase deploy --only functions` → `firebase deploy --only
-firestore:indexes` (warn-and-continue, so an index API failure cannot block
-the function deploy) → `db:init` (role/status seeds). The push step also
+`firebase deploy --only functions` → engine registrations (`engines`;
+replays `functions/.engine-registry/*.json`) → radio (`RADIO_DEPLOY_MODE`,
+off by default) → `firebase deploy --only firestore:indexes`
+(warn-and-continue, so
+an index API failure cannot block the function deploy) → `db:init` (role/status
+seeds). The push step also
 writes `PUSH_DELIVER_URL` / `DISPATCH_DELIVER_URL` into `functions/.env`
 when absent (never overwrites). Before the functions step it also syncs
 `functions/config/allowedOrigins.json` into `ALLOWED_ORIGINS` and validates
@@ -132,6 +135,88 @@ functions cannot reach `localhost`).
 Standalone run: `npm run valhalla:setup` from `functions/` (or
 `bash infra/valhalla/setup.sh` from the root).
 
+## Valhalla weekly data refresh (opt-in)
+
+The default engine image bakes the OSM tiles. A weekly data refresh avoids
+rebuilding the engine image:
+
+```bash
+VALHALLA_DATA_REFRESH=on bash infra/valhalla/setup.sh -cl
+```
+
+When `on`:
+
+- The engine uses `infra/valhalla/Dockerfile.engine` (no OSM/tiles).
+- `infra/valhalla/refresh.sh setup` creates a GCS bucket
+  (`<project>-valhalla-tiles` by default), a Cloud Run Job
+  `valhalla-tiles-refresh`, and a Cloud Scheduler job weekly at
+  `0 3 * * 0` Asia/Ho_Chi_Minh.
+- The job downloads the PBF, builds `tiles.tar` + `admins.sqlite`, and
+  uploads `tiles/current/{tiles.tar,admins.sqlite,manifest.json}` plus a
+  versioned copy.
+- The engine mounts the bucket at `/gcs` and its entrypoint restarts
+  `valhalla_service` when `manifest.json` changes. No engine image rebuild
+  and no Cloud Run revision update are required.
+- The initial tile build runs during setup, before the engine deploy.
+- Rollback: copy a previous `tiles/versions/<timestamp>/` pair back to
+  `tiles/current/`, or re-run the job.
+
+`setup.sh -cb` and `-ll` are not supported with data refresh yet; use
+`-cl`. `remove.sh` deletes the refresh job and scheduler; the bucket is kept
+for rollback.
+
+## Radio pipeline
+
+`infra/radio/` is a separate PhoWhisper stack with its own Docker image.
+`deploy:all` includes a `radio` step, but it is **off by default**:
+
+```bash
+RADIO_DEPLOY_MODE=off     # default; step skips
+RADIO_DEPLOY_MODE=ll      # build on the dev machine; host here or on the Pi
+RADIO_DEPLOY_MODE=lc      # reserved
+RADIO_DEPLOY_MODE=cc      # reserved
+```
+
+`--only radio` selects LL; the deploy script still uses the same gcloud auth
+gate as every other step. The interactive deploy menu asks for the radio mode
+when step 6 is selected. `LL` then prompts for the PhoWhisper model
+(`small`/`medium`/`large`) and the device (`here` or `pi`). It always builds
+the image on the dev machine, then runs it locally or transfers it over
+Tailscale SSH with `docker save | ssh docker load`. For the Pi, set:
+
+```bash
+RADIO_DEVICE=pi
+RADIO_SSH_TARGET=user@host.tailnet
+RADIO_REMOTE_DIR=~/roadassist-radio
+RADIO_MODEL=small
+```
+
+`LC` and `CC` are not implemented yet. Standalone:
+`npm run radio:setup --prefix functions`, or `bash infra/radio/setup.sh`
+from the root. The Gemini key lives in the git-crypt protected
+`functions/config/gemini.json`; the radio endpoint/secret lives in
+`infra/radio/config/radio.json`. Deploy functions first when using Gemini so
+`POST /radio/extract` is live, then set `RADIO_EXTRACTOR=gemini` and
+`RADIO_EXTRACT_URL` in the radio environment. See
+[PIPELINES.md](./PIPELINES.md#radio-hazard-pipeline) for the pipeline and
+gazetteer, and [RADIO.md](./RADIO.md) for Pi sizing and local test commands.
+
+## Engine registry and node agent
+
+`infra/valhalla/setup.sh` writes
+`functions/.engine-registry/routing-cloud.json`, then tries
+`POST /engines/register`. The `engines` deploy step replays any pending
+manifests after functions deploy; `--only engines` retries them alone.
+`ENGINE_REGISTRY_SECRET` comes from the git-crypt protected
+`functions/config/engineRegistrySecret.json`.
+
+The dev/Pi radio host runs `roadassist-node-agent.service` from
+`infra/node-agent/`. A new node starts `PENDING` and must be approved once in
+Admin → Engines. The agent handles start/stop/restart, pause/resume,
+diagnostics, log tails and test transcription through a fixed command
+whitelist. Install with `infra/node-agent/install.sh`; full details in
+[ENGINES.md](./ENGINES.md).
+
 ## Remove (engine only)
 
 ```bash
@@ -139,20 +224,32 @@ cd functions
 npm run valhalla:remove
 ```
 
-`infra/valhalla/remove.sh` removes the engine without touching functions,
-Firestore, or queues — idempotent, each step skipped when already gone:
+`infra/valhalla/remove.sh` removes the engine without touching Cloud
+Functions, queues or user data — idempotent, each step skipped when already
+gone:
 
 1. Removes the local `valhalla-local` container (dev mode) when present.
-2. Deletes the Cloud Run service `valhalla`.
-3. Deletes every `valhalla-vietnam:*` image in the Artifact Registry repo,
+2. Deletes the refresh scheduler and Cloud Run Job when present.
+3. Deletes the Cloud Run service `valhalla`.
+4. Deletes every `valhalla-vietnam:*` image in the Artifact Registry repo,
    keeping the (empty) repo so the next `setup.sh` skips the create step.
-4. Removes the `VALHALLA_URL=` line from `functions/.env` so nothing points at
+5. Removes the `VALHALLA_URL=` line from `functions/.env` so nothing points at
    the deleted engine.
+6. Removes any pending `functions/.engine-registry/routing-cloud.json`
+   manifest and deregisters the engine record through
+   `POST /engines/deregister`.
+7. Keeps the tiles bucket by default; `VALHALLA_TILES_PURGE=on` deletes it.
 
 The `artifactregistry` / `cloudbuild` / `run` APIs stay enabled (see
 Prerequisites); nothing else in the project is affected. There is no
 skip flag — removal only runs when invoked explicitly, never as part of
 `firebase deploy`.
+
+For a local radio host, `infra/radio/setup.sh -remove` stops the stack,
+removes the image and uninstalls the node agent. The agent removes its
+systemd unit, environment file and `/opt` directory, and deregisters the node
+and its engines. `RADIO_PURGE=on` also removes runtime, models, `.env` and
+`config/radio.json`; `REMOVE_USER=on` also removes the service user.
 
 ## After functions deploy
 

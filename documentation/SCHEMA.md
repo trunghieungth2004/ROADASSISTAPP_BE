@@ -139,7 +139,8 @@ Returns resolved non-TOW service lines for the vehicle, with provider, service d
 ### `POST /flags` — `createFlag`
 | Field | Type | |
 |-------|------|---|
-| `type` | enum: ACCIDENT, FLOOD, OBSTRUCTION | req |
+| `type` | enum: ACCIDENT, FLOOD, OBSTRUCTION, CONGESTION | req |
+| `severity` | enum: LOW, MEDIUM, HIGH (CONGESTION only) | opt |
 | `lat` | lat | req |
 | `lng` | lng | req |
 | `note` | string (allows `""`/`null`) | opt |
@@ -177,6 +178,75 @@ No body schema (any body allowed; still admin-gated).
 
 ### `POST /flags/expire` — `expireFlags`
 No body schema (any body allowed; still admin-gated).
+
+### `POST /radio/extract` — `radioExtract`
+Internal Gemini extraction endpoint; guarded by `X-Radio-Secret`, not an authenticated rider route.
+
+| Field | Type | |
+|-------|------|---|
+| `source` | object `{station?, frequency?, heardAt?, segment?}` | req |
+| `transcript` | string ≤4000 | req |
+| `candidates` | array 0–50 | opt |
+| `candidates[].name` | string ≤200 | req |
+| `candidates[].aliases` | array of strings ≤200, max 20 | opt |
+| `candidates[].lat` | number −90…90 | req |
+| `candidates[].lng` | number −180…180 | req |
+| `candidates[].kind` | string ≤40 / null | opt |
+
+The response is the body accepted by `POST /radio/publish`; Gemini returns `locationText`, and the backend resolves it through MapTiler.
+
+### `POST /radio/geocode` — `radioGeocode`
+Internal MapTiler geocoder; guarded by `X-Radio-Secret`.
+
+| Field | Type | |
+|-------|------|---|
+| `query` | string 2–300 | req |
+| `language` | string, 2 characters | opt |
+
+### `POST /radio/publish` — `radioPublish`
+Internal radio pipeline endpoint; guarded by `X-Radio-Secret`, not an authenticated rider route.
+
+| Field | Type | |
+|-------|------|---|
+| `source` | object `{station?, frequency?, heardAt?, segment?}` | req |
+| `transcript` | string ≤4000 | opt |
+| `repeat` | boolean (reminder touch only) | opt |
+| `incidents` | array 1–20 | req |
+| `incidents[].type` | enum: FLOOD, ACCIDENT, OBSTRUCTION, CONGESTION | req |
+| `incidents[].severity` | enum: LOW, MEDIUM, HIGH (CONGESTION only) | opt |
+| `incidents[].lat` | number −90…90 | req |
+| `incidents[].lng` | number −180…180 | req |
+| `incidents[].confidence` | number 0…1 | req |
+| `incidents[].cleared` | boolean | opt (default false) |
+| `incidents[].quote` | string ≤500 | opt |
+| `incidents[].matchedLabel` | string ≤200 / null | opt |
+| `incidents[].kind` | string ≤40 / null | opt |
+| `incidents[].radiusMeters` | number 25–3000 | opt |
+
+The backend applies the HCMC bounds, confidence, dedupe, rate-limit, flag creation and hazard-push rules.
+
+### Engine and node endpoints
+
+| Endpoint | Body |
+|---|---|
+| `POST /engines/register` | `{engineId, kind, hosting, control, nodeId?, url?, service?, region?, image?, version?, model?, capabilities?}` with `X-Engine-Secret` |
+| `POST /nodes/register` | `{nodeId, label?, hosting?, secret, agentVersion?, capabilities?, metrics?, engines?}` |
+| `POST /nodes/heartbeat` | `{nodeId, secret, agentVersion?, metrics?}` |
+| `POST /nodes/commands/next` | `{nodeId, secret}` |
+| `POST /nodes/commands/result` | `{nodeId, secret, commandId, result?, error?}` |
+| `POST /admin/engines/overview` | `{}` |
+| `POST /admin/engines/nodes/approve` | `{nodeId}` |
+| `POST /admin/engines/nodes/revoke` | `{nodeId}` |
+| `POST /admin/engines/command` | `{engineId, action, payload?}` |
+| `POST /admin/engines/commands` | `{engineId}` |
+| `POST /admin/engines/logs` | `{engineId, service?, lines?, since?, severity?}` |
+| `POST /admin/engines/logs/download` | `{logId}` |
+| `POST /admin/engines/logs/list` | `{engineId}` |
+| `POST /admin/engines/routing/refresh` | `{}` |
+| `POST /admin/engines/routing/logs` | `{lines?, severity?}` |
+| `POST /admin/engines/routing/restart` | `{}` |
+| `POST /admin/engines/routing/smoke` | `{url?}` |
+| `POST /admin/engines/routing/cache/clear` | `{}` |
 
 ---
 

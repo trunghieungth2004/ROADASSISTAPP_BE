@@ -25,6 +25,8 @@ import analyticsRoutes from "./routes/analyticsRoutes";
 import dispatchRoutes, {mountDispatchDeliver} from "./routes/dispatchRoutes";
 import ratingRoutes from "./routes/ratingRoutes";
 import pushRoutes, {mountPushDeliver} from "./routes/pushRoutes";
+import {mountRadioPublish} from "./routes/radioRoutes";
+import {mountEngineRoutes} from "./routes/engineRoutes";
 import paymentRoutes, {mountPaymentIpn} from "./routes/paymentRoutes";
 import billRoutes from "./routes/billRoutes";
 import payoutRoutes from "./routes/payoutRoutes";
@@ -44,6 +46,7 @@ import * as standing from "./service/standing";
 import * as userService from "./service/userService";
 import * as routingService from "./service/routingService";
 import * as routingCacheRepository from "./repository/routingCacheRepository";
+import * as engineRepository from "./repository/engineRepository";
 import * as dispatchService from "./service/dispatchService";
 import * as bookingService from "./service/bookingService";
 import * as paymentReminderService from "./service/paymentReminderService";
@@ -118,6 +121,8 @@ app.options("*", (_req: Request, res: Response) => {
 
 mountPushDeliver(app, routeDeps);
 mountDispatchDeliver(app, routeDeps);
+mountRadioPublish(app, routeDeps);
+mountEngineRoutes(app, routeDeps);
 mountPaymentIpn(app);
 
 const skipPreflight = (req: Request): boolean => req.method === "OPTIONS";
@@ -301,12 +306,20 @@ export const sweepData = functions.scheduler.onSchedule(
       () => flagService.expireFlags(),
     );
     await runSweep(
+      "archiveExpiredFlags",
+      () => flagService.archiveExpiredFlags(),
+    );
+    await runSweep(
       "sweepActiveRoutes",
       () => routingService.sweepActiveRoutes(),
     );
     await runSweep(
       "deleteExpiredRoutes",
       () => routingCacheRepository.deleteExpired(),
+    );
+    await runSweep(
+      "deleteExpiredEngineLogs",
+      () => engineRepository.deleteExpiredLogs(),
     );
   },
 );

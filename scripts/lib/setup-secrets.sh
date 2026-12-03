@@ -91,3 +91,55 @@ PYEOF
 else
   echo "[setup:secrets] note: functions/config/sepay.json missing; SePay stays disabled" >&2
 fi
+
+if python3 - "$ROOT/functions/config/gemini.json" "$ROOT/functions/config/radioIngestSecret.json" "$ROOT/functions/config/engineRegistrySecret.json" "$ROOT/functions/config/maptiler.json" "$ENV_FILE" <<'PYEOF'
+import json, os, sys
+gemini_path, radio_path, engine_path, maptiler_path, env_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+mapping = {}
+if os.path.exists(gemini_path):
+    doc = json.load(open(gemini_path))
+    key = doc.get("apiKey") or doc.get("api_key") or doc.get("key") or ""
+    if isinstance(key, str) and key:
+        mapping["GEMINI_API_KEY"] = key
+    model = doc.get("model") or doc.get("geminiModel") or ""
+    if isinstance(model, str) and model:
+        mapping["GEMINI_MODEL"] = model
+if os.path.exists(radio_path):
+    doc = json.load(open(radio_path))
+    secret = doc.get("secret") or doc.get("apiSecret") or ""
+    if isinstance(secret, str) and secret:
+        mapping["RADIO_INGEST_SECRET"] = secret
+if os.path.exists(engine_path):
+    doc = json.load(open(engine_path))
+    secret = doc.get("secret") or doc.get("apiSecret") or ""
+    if isinstance(secret, str) and secret:
+        mapping["ENGINE_REGISTRY_SECRET"] = secret
+if os.path.exists(maptiler_path):
+    doc = json.load(open(maptiler_path))
+    key = doc.get("apiKey") or doc.get("key") or ""
+    if isinstance(key, str) and key:
+        mapping["MAPTILER_KEY"] = key
+if not mapping:
+    print("[setup:secrets] note: Gemini/radio secrets are empty; radio publishing stays disabled")
+    raise SystemExit(0)
+lines = open(env_path).read().splitlines()
+out, seen = [], set()
+for line in lines:
+    key = line.split("=", 1)[0]
+    if key in mapping:
+        if key not in seen:
+            out.append(f"{key}={mapping[key]}")
+            seen.add(key)
+    else:
+        out.append(line)
+for key, value in mapping.items():
+    if key not in seen:
+        out.append(f"{key}={value}")
+open(env_path, "w").write("\n".join(out) + "\n")
+PYEOF
+then
+  echo "[setup:secrets] Gemini/MapTiler/radio/engine secrets synced into functions/.env (values not printed)"
+else
+  echo "[setup:secrets] cannot read Gemini/radio config — git-crypt is likely locked" >&2
+  exit 1
+fi

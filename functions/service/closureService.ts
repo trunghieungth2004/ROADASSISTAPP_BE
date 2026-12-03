@@ -2,7 +2,12 @@ import * as flagRepository from "../repository/flagRepository";
 import {STATUS_FLAGS} from "../constants/status";
 import {cellsCoveringBounds, lineStringHitsCircles} from "../utils/geo";
 
-const BLOCKING_TYPES = ["FLOOD", "OBSTRUCTION", "ACCIDENT"];
+const BLOCKING_TYPES = [
+  "FLOOD",
+  "OBSTRUCTION",
+  "ACCIDENT",
+  "CONGESTION",
+];
 const BLOCKING_STATUSES: string[] = [
   STATUS_FLAGS.CONFIRMED,
   STATUS_FLAGS.LOCKED,
@@ -11,6 +16,7 @@ const BLOCKING_RADIUS_METERS: Record<string, number> = {
   FLOOD: 200,
   OBSTRUCTION: 100,
   ACCIDENT: 100,
+  CONGESTION: 75,
 };
 const DEFAULT_RADIUS_METERS = 200;
 const BBOX_MARGIN_DEG = 0.03;
@@ -18,6 +24,7 @@ const BBOX_MARGIN_DEG = 0.03;
 interface BlockingZone {
   flagId: string;
   type: string;
+  severity?: string | null;
   lat: number;
   lng: number;
   radiusMeters: number;
@@ -34,6 +41,7 @@ interface RouteAnalysis {
 const toZone = (f: {
   id: string;
   type: string;
+  severity?: string | null;
   lat: number;
   lng: number;
   radiusMeters?: number | null;
@@ -42,6 +50,7 @@ const toZone = (f: {
   return {
     flagId: f.id,
     type: f.type,
+    severity: f.severity ?? null,
     lat: f.lat,
     lng: f.lng,
     radiusMeters: effectiveRadiusMeters(f.type, f.radiusMeters),

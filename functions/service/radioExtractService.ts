@@ -1,0 +1,918 @@
+import {AppError, ValidationError} from "../utils/errors";
+import {insideHcmc} from "./hcmcBoundary";
+import {geocodeLocation} from "./mapTilerGeocoder";
+
+const GEMINI_URL =
+  "https://generativelanguage.googleapis.com/v1beta/models";
+const HCMC_BOUNDS = {
+  south: 10.3,
+  west: 106.3,
+  north: 11.2,
+  east: 107.2,
+};
+const TYPES = new Set([
+  "FLOOD",
+  "ACCIDENT",
+  "OBSTRUCTION",
+  "CONGESTION",
+]);
+const SEVERITIES = new Set(["LOW", "MEDIUM", "HIGH"]);
+const KIND_RANK: Record<string, number> = {
+  road: 0,
+  bridge: 0,
+  tunnel: 0,
+  junction: 0,
+  landmark: 1,
+  ward: 2,
+};
+const GENERIC_ALIASES = new Set([
+  "cau",
+  "cao toc",
+  "dai lo",
+  "duong",
+  "hem",
+  "huyen lo",
+  "kiet",
+  "nga ba",
+  "nga tu",
+  "nut giao",
+  "pho",
+  "quoc lo",
+  "tinh lo",
+  "xa lo",
+]);
+const GEOCODE_MAX_DRIFT_METERS = 3000;
+const MAX_ANCHOR_DISTANCE_METERS = 12000;
+const COMPONENT_SNAP_METERS = 2000;
+const MAX_CANDIDATES = 50;
+const EXCLUDED_LOCATION = new RegExp(
+  "\\b(?:" +
+  [
+    "tan van",
+    "dau giay",
+    "cau phu cuong",
+    "ql 51",
+    "quoc lo 51",
+    "cao toc long thanh",
+    "san bay long thanh",
+    "tri an",
+    "song may",
+    "vung tau",
+    "dong nai",
+    "ba ria",
+    "binh duong",
+    "long an",
+    "tay ninh",
+    "binh phuoc",
+    "tien giang",
+    "ben tre",
+  ].join("|") +
+  ")\\b",
+);
+
+type Candidate = {
+  name: string;
+  aliases?: string[];
+  lat: number;
+  lng: number;
+  kind?: string;
+  points?: number[][];
+  components?: number[][][];
+};
+
+type Source = Record<string, unknown>;
+
+type Incident = {
+  type: string;
+  lat: number;
+  lng: number;
+  confidence: number;
+  cleared: boolean;
+  severity?: string;
+  quote?: string;
+  matchedLabel?: string;
+  kind?: string;
+};
+
+type Decision = {
+  isTrafficIncident: boolean;
+  reason: string;
+};
+
+const RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    isTrafficIncident: {type: "BOOLEAN"},
+    reason: {type: "STRING"},
+    incidents: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          type: {
+            type: "STRING",
+            enum: [
+              "FLOOD",
+              "ACCIDENT",
+              "OBSTRUCTION",
+              "CONGESTION",
+            ],
+          },
+          severity: {
+            type: "STRING",
+            enum: ["LOW", "MEDIUM", "HIGH"],
+          },
+          roadText: {type: "STRING"},
+          fromText: {type: "STRING"},
+          toText: {type: "STRING"},
+          landmarkText: {type: "STRING"},
+          locationText: {type: "STRING"},
+          evidenceQuote: {type: "STRING"},
+          confidence: {type: "NUMBER"},
+          cleared: {type: "BOOLEAN"},
+        },
+        required: [
+          "type",
+          "evidenceQuote",
+          "confidence",
+          "cleared",
+        ],
+      },
+    },
+  },
+  required: ["isTrafficIncident", "reason", "incidents"],
+};
+
+const normalise = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/đ/g, "d")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+const inHcmc = (lat: number, lng: number): boolean =>
+  insideHcmc(lat, lng);
+
+const candidateIndex = (candidates: Candidate[]): Map<string, Candidate> => {
+  const index = new Map<string, Candidate>();
+  for (const candidate of candidates) {
+    const key = normalise(candidate.name);
+    if (key && !index.has(key)) index.set(key, candidate);
+  }
+  for (const candidate of candidates) {
+    for (const alias of candidate.aliases ?? []) {
+      const key = normalise(alias);
+      if (key && !index.has(key)) index.set(key, candidate);
+    }
+  }
+  return index;
+};
+
+const promptFor = (
+  transcript: string,
+  candidates: Candidate[],
+): string => {
+  const compact = candidates.map((candidate) => ({
+    name: candidate.name,
+    aliases: (candidate.aliases ?? []).slice(0, 6),
+    kind: candidate.kind ?? null,
+  }));
+  const template = `Bạn là bộ phân loại và trích xuất sự cố giao thông từ bản tin radio tiếng Việt.
+Quyết định bản tin có mô tả một sự cố giao thông thực tế đang xảy ra tại TP.HCM hay không.
+Chỉ coi là sự cố khi hội đủ: sự kiện FLOOD/ACCIDENT/OBSTRUCTION/CONGESTION
+đang xảy ra, địa điểm giao thông cụ thể, và evidenceQuote trích nguyên văn.
+Không coi là sự cố: lịch sử, chiến tranh, sức khỏe, quảng cáo, âm nhạc,
+thời tiết chung, luật giao thông, hoặc mô tả đông xe chung chung.
+CONGESTION chỉ hợp lệ khi có từ ngữ ùn tắc rõ ràng như kẹt xe, ùn tắc,
+dồn ứ, di chuyển chậm kéo dài và phải có địa điểm cụ thể.
+Nếu bản tin có tai nạn, ngập hoặc chắn đường kèm ùn tắc, chỉ trả về sự cố gốc,
+không trả thêm CONGESTION.
+Xe gặp sự cố, xe chết máy, xe hỏng, xe tải gặp sự cố gây cản trở giao thông
+là OBSTRUCTION, không phải ACCIDENT.
+ACCIDENT chỉ dùng khi có va chạm, tông, lật xe hoặc tai nạn.
+Chỉ chấp nhận địa điểm thuộc TP.HCM. Nếu địa điểm thuộc Đồng Nai,
+Bà Rịa-Vũng Tàu, Bình Dương, Long An, Tây Ninh, Bình Phước, Tiền Giang,
+Bến Tre, hoặc các tuyến QL51/Long Thành/Trị An/Sông Mây/Tân Vạn/
+Dầu Giây/Cầu Phú Cường, trả về false.
+Nếu không chắc chắn hoặc thiếu địa điểm cụ thể, trả về isTrafficIncident=false và incidents=[].
+Không tạo địa điểm, không tạo tọa độ, không suy đoán.
+Với mỗi sự cố, trả về: type, roadText, fromText, toText, landmarkText, locationText,
+evidenceQuote, confidence, cleared.
+roadText là tên đường/cầu/hầm/ngã tư chính, không dùng tên phường/xã/quận.
+Nếu bản tin có cả tên đường và tên phường, chọn đường/cầu làm roadText
+và chỉ đưa phường vào locationText.
+fromText và toText là mốc 'từ/qua ... hướng về ...'.
+landmarkText là mốc cụ thể khác.
+locationText là tên đầy đủ để geocode, gồm đường và các mốc nếu có.
+evidenceQuote phải là một đoạn nguyên văn trong bản tin, tối đa 300 ký tự.
+confidence từ 0.90 đến 0.99 khi rõ ràng; từ 0.70 đến 0.89 khi còn mơ hồ;
+dưới 0.70 thì không nên trả về.
+Với CONGESTION, trả về severity: LOW khi di chuyển chậm, MEDIUM khi ùn tắc
+hoặc kẹt xe, HIGH khi kẹt cứng hoặc dồn ứ kéo dài. Với loại khác bỏ qua severity.
+cleared=true khi bản tin nói đã hết, đã thông, đã xử lý hoặc đã giải tỏa.
+Ví dụ dương: 'Trên tuyến đường Trường Chinh, đoạn qua nút giao Tây Thạnh
+hướng về ngã tư An Sương đã xảy ra va chạm liên hoàn.'
+→ ACCIDENT, roadText='Trường Chinh', fromText='Tây Thạnh',
+toText='An Sương', locationText='Trường Chinh, Tây Thạnh, An Sương'.
+Ví dụ âm: 'Trung đoàn hành quân qua suối, chặn đường rút của đối phương.'
+→ false, vì là chương trình lịch sử.
+Ví dụ âm: 'Đôi mắt của bác tài thường phải làm việc với cường độ cao.'
+→ false, vì là tư vấn sức khỏe.
+Ví dụ âm: 'Cầu vượt Tân Vạn trên QL51 hướng về Long Thành, Vũng Tàu.'
+→ false, vì địa điểm ngoài TP.HCM.
+Ví dụ dương: 'Kẹt xe kéo dài trên đường Cộng Hòa hướng về ngã tư Bảy Hiền.'
+→ CONGESTION, roadText='Cộng Hòa', toText='Bảy Hiền', severity='MEDIUM',
+locationText='Cộng Hòa, Bảy Hiền'.
+Ví dụ âm: 'Đường đông xe vào giờ cao điểm.' → false, vì chỉ là mô tả chung.`;
+  const lines = template.trim().split("\n");
+  if (compact.length > 0) {
+    lines.push(
+      "Nếu địa điểm có trong danh sách ứng viên, dùng đúng tên trong danh sách.",
+    );
+    lines.push(`Danh sách ứng viên: ${JSON.stringify(compact)}`);
+  }
+  lines.push(`Bản tin: ${transcript}`);
+  return lines.join("\n");
+};
+
+const parseJson = (text: string): unknown => {
+  const trimmed = text.trim();
+  const withoutFence = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  try {
+    return JSON.parse(withoutFence);
+  } catch {
+    throw new AppError("Gemini returned invalid JSON", 502);
+  }
+};
+
+const modelText = (payload: unknown): string => {
+  if (typeof payload !== "object" || payload === null) {
+    throw new AppError("Gemini returned an empty response", 502);
+  }
+  const candidates = (payload as {candidates?: unknown}).candidates;
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    throw new AppError("Gemini returned no candidates", 502);
+  }
+  const content = (candidates[0] as {content?: unknown}).content;
+  if (typeof content !== "object" || content === null) {
+    throw new AppError("Gemini returned no content", 502);
+  }
+  const parts = (content as {parts?: unknown}).parts;
+  if (!Array.isArray(parts)) {
+    throw new AppError("Gemini returned no parts", 502);
+  }
+  return parts
+    .map((part) => {
+      if (typeof part !== "object" || part === null) return "";
+      const text = (part as {text?: unknown}).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("");
+};
+
+const haversineMeters = (
+  first: number[],
+  second: number[],
+): number => {
+  const radius = 6371000;
+  const phi1 = first[0] * Math.PI / 180;
+  const phi2 = second[0] * Math.PI / 180;
+  const deltaPhi = (second[0] - first[0]) * Math.PI / 180;
+  const deltaLambda = (second[1] - first[1]) * Math.PI / 180;
+  const a =
+    Math.sin(deltaPhi / 2) ** 2 +
+    Math.cos(phi1) * Math.cos(phi2) *
+    Math.sin(deltaLambda / 2) ** 2;
+  return 2 * radius * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+};
+
+const textValue = (value: unknown): string =>
+  typeof value === "string" ? value.trim() : "";
+
+const candidateRank = (candidate: Candidate): number =>
+  KIND_RANK[candidate.kind ?? ""] ?? 1;
+
+const findCandidate = (
+  text: string,
+  index: Map<string, Candidate>,
+): Candidate | undefined => {
+  const wanted = normalise(text);
+  if (!wanted || GENERIC_ALIASES.has(wanted)) return undefined;
+  const direct = index.get(wanted);
+  if (direct) return direct;
+  let best: Candidate | undefined;
+  let bestLength = 0;
+  for (const [alias, candidate] of index) {
+    if (GENERIC_ALIASES.has(alias)) continue;
+    if (
+      alias.length > bestLength &&
+      (wanted.includes(alias) || alias.includes(wanted))
+    ) {
+      best = candidate;
+      bestLength = alias.length;
+    }
+  }
+  return best;
+};
+
+const findSpecificCandidate = (
+  text: string,
+  index: Map<string, Candidate>,
+): Candidate | undefined => {
+  const wanted = normalise(text);
+  if (!wanted || GENERIC_ALIASES.has(wanted)) return undefined;
+  const direct = index.get(wanted);
+  if (direct && direct.kind !== "ward") return direct;
+  let best: Candidate | undefined;
+  let bestRank = Number.POSITIVE_INFINITY;
+  let bestLength = 0;
+  for (const [alias, candidate] of index) {
+    if (GENERIC_ALIASES.has(alias)) continue;
+    if (!(wanted.includes(alias) || alias.includes(wanted))) continue;
+    const rank = candidateRank(candidate);
+    if (
+      rank < bestRank ||
+      (rank === bestRank && alias.length > bestLength)
+    ) {
+      best = candidate;
+      bestRank = rank;
+      bestLength = alias.length;
+    }
+  }
+  return best && best.kind !== "ward" ? best : undefined;
+};
+
+const cleanPoints = (points: unknown): number[][] => {
+  if (!Array.isArray(points)) return [];
+  return points.filter((point) =>
+    Array.isArray(point) &&
+    point.length >= 2 &&
+    Number.isFinite(point[0]) &&
+    Number.isFinite(point[1]),
+  ) as number[][];
+};
+
+const validPoints = (candidate: Candidate): number[][] =>
+  cleanPoints(candidate.points);
+
+const insidePoints = (points: number[][]): number[][] =>
+  points.filter((point) => inHcmc(point[0], point[1]));
+
+const componentCache = new WeakMap<Candidate, number[][][]>();
+
+const candidateComponents = (candidate: Candidate): number[][][] => {
+  const cached = componentCache.get(candidate);
+  if (cached) return cached;
+  const components = (candidate.components ?? [])
+    .map((component) => insidePoints(cleanPoints(component)))
+    .filter((component) => component.length >= 2);
+  let result = components;
+  if (result.length === 0) {
+    const points = insidePoints(validPoints(candidate));
+    if (points.length >= 2) result = [points];
+  }
+  componentCache.set(candidate, result);
+  return result;
+};
+
+const anchorPoints = (candidate: Candidate): number[][] => {
+  const components = candidateComponents(candidate);
+  if (components.length > 0) return components.flat();
+  const points = insidePoints(validPoints(candidate));
+  if (points.length > 0) return points;
+  if (inHcmc(candidate.lat, candidate.lng)) {
+    return [[candidate.lat, candidate.lng]];
+  }
+  return [];
+};
+
+const componentScore = (
+  points: number[][],
+  anchors: Candidate[],
+): number => {
+  let score = 0;
+  for (const anchor of anchors) {
+    const targets = anchorPoints(anchor);
+    let nearest = Number.POSITIVE_INFINITY;
+    for (const point of points) {
+      for (const target of targets) {
+        nearest = Math.min(nearest, haversineMeters(point, target));
+      }
+    }
+    score += nearest;
+  }
+  return score;
+};
+
+const nearestDistance = (
+  points: number[][],
+  target: number[],
+): number => {
+  let nearest = Number.POSITIVE_INFINITY;
+  for (const point of points) {
+    nearest = Math.min(nearest, haversineMeters(point, target));
+  }
+  return nearest;
+};
+
+const anchoredPoint = (
+  road: Candidate | undefined,
+  anchors: Candidate[],
+): {point: number[]; anchorDistance: number} | null => {
+  if (!road || anchors.length === 0) return null;
+  const components = candidateComponents(road);
+  if (components.length === 0) return null;
+  let points = components[0];
+  if (components.length > 1) {
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const component of components) {
+      const score = componentScore(component, anchors);
+      if (score < bestScore) {
+        bestScore = score;
+        points = component;
+      }
+    }
+  }
+  if (points.length < 2) return null;
+  const targets = anchors.map(anchorPoints);
+  let best: number[] | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const point of points) {
+    let score = 0;
+    for (const anchorTargets of targets) {
+      score += Math.min(
+        ...anchorTargets.map((target) => haversineMeters(point, target)),
+      );
+    }
+    if (score < bestScore) {
+      best = point;
+      bestScore = score;
+    }
+  }
+  if (!best) return null;
+  const point = best;
+  const anchorDistance = Math.min(
+    ...targets.flat().map((target) => haversineMeters(point, target)),
+  );
+  return {point, anchorDistance};
+};
+
+const snapToComponents = (
+  components: number[][][],
+  target: number[],
+): {point: number[]; distance: number} | null => {
+  let best: number[] | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const component of components) {
+    for (const point of component) {
+      const distance = haversineMeters(point, target);
+      if (distance < bestDistance) {
+        best = point;
+        bestDistance = distance;
+      }
+    }
+  }
+  return best ? {point: best, distance: bestDistance} : null;
+};
+
+type ResolvedLocation = {
+  lat: number;
+  lng: number;
+  label: string;
+  kind?: string;
+};
+
+const safeGeocode = async (
+  text: string,
+): Promise<Awaited<ReturnType<typeof geocodeLocation>>> => {
+  try {
+    return await geocodeLocation(text);
+  } catch {
+    return null;
+  }
+};
+
+const resolveMultiComponent = async (
+  road: Candidate,
+  components: number[][][],
+  locationText: string,
+): Promise<ResolvedLocation | null> => {
+  if (!locationText) return null;
+  const geocoded = await safeGeocode(locationText);
+  if (!geocoded) return null;
+  const snapped = snapToComponents(
+    components,
+    [geocoded.lat, geocoded.lng],
+  );
+  if (!snapped || snapped.distance > COMPONENT_SNAP_METERS) return null;
+  return {
+    lat: snapped.point[0],
+    lng: snapped.point[1],
+    label: road.name,
+    kind: road.kind,
+  };
+};
+
+const resolveWithAnchors = (
+  road: Candidate,
+  components: number[][][],
+  anchors: Candidate[],
+): ResolvedLocation | null => {
+  if (anchors.length === 0) return null;
+  const anchored = anchoredPoint(road, anchors);
+  if (
+    anchored &&
+    anchored.anchorDistance <= MAX_ANCHOR_DISTANCE_METERS
+  ) {
+    return {
+      lat: anchored.point[0],
+      lng: anchored.point[1],
+      label: road.name,
+      kind: road.kind,
+    };
+  }
+  if (components.length > 0) return null;
+  const point = anchorPoints(anchors[0])[0];
+  if (!point) return null;
+  return {
+    lat: point[0],
+    lng: point[1],
+    label: road.name,
+    kind: road.kind,
+  };
+};
+
+const resolveWithoutAnchors = (
+  road: Candidate,
+  components: number[][][],
+): ResolvedLocation | null => {
+  if (components.length !== 1) return null;
+  const point = components[0].reduce((best, current) =>
+    nearestDistance([current], [road.lat, road.lng]) <
+    nearestDistance([best], [road.lat, road.lng]) ?
+      current : best,
+  );
+  return {
+    lat: point[0],
+    lng: point[1],
+    label: road.name,
+    kind: road.kind,
+  };
+};
+
+const resolveByGeocode = async (
+  road: Candidate | undefined,
+  components: number[][][],
+  anchors: Candidate[],
+  locationText: string,
+): Promise<ResolvedLocation | null> => {
+  if (!locationText) return null;
+  const geocoded = await safeGeocode(locationText);
+  if (!geocoded) return null;
+  const referencePoints = components.flat();
+  for (const anchor of anchors) {
+    referencePoints.push(...anchorPoints(anchor));
+  }
+  if (road && referencePoints.length === 0) {
+    referencePoints.push([road.lat, road.lng]);
+  }
+  const drifted = referencePoints.length > 0 &&
+    nearestDistance(
+      referencePoints,
+      [geocoded.lat, geocoded.lng],
+    ) > GEOCODE_MAX_DRIFT_METERS;
+  if (drifted) return null;
+  return {
+    lat: geocoded.lat,
+    lng: geocoded.lng,
+    label: road?.name ?? geocoded.label,
+    kind: road?.kind ?? geocoded.kind,
+  };
+};
+
+const resolveLocation = async (
+  row: Record<string, unknown>,
+  index: Map<string, Candidate>,
+): Promise<ResolvedLocation | null> => {
+  const roadText = textValue(row.roadText);
+  const fromText = textValue(row.fromText);
+  const toText = textValue(row.toText);
+  const landmarkText = textValue(row.landmarkText);
+  const anchorTexts = [fromText, toText, landmarkText].filter(Boolean);
+  const locationText = textValue(row.locationText) ||
+    [roadText, landmarkText, fromText, toText].filter(Boolean).join(", ");
+  let roadCandidate = findCandidate(roadText, index);
+  if (!roadCandidate || roadCandidate.kind === "ward") {
+    roadCandidate = findSpecificCandidate(locationText, index) ??
+      roadCandidate;
+  }
+  const anchorCandidates: Candidate[] = [];
+  const anchorNames = new Set<string>();
+  for (const anchorText of anchorTexts) {
+    const candidate = findCandidate(anchorText, index);
+    if (!candidate || anchorNames.has(candidate.name)) continue;
+    if (roadCandidate && candidate.name === roadCandidate.name) continue;
+    if (anchorPoints(candidate).length === 0) continue;
+    anchorNames.add(candidate.name);
+    anchorCandidates.push(candidate);
+  }
+  const specificAnchors = anchorCandidates.filter(
+    (anchor) => anchor.kind !== "ward",
+  );
+  const anchors = specificAnchors.length > 0 ?
+    specificAnchors : anchorCandidates;
+  const components = roadCandidate ?
+    candidateComponents(roadCandidate) : [];
+  if (roadCandidate && components.length > 1 && anchors.length === 0) {
+    return resolveMultiComponent(roadCandidate, components, locationText);
+  }
+  if (roadCandidate && anchors.length > 0) {
+    return resolveWithAnchors(roadCandidate, components, anchors);
+  }
+  if (
+    roadCandidate &&
+    anchors.length === 0 &&
+    components.length === 1
+  ) {
+    return resolveWithoutAnchors(roadCandidate, components);
+  }
+  const geocoded = await resolveByGeocode(
+    roadCandidate,
+    components,
+    anchors,
+    locationText,
+  );
+  if (geocoded) return geocoded;
+  if (roadCandidate?.kind === "road") return null;
+  const candidate = findSpecificCandidate(locationText || roadText, index) ??
+    findCandidate(locationText || roadText, index);
+  if (!candidate) return null;
+  if (
+    candidate.kind === "road" &&
+    candidateComponents(candidate).length > 1
+  ) {
+    return null;
+  }
+  return {
+    lat: candidate.lat,
+    lng: candidate.lng,
+    label: candidate.name,
+    kind: candidate.kind,
+  };
+};
+
+const COLLISION_TERMS = [
+  "va cham",
+  "va quet",
+  "tong vao",
+  "tong nhau",
+  "tong lien hoan",
+  "lat xe",
+  "tai nan",
+  "dung do",
+];
+const BREAKDOWN_TERMS = [
+  "gap su co",
+  "chet may",
+  "xe hong",
+  "bi hong",
+  "hu hong",
+  "chiet may",
+  "hong may",
+  "no may",
+  "gay can tro",
+  "can tro giao thong",
+];
+
+const containsTerm = (text: string, term: string): boolean =>
+  ` ${text} `.includes(` ${term} `);
+
+const classifyType = (
+  declared: string,
+  quoteText: string,
+  transcriptText: string,
+): string => {
+  if (declared !== "ACCIDENT") return declared;
+  const quoteCollision = COLLISION_TERMS.some(
+    (term) => containsTerm(quoteText, term),
+  );
+  if (quoteCollision) return declared;
+  const quoteBreakdown = BREAKDOWN_TERMS.some(
+    (term) => containsTerm(quoteText, term),
+  );
+  if (quoteBreakdown) return "OBSTRUCTION";
+  const transcriptCollision = COLLISION_TERMS.some(
+    (term) => containsTerm(transcriptText, term),
+  );
+  if (transcriptCollision) return declared;
+  const transcriptBreakdown = BREAKDOWN_TERMS.some(
+    (term) => containsTerm(transcriptText, term),
+  );
+  return transcriptBreakdown ? "OBSTRUCTION" : declared;
+};
+
+const parseIncident = async (
+  row: Record<string, unknown>,
+  transcriptText: string,
+  index: Map<string, Candidate>,
+): Promise<Incident | null> => {
+  const declaredType = String(row.type ?? "").toUpperCase();
+  const confidence = Number(row.confidence);
+  const cleared = row.cleared === true;
+  const quote = textValue(row.evidenceQuote ?? row.quote).slice(0, 500);
+  const quoteText = normalise(quote);
+  if (!TYPES.has(declaredType) || !quoteText) return null;
+  if (!transcriptText.includes(quoteText)) return null;
+  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    return null;
+  }
+  const type = classifyType(declaredType, quoteText, transcriptText);
+  const resolved = await resolveLocation(row, index);
+  if (resolved === null || !inHcmc(resolved.lat, resolved.lng)) {
+    return null;
+  }
+  const regional = [resolved.label, textValue(row.roadText)]
+    .some((value) => EXCLUDED_LOCATION.test(normalise(value)));
+  if (regional) return null;
+  const severity = textValue(row.severity).toUpperCase();
+  const resolvedSeverity = type === "CONGESTION" ?
+    (SEVERITIES.has(severity) ? severity : "MEDIUM") :
+    undefined;
+  return {
+    type,
+    lat: resolved.lat,
+    lng: resolved.lng,
+    confidence,
+    cleared,
+    ...(resolvedSeverity !== undefined ? {severity: resolvedSeverity} : {}),
+    quote,
+    matchedLabel: resolved.label,
+    kind: resolved.kind,
+  };
+};
+
+const resolveIncidents = async (
+  raw: unknown,
+  candidates: Candidate[],
+  transcript: string,
+): Promise<{incidents: Incident[]; decision: Decision}> => {
+  if (typeof raw !== "object" || raw === null) {
+    throw new AppError("Gemini returned an invalid incident list", 502);
+  }
+  const payload = raw as Record<string, unknown>;
+  const reason = textValue(payload.reason).slice(0, 500);
+  if (payload.isTrafficIncident === false) {
+    return {
+      incidents: [],
+      decision: {
+        isTrafficIncident: false,
+        reason: reason || "Gemini classified the transcript as non-traffic",
+      },
+    };
+  }
+  const list = payload.incidents;
+  if (!Array.isArray(list)) {
+    throw new AppError("Gemini returned an invalid incident list", 502);
+  }
+  const index = candidateIndex(candidates);
+  const transcriptText = normalise(transcript);
+  const incidents: Incident[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (typeof item !== "object" || item === null) continue;
+    const incident = await parseIncident(
+      item as Record<string, unknown>,
+      transcriptText,
+      index,
+    );
+    if (incident === null) continue;
+    const key = `${incident.type}:${normalise(incident.matchedLabel ?? "")}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    incidents.push(incident);
+    if (incidents.length >= 20) break;
+  }
+  const hasHazard = incidents.some(
+    (incident) => incident.type !== "CONGESTION",
+  );
+  const publishable = hasHazard ?
+    incidents.filter((incident) => incident.type !== "CONGESTION") :
+    incidents;
+  return {
+    incidents: publishable,
+    decision: {
+      isTrafficIncident: publishable.length > 0,
+      reason: reason || (
+        publishable.length > 0 ?
+          "Gemini extracted a traffic incident" :
+          "Gemini returned no publishable traffic incident"
+      ),
+    },
+  };
+};
+
+const callGemini = async (
+  apiKey: string,
+  model: string,
+  prompt: string,
+): Promise<unknown> => {
+  const url =
+    `${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`;
+  const body = {
+    systemInstruction: {
+      parts: [{
+        text: "Bạn chỉ trả về JSON hợp lệ theo đúng schema được yêu cầu.",
+      }],
+    },
+    contents: [{
+      role: "user",
+      parts: [{text: prompt}],
+    }],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+      responseSchema: RESPONSE_SCHEMA,
+    },
+  };
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch {
+      throw new AppError("Gemini request failed", 502);
+    }
+    lastStatus = response.status;
+    if (response.ok) return response.json();
+    if (response.status !== 429 && response.status < 500) break;
+    await new Promise((resolve) => setTimeout(
+      resolve,
+      (attempt + 1) * 1000,
+    ));
+  }
+  if (lastStatus === 429) {
+    throw new AppError("Gemini rate limited", 429);
+  }
+  throw new AppError(`Gemini request failed: ${lastStatus}`, 502);
+};
+
+const extractRadio = async ({
+  source,
+  transcript,
+  candidates,
+}: {
+  source: Source;
+  transcript: string;
+  candidates?: Candidate[];
+}) => {
+  const apiKey = process.env.GEMINI_API_KEY ?? "";
+  const model = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+  if (apiKey === "") {
+    throw new AppError("Gemini is not configured", 503);
+  }
+  const provided = candidates ?? [];
+  if (provided.length > MAX_CANDIDATES) {
+    throw new ValidationError("Invalid candidate count");
+  }
+  const limited = provided.slice(0, MAX_CANDIDATES);
+  const payload = await callGemini(
+    apiKey,
+    model,
+    promptFor(transcript, limited),
+  );
+  const text = modelText(payload);
+  const resolved = await resolveIncidents(
+    parseJson(text),
+    limited,
+    transcript,
+  );
+  return {
+    source,
+    transcript,
+    incidents: resolved.incidents,
+    decision: resolved.decision,
+  };
+};
+
+export {
+  extractRadio,
+  resolveIncidents,
+  normalise,
+  MAX_CANDIDATES,
+  HCMC_BOUNDS,
+  TYPES,
+};
+export type {Candidate, Incident, Source};

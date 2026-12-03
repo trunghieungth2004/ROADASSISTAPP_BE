@@ -100,7 +100,7 @@ None has emulator coverage; all are billed invocations.
 |----------|----------|--------|-------|
 | `sweepDispatch` | every 5 min | acceptance SLA rebroadcasts (`dispatchService.sweepDispatchSla`), 2-minute unfix-grace continuations (`dispatchService.sweepUnfixGrace`), stale walk-ins (`dispatchService.sweepStaleWalkIns`), late tows, overdue mobile-tow offers, expired shop quotes (`dispatchService.sweepExpiredQuotes`), expired delay holds (`dispatchService.sweepExpiredHolds`), unpaid payment reminders (`paymentReminderService.sweepPaymentReminders`), and booking reminders/no-shows (`bookingService.sweepBookings`) | exact booking reminders are also enqueued as Cloud Tasks at `reminder.reminderAt`; the sweep is the fallback if a task is lost. Delay holds clear 15 minutes after their ETA. Each sweep is isolated so one failure does not skip the rest |
 | `sweepMaintenance` | every 15 min | warranty rework cleanup (`warrantyService.sweepWarrantyRebooks`), expired chats (`chatService.expireChats`), and stale provider presence (`userService.sweepStalePresence`) | slower lifecycle cleanup |
-| `sweepData` | every 30 min | flags past TTL (`flagService.expireFlags`), expired `active_routes` rows (`routingService.sweepActiveRoutes`), and expired routing-cache rows | garbage collection only; no user-facing latency |
+| `sweepData` | every 30 min | flags past TTL (`flagService.expireFlags`), expired `active_routes` rows (`routingService.sweepActiveRoutes`), expired routing-cache rows, and expired `engine_logs` rows | garbage collection only; no user-facing latency |
 
 Unpaid payment reminders are scheduled 30 minutes after a payable close, then
 +6 hours, then +24 hours; paid or zero-amount tickets are cleared on the next

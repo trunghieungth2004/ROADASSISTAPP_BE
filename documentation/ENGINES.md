@@ -1,14 +1,19 @@
-# Routing engine: OSRM → Valhalla
+# Engines
+
+This page covers the routing engine behavior and the control plane
+for the routing and radio engines.
+
+## Routing engine
 
 The backend used to route on a self-hosted OSRM instance with a custom
 `motorbike.lua` profile; it now routes on self-hosted Valhalla
 (`motor_scooter` costing). The migration decision is recorded in
 [ARCHITECTURE.md](./ARCHITECTURE.md); provisioning in
 [INFRASTRUCTURE.md](./INFRASTRUCTURE.md) / [DEPLOY.md](./DEPLOY.md).
-This page is the usage-facing delta: what behaves differently in the app,
+This section is the usage-facing delta: what behaves differently in the app,
 and what the new limits are.
 
-## How a route is solved now
+### How a route is solved now
 
 1. Cache lookup by `origin:stops:dest:widthBucket` (unchanged).
 2. One `POST /route` to Valhalla (`motor_scooter`, no width params).
@@ -36,7 +41,7 @@ cluster (8 bearings, shortest-duration clean one wins, otherwise the
 chained solve stands) — the anchor stays server-side, and the response
 has no waypoints to stitch.
 
-## Route alternatives
+### Route alternatives
 
 Stop-less requests send `alternates: 4` (want = `MAX_ROUTE_OPTIONS` = 5)
 in the single Valhalla call; Valhalla returns extras at top-level
@@ -79,7 +84,7 @@ now only fires for width-only blocks, an origin/stop/destination inside
 a flag zone (`EndpointBlockedError`), unreachable engine, or no engine
 path.
 
-## What changed in app usage
+### What changed in app usage
 
 | Behavior | Before (OSRM) | Now (Valhalla) |
 |---|---|---|
@@ -87,13 +92,13 @@ path.
 | Detour `via` | `{lat, lng}` waypoint clients could display | always absent (`null`) — there is no waypoint; FE already guards on it |
 | Detour `hazards` | blocking zones of the base route | same |
 | `distanceMeters` / `durationSeconds` | OSRM MLD + Lua scooter speeds | Valhalla `motor_scooter` costing — expect small differences for the same OD |
-| Width shaping | engine-side: OSM `width`/`maxwidth` classes excluded per bucket (`exclude=narrowonly[,mediumonly]`) | engine is width-agnostic; no app-side width gate |
+| Width shaping | engine-side: OSM `width`/`maxwidth` classes excluded per bucket (`exclude=narrowonly[,mediumonly]`) | engine is width-agnostic; the app probes width after the solve (`probeWidth`, 20 m pseudo-radius) and merges tight or blocking zones into the warnings |
 | Untagged narrow OSM ways | avoided for MEDIUM/WIDE buckets | routable |
 | No-route mapping | `code: NoRoute` → `404` | `error 442` → `404` (same app behavior) |
 | Endpoint inside a closure | `409` after the probe loop burned calls | `409` naming the control point + flag (`EndpointBlockedError`), no detour attempted |
 | Stops | up to 10, one call | up to 10, one call (`locations` in order) |
 
-## Limits
+### Limits
 
 | Limit | Value | Notes |
 |---|---|---|
@@ -108,14 +113,14 @@ path.
 | Hazard radii / types / statuses | `FLOOD` 200 m, `OBSTRUCTION`/`ACCIDENT` 100 m; `"2"`/`"3"` (+ own `"1"`) | unchanged |
 | Cache TTL | 30 d default, 90 d recommended prod | unchanged; detours stay uncached |
 
-## Engine settings
+### Routing engine settings
 
 What the engine is, how it is configured, and what the app assumes.
 Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
 `functions/utils/valhalla.ts`, `functions/service/routingService.ts`,
 `functions/service/routing/detour.ts`.
 
-### Image (`infra/valhalla/Dockerfile`)
+#### Image (`infra/valhalla/Dockerfile`)
 
 - Base `ghcr.io/valhalla/valhalla:latest`; OSM extract baked at build
   time (default `asia/vietnam-latest.osm.pbf`, overridable via `OSM_URL`
@@ -129,8 +134,13 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
     10 km default) — the avoidance budget (~79 simultaneous 200 m
     flood circles; past it the engine 400s and the API returns `500`).
 - Runtime: serves on `:8002` (`valhalla_service /data/valhalla.json`).
+- Opt-in weekly refresh (`VALHALLA_DATA_REFRESH=on`) uses
+  `infra/valhalla/Dockerfile.engine`: no baked tiles, GCS volume at `/gcs`,
+  and `entrypoint.sh` restarts `valhalla_service` when
+  `tiles/current/manifest.json` changes. `refresh.sh` builds/uploads the
+  data with a Cloud Run Job; the engine image is not rebuilt weekly.
 
-### Provisioning (`infra/valhalla/setup.sh`)
+#### Provisioning (`infra/valhalla/setup.sh`)
 
 - Three modes via `VALHALLA_MODE`: `cloud` (Cloud Build image +
   Cloud Run engine, default), `local` (local docker build + push +
@@ -141,7 +151,7 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
   edit lives in the container's writable layer until the container is
   removed or rebuilt, so bake durable changes into the Dockerfile sed.
 
-### App client (`functions/utils/valhalla.ts`)
+#### App client (`functions/utils/valhalla.ts`)
 
 - Costing is per-request (`costingForVehicle`): `motor_scooter` for
   two-wheelers, `auto` for `CAR`/`VAN`/`TRUCK` — both built-in profiles,
@@ -170,7 +180,7 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
   `{polygon, attribute}` shape with a 400, so do not "fix" the wire
   format without re-verifying against the running engine.
 
-### App caps
+#### App caps
 
 `MAX_ROUTE_OPTIONS = 5` (stop-less), `DETOUR_ATTEMPTS = 4`
 (closed growing exclusion set per detour, true reported radii,
@@ -179,7 +189,7 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
 20 m (`WIDTH_PSEUDO_RADIUS_METERS`), hazard radii `FLOOD` 200 m /
 `OBSTRUCTION`+`ACCIDENT` 100 m with per-flag `radiusMeters` flooring up.
 
-## Operational side-by-side
+### Operational side-by-side
 
 | | Before (OSRM) | Now (Valhalla) |
 |---|---|---|
@@ -195,3 +205,262 @@ in Artifact Registry); restarting it and pointing `VALHALLA_URL` back is
 *not* sufficient — the request/response contract differs, so a rollback
 also needs the pre-migration `routingService` + `detour*` code (still in
 git history).
+
+## Control plane
+
+Admin management for the routing engine and the radio pipeline. The registry
+is hosting-agnostic: Cloud Run engines use the GCP adapter, local engines use
+the node agent.
+
+### Current scope
+
+- Routing: Valhalla on Cloud Run.
+- Radio: Docker Compose on the dev machine.
+- Future: a Pi node can host radio and Valhalla; the same agent manages both.
+
+### Records
+
+`engine_nodes`:
+
+```json
+{
+  "id": "node-dev",
+  "label": "Dev radio host",
+  "hosting": "LOCAL_DEV",
+  "status": "ONLINE",
+  "agentVersion": "0.1.0",
+  "capabilities": ["RADIO"],
+  "metrics": {"load1": 0.4, "memory": {}, "disk": {}, "temperatureC": null},
+  "approvedAt": "...",
+  "approvedBy": "<admin uid>",
+  "lastHeartbeat": "..."
+}
+```
+
+`engines`:
+
+```json
+{
+  "id": "radio-dev",
+  "kind": "RADIO",
+  "hosting": "LOCAL_DEV",
+  "control": "AGENT",
+  "nodeId": "node-dev",
+  "status": "ONLINE",
+  "model": "vinai/PhoWhisper-small"
+}
+```
+
+```json
+{
+  "id": "routing-cloud",
+  "kind": "ROUTING",
+  "hosting": "CLOUD_RUN",
+  "control": "GCP",
+  "service": "valhalla",
+  "region": "asia-southeast1",
+  "url": "https://...",
+  "image": "...",
+  "version": "..."
+}
+```
+
+### Registration
+
+#### Cloud Run
+
+`infra/valhalla/setup.sh` writes
+`functions/.engine-registry/routing-cloud.json` after the smoke test and tries
+`POST /engines/register` directly. If the endpoint is unavailable, the
+manifest stays. `scripts/deploy.sh` has an `engines` step after functions that
+replays every pending manifest and deletes successful ones.
+
+This handles first deploy ordering:
+
+```text
+engine → push → storage → functions → engines → radio → indexes → seeds
+```
+
+`scripts/deploy.sh --only engines` retries pending registrations.
+
+#### Local node
+
+The agent calls `POST /nodes/register` with a 64-character secret. A new node
+starts `PENDING`; commands are refused until an admin approves it in the
+Engines panel. Re-registration with the same node ID and secret is accepted
+after approval.
+
+The node secret is stored in `/etc/roadassist-agent.env`, mode 600.
+
+### Agent
+
+`infra/node-agent/agent.py` runs as a system service:
+
+```text
+roadassist-node-agent.service
+User=roadassist-agent
+SupplementaryGroups=docker
+```
+
+Install from the compose directory:
+
+```bash
+sudo BACKEND_URL=https://api-pgjgmzblba-as.a.run.app \
+  NODE_ID=node-dev \
+  NODE_LABEL="Local radio host" \
+  NODE_HOSTING=LOCAL_DEV \
+  COMPOSE_DIR=/home/archlinux/ROADASSISTAPP_BE/infra/radio \
+  RADIO_ENGINE_ID=radio-dev \
+  RADIO_SERVICE=radio \
+  RADIO_MODEL=vinai/PhoWhisper-small \
+  ENABLE_VALHALLA=0 \
+  bash /home/archlinux/ROADASSISTAPP_BE/infra/node-agent/install.sh
+```
+
+The installer creates the dedicated user, generates a secret when absent,
+writes the systemd unit, adds the Docker group and starts the service. It
+keeps `runtime/` and `models/` owned by the invoking user (or `RADIO_UID` /
+`RADIO_GID`) so the radio container can still write its SQLite queue; the
+agent only needs read access to the compose file and `.env`.
+
+Re-running the installer reuses `NODE_ID`, `NODE_SECRET` and the other
+settings from `/etc/roadassist-agent.env` unless they are passed explicitly,
+so an approved node is not re-registered with a new secret.
+
+Fixed command whitelist:
+
+```text
+RADIO_STATUS
+RADIO_START
+RADIO_STOP
+RADIO_RESTART
+RADIO_PAUSE_PUBLISH
+RADIO_RESUME_PUBLISH
+RADIO_LOGS
+RADIO_DIAGNOSTICS
+RADIO_TEST_TRANSCRIBE
+RADIO_TEST_PROCESS
+RADIO_SOURCES_STATUS
+RADIO_SOURCE_SET
+VALHALLA_STATUS
+VALHALLA_RESTART
+VALHALLA_SMOKE
+VALHALLA_LOGS
+NODE_DIAGNOSTICS
+```
+
+No arbitrary shell. Commands expire after two minutes.
+
+Pause/resume uses `runtime/pause_publish`; the radio publisher writes a
+`paused` dry-run decision while the file exists.
+
+Test audio comes from a short-lived Storage signed URL; the agent writes it
+under `runtime/uploads`, runs the radio CLI, deletes the local file and
+returns the JSON result.
+
+### Logs
+
+Local logs are fetched with:
+
+```text
+docker compose logs --no-color --tail=N --since=...
+```
+
+Known secret values are masked. The result is stored in `engine_logs` with a
+30-day `expiresAt`; admins can download it from the Engines panel. Every
+download is audited.
+
+Cloud Run logs come from Cloud Logging through
+`POST /admin/engines/routing/logs`; the same admin viewer displays and
+downloads them. The Cloud Run adapter also supports restart (same image, new
+revision), tile-refresh job execution, smoke tests and routing-cache clear.
+
+### Admin API
+
+```text
+POST /admin/engines/overview
+POST /admin/engines/nodes/approve
+POST /admin/engines/nodes/revoke
+POST /admin/engines/command
+POST /admin/engines/commands
+POST /admin/engines/logs
+POST /admin/engines/logs/download
+POST /admin/engines/logs/list
+POST /admin/engines/routing/refresh
+POST /admin/engines/routing/logs
+POST /admin/engines/routing/restart
+POST /admin/engines/routing/smoke
+POST /admin/engines/routing/cache/clear
+```
+
+Node-agent API:
+
+```text
+POST /nodes/register
+POST /nodes/deregister
+POST /nodes/heartbeat
+POST /nodes/commands/next
+POST /nodes/commands/result
+```
+
+Engine registration:
+
+```text
+POST /engines/register
+POST /engines/deregister
+X-Engine-Secret: ENGINE_REGISTRY_SECRET
+```
+
+### Teardown
+
+- `infra/valhalla/remove.sh` deletes the local container, Cloud Run service,
+  refresh job and scheduler, Artifact Registry images, the `VALHALLA_URL`
+  line and any pending `functions/.engine-registry/<id>.json` manifest. It
+  deregisters the engine record and keeps the tiles bucket unless
+  `VALHALLA_TILES_PURGE=on`.
+- `infra/node-agent/uninstall.sh` stops the service, deregisters the node
+  with its stored secret, and removes the unit, environment file and agent
+  directory. `REMOVE_USER=on` also removes the service user.
+- `infra/radio/setup.sh -remove` uninstalls the agent first, then stops the
+  Compose stack and removes the radio image. Runtime, models, `.env` and
+  `config/radio.json` are kept unless `RADIO_PURGE=on`.
+- Expired `engine_logs` rows are deleted by the `sweepData` scheduled
+  function, so the 30-day retention is enforced in storage as well as at
+  read time.
+
+### Admin UI
+
+Engines section:
+
+- Pending node approvals
+- Node cards with heartbeat, host, metrics and revoke
+- Engine cards for `routing-cloud` and `radio-dev`
+- Radio start/stop/restart, pause/resume publish, diagnostics, logs
+- Routing smoke test, restart, diagnostics, logs
+- Log dialog with raw text and download
+- 15-second overview refresh
+
+Cloud Run routing actions use the GCP adapter: restart the same image as a
+new revision, trigger tile refresh, read Cloud Logging, run a smoke test and
+clear the routing cache. Agent commands are only used for local hosts.
+
+### Security
+
+- `ENGINE_REGISTRY_SECRET` is git-crypt protected in
+  `functions/config/engineRegistrySecret.json` and synced by
+  `npm run setup:secrets`.
+- Node secrets are per-host, hashed in Firestore, and never returned by the
+  admin API.
+- New nodes need one admin approval.
+- Node commands are a fixed whitelist with a two-minute TTL.
+- The agent runs as a dedicated user with Docker group access; the compose
+  path is fixed.
+- Log downloads are audited and retained for 30 days.
+
+### Remaining work
+
+- Previous-revision rollback and Cloud Run traffic controls.
+- Settings surface for radio auto-publish/confidence/windows and routing
+  timeout/cache.
+- Diagnostic bundle packaging.
+- Optional agent fallback for tile builds when the Cloud Run Job fails.

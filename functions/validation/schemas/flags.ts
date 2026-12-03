@@ -12,7 +12,12 @@ import {STATUS_FLAGS} from "../../constants/status";
 
 export const flagsSchemas = {
   createFlag: Joi.object({
-    type: Joi.string().valid("ACCIDENT", "FLOOD", "OBSTRUCTION").required(),
+    type: Joi.string()
+      .valid("ACCIDENT", "FLOOD", "OBSTRUCTION", "CONGESTION")
+      .required(),
+    severity: Joi.string()
+      .valid("LOW", "MEDIUM", "HIGH")
+      .optional(),
     lat: latAttr(),
     lng: langAttr(),
     note: Joi.string().allow("", null).optional(),

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL="$ROOT/tools/radiotop"
+VENV="$TOOL/.venv"
+
+if [ ! -x "$VENV/bin/python" ]; then
+  python3 -m venv "$VENV"
+  "$VENV/bin/pip" install -q -r "$TOOL/requirements.txt"
+fi
+
+cd "$TOOL"
+exec "$VENV/bin/python" -m radiotop "$@"

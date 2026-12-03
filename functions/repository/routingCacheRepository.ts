@@ -74,6 +74,20 @@ const save = async (
     });
 };
 
+const clearAll = async (): Promise<number> => {
+  let deleted = 0;
+  for (;;) {
+    const snapshot = await db.collection("routing_cache").limit(500).get();
+    if (snapshot.empty) break;
+    const batch = db.batch();
+    snapshot.forEach((doc) => batch.delete(doc.ref));
+    await batch.commit();
+    deleted += snapshot.size;
+    if (snapshot.size < 500) break;
+  }
+  return deleted;
+};
+
 const deleteExpired = async (): Promise<number> => {
   const nowIso = new Date().toISOString();
   let deleted = 0;
@@ -96,6 +110,7 @@ const deleteExpired = async (): Promise<number> => {
 export {
   findExisting,
   save,
+  clearAll,
   deleteExpired,
   isExpired,
   ttlSeconds,

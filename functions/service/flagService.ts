@@ -39,6 +39,19 @@ const TTL_MS: Record<string, number> = {
   ACCIDENT: 60 * 60 * 1000,
   FLOOD: 6 * 60 * 60 * 1000,
   OBSTRUCTION: 3 * 60 * 60 * 1000,
+  CONGESTION: 20 * 60 * 1000,
+};
+
+const CONGESTION_TTL_MS: Record<string, number> = {
+  LOW: 10 * 60 * 1000,
+  MEDIUM: 20 * 60 * 1000,
+  HIGH: 30 * 60 * 1000,
+};
+
+const CONGESTION_RADIUS_METERS: Record<string, number> = {
+  LOW: 75,
+  MEDIUM: 150,
+  HIGH: 250,
 };
 
 const CONSENSUS_THRESHOLD = 3;
@@ -109,6 +122,7 @@ const assertNoCoveredDestination = async ({
 const createFlag = async ({
   userId,
   type,
+  severity,
   lat,
   lng,
   note,
@@ -118,6 +132,7 @@ const createFlag = async ({
 }: {
   userId: string;
   type: string;
+  severity?: string;
   lat: number;
   lng: number;
   note?: string;
@@ -127,15 +142,35 @@ const createFlag = async ({
 }) => {
   const user = await userRepository.findById(userId);
   if (!user) throw new NotFoundError("User not found");
-  await assertNoCoveredDestination({userId, type, lat, lng, radiusMeters});
+  const resolvedSeverity = type === "CONGESTION" ?
+    (severity && CONGESTION_TTL_MS[severity] ? severity : "MEDIUM") :
+    undefined;
+  const maxTtlMinutes = type === "CONGESTION" ? 60 : 7 * 24 * 60;
   if (ttlMinutes !== undefined &&
     (!Number.isInteger(ttlMinutes) || ttlMinutes < 15 ||
-      ttlMinutes > 7 * 24 * 60)) {
+      ttlMinutes > maxTtlMinutes)) {
     throw new ValidationError("Hazard duration is out of range");
   }
+  const defaultTtl = type === "CONGESTION" && resolvedSeverity ?
+    CONGESTION_TTL_MS[resolvedSeverity] :
+    TTL_MS[type] ?? 3 * 60 * 60 * 1000;
   const ttlMs = ttlMinutes !== undefined ?
     ttlMinutes * 60 * 1000 :
-    TTL_MS[type] ?? 3 * 60 * 60 * 1000;
+    defaultTtl;
+  const defaultRadius = type === "CONGESTION" && resolvedSeverity ?
+    CONGESTION_RADIUS_METERS[resolvedSeverity] :
+    undefined;
+  const resolvedRadius = effectiveRadiusMeters(
+    type,
+    radiusMeters ?? defaultRadius,
+  );
+  await assertNoCoveredDestination({
+    userId,
+    type,
+    lat,
+    lng,
+    radiusMeters: resolvedRadius,
+  });
   const trustScore = (user.trustScore as number) ?? 0;
   const photoPaths = validatePhotoPaths({
     paths: photoUrls,
@@ -144,12 +179,13 @@ const createFlag = async ({
   });
   const flag = await flagRepository.create({
     type,
+    severity: resolvedSeverity,
     lat,
     lng,
     reporterUid: userId,
     ttlMs,
     trustScore,
-    radiusMeters,
+    radiusMeters: resolvedRadius,
     note,
     photoUrls: photoPaths,
   });
@@ -481,12 +517,51 @@ const unflagFlag = async ({
   return {unflagged: 1};
 };
 
+const archiveExpiredFlags = async (
+  days = Number(process.env.FLAG_ARCHIVE_DAYS ?? 90),
+  limit = 200,
+): Promise<number> => {
+  const windowDays = Number.isFinite(days) && days > 0 ? days : 90;
+  const cutoff = new Date(
+    Date.now() - windowDays * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const flags = await flagRepository.findStaleFlags(cutoff, limit);
+  let archived = 0;
+  for (const flag of flags) {
+    await deleteObjects(flag.photoUrls ?? []);
+    await flagRepository.archiveAndDelete(flag);
+    cacheManager.del(NS, flag.id);
+    archived += 1;
+  }
+  if (archived > 0) {
+    cacheManager.del(NS);
+  }
+  return archived;
+};
+
 const expireFlags = async (adminUid?: string): Promise<number> => {
   const expired = await flagRepository.findExpired();
   for (const flag of expired) {
     await flagRepository.updateStatus(flag.id, STATUS_FLAGS.EXPIRED);
     await deleteObjects(flag.photoUrls ?? []);
     await flagRepository.reconcileReporterAward(flag.id);
+    if (flag.clearRequestedAt) {
+      await enqueueHazardPush(
+        flag.id,
+        String(flag.type ?? "OBSTRUCTION"),
+        "REMOVED",
+        {
+          type: flag.type,
+          lat: flag.lat,
+          lng: flag.lng,
+          radiusMeters: effectiveRadiusMeters(
+            String(flag.type ?? "OBSTRUCTION"),
+            flag.radiusMeters as number | null | undefined,
+          ),
+          removed: true,
+        },
+      );
+    }
     cacheManager.del(NS, flag.id);
     if (adminUid !== undefined) {
       await auditService.record({
@@ -515,6 +590,7 @@ export {
   moderateFlag,
   unflagFlag,
   expireFlags,
+  archiveExpiredFlags,
   ValidationError,
   ConflictError,
   ForbiddenError,

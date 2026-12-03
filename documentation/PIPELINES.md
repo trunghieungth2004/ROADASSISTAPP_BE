@@ -1,4 +1,15 @@
-# Hazard Push Pipeline
+# Pipelines
+
+Event pipelines that connect reports, routing, dispatch and payments to
+notifications and engine work.
+
+- [Hazard push](#hazard-push-pipeline)
+- [Dispatch push](#dispatch-push-pipeline)
+- [SePay payments](#sepay-payment-pipeline)
+- [Routing](#routing-pipeline)
+- [Radio hazard ingestion](#radio-hazard-pipeline)
+
+## Hazard push pipeline
 
 Push notifications (FCM) for riders whose live route is crossed by a newly reported or newly blocking hazard. Direct-to-token delivery — no topics. Full mechanics below; endpoint shapes live in [API → Push](./API.md#push); the mobile implementation contract lives in the app's `documentation/PUSH.md`.
 
@@ -28,7 +39,7 @@ flagService: fresh report ("1" Suggested) or flag newly blocks ("2" Confirmed / 
         rider device (FCM notification)
 ```
 
-## Enqueue triggers
+### Enqueue triggers
 
 A push fans out at two points in a flag's life, blocking types (`FLOOD`, `OBSTRUCTION`, `ACCIDENT`) only:
 
@@ -40,7 +51,7 @@ A push fans out at two points in a flag's life, blocking types (`FLOOD`, `OBSTRU
 
 Task IDs are `hazard-<flagId>-<status>`, so the report push and the later confirm push are distinct jobs — one flag can notify twice. Deny, reject, demote, and unflag enqueue nothing. `service/taskQueueService.ts` loads `@google-cloud/tasks` (pinned **v4.1.0** — v5+ is ESM-only and breaks the CJS build) via dynamic `import()` with a structural client type. Enqueue **fails open**: any error (including missing queue / `NOT_FOUND`) logs and returns `{enqueued: false}` — the flag request always succeeds.
 
-## Delivery
+### Delivery
 
 `service/pushService.ts` (`deliverHazardPush`, via `POST /push/deliver`):
 
@@ -52,7 +63,7 @@ Task IDs are `hazard-<flagId>-<status>`, so the report push and the later confir
 
 Returns `{delivered, skipped}`. Cloud Tasks retries automatically on 5xx — the flag request never waits on delivery.
 
-## Message shape
+### Message shape
 
 Notification (tray-visible, app killed or backgrounded):
 
@@ -64,18 +75,18 @@ Data (in-app handling, all strings): `flagId`, `type`, `status`, `lat`, `lng`, `
 
 Targeting covers route planners and navigators alike — anyone whose `active_routes` geometry still intersects the flag circle.
 
-## Client behavior
+### Client behavior
 
 Tokens are native FCM registration tokens (never Expo push tokens, so the Admin-SDK path works unchanged), registered on login and removed on logout. Foreground receipts and tray taps share one deduped handler: the route screen refreshes pins plus a silent no-fit route refetch (hazard count derives from route warnings); navigation fetches the full flag (`POST /flags/get`, `404` → dropped), speaks the alert, and shows the alert modal with View/Reroute/Dismiss — `CONFIRMED`/`LOCKED` pushes auto-reroute first. Own reports and already-voted flags update pins without popping the modal.
 
-## Data
+### Data
 
 | Collection | Shape |
 |---|---|
 | `fcm_tokens` | doc ID = `userId`; `tokens` (most-recent-first, capped at 5), `updatedAt`. Single-owner by possession: registering a token pulls it from every other uid's array, so an account switch without sign-out can't leave a device buzzing for two accounts |
 | `active_routes` | doc ID = deterministic route key (incl. stops); `userId`, `geometry` (JSON string), `geoCells` (precision-5 cells over the route bbox), `expiresAt` (30 min); rewritten on every `POST /routes` 200 (`recordActiveRoute` is try/catch — it can never fail the request; no write on 409). Expired rows are filtered at read and deleted every 15 min by `sweepActiveRoutes` (garbage collection only — never extends the TTL, see "Known limitation" below) |
 
-## Configuration
+### Configuration
 
 | Var | Default | Purpose |
 |---|---|---|
@@ -89,7 +100,7 @@ Tokens are native FCM registration tokens (never Expo push tokens, so the Admin-
 
 No Tasks/FCM emulators exist — integration tests cover the routes with the gates off, unit tests mock `@google-cloud/tasks` and `messaging.sendEach`.
 
-## Ops
+### Ops
 
 `functions/.env` (gitignored, see `functions/.env.example`) must define `VALHALLA_URL`, `ALLOWED_ORIGINS`, plus all five push vars above. `npm run env:sync-origins` copies `functions/config/allowedOrigins.json` into the `ALLOWED_ORIGINS` line, then `npm run env:check` validates presence, non-emptiness, origin shape, and the deliver-URL shape; both run first in every `firebase deploy` predeploy — a revision can never ship push-dead or CORS-broken. Engine scripts (`setup.sh`, `deploy.sh`) only ever rewrite the `VALHALLA_URL` line (plus the origin sync above).
 
@@ -107,7 +118,7 @@ Typical end-to-end latency is a few seconds (report → task dispatch → FCM �
 
 Device checklist: real Android device with Play Services, notifications allowed, `google-services.json` in place at build time. Fastest server-side test is admin-moderate to `"2"`; the report path needs only a second account whose route crosses the flag.
 
-## Known limitation
+### Known limitation
 
 Push coverage is bounded by the `active_routes` 30-minute TTL. The TTL refreshes only on `POST /routes` — a trip with no reroute loses hazard push once its route doc expires, with no client-visible signal. The 30-minute data sweep (`sweepData`) does not extend coverage; it deletes expired rows sooner, so if anything it makes the expiry arrive marginally earlier. The 3 km proximity poll in the app's navigation screen still covers near-but-off-route hazards, so the app degrades rather than going blind — but polling is not redundant with push, and push is not whole-trip.
 
@@ -192,7 +203,7 @@ only), and refreshed live by the rider client every few minutes while
 matched. Enqueue **fails open** like hazard:
 the ticket mutation always succeeds.
 
-## Push catalog (per event, like the status table)
+### Push catalog (per event, like the status table)
 
 Task names are `dispatch-<ticketId><suffix>` — the suffix must be unique per
 event per ticket, since Cloud Tasks dedupes retries *and* distinct events on
@@ -246,7 +257,7 @@ the name (a repeated suffix silently swallows the later push):
 | Destination declined | `-destination-declined-operator` | operator | "Drop-off declined" | assigned tower |
 | Destination edited | `-destination-updated` | operator | "Drop-off updated" (+ shop name) | assigned tower |
 
-### Delivery priority
+#### Delivery priority
 
 Every dispatch send carries an explicit `android` block, because a bare
 `notification + data` message is delivered at FCM default priority and can
@@ -300,9 +311,9 @@ closed on every unset input: no token, no invoker email, no
 audience URLs — all 403. There is no shared-secret fallback: the canonical
 secret lives in git-crypt as break-glass for reverts, not as a code path.
 
-## Configuration (dispatch)
+### Configuration (dispatch)
 
-### Tow fare (platform rates, record-only)
+#### Tow fare (platform rates, record-only)
 
 Tower billing is formula-driven, unlike shop quotes: `fare = round1k(night × class × (base + perKm × max(0, loadedKm − includedKm)))` with platform fallbacks bike 150k/10k/3km, car 500k/25k/10km, night 1.5× (22–06 ICT), class 1×/2.5×; a TOW provider's own base/per-km overrides the car row within bounds. The loaded leg is frozen at accept (tower eats detours); deadhead bills only on cancel partials from `actual` legs, using traveled distance (a tower that never moved bills 0). Accept stamps `{estimate, ceiling}` (ceiling = estimate × 1.1, binding later restamps); resolve writes `final`; cancel writes a deadhead partial; a genuine breakdown adds loaded distance and records `towFeeHistory` with a replacement cap. `POST /dispatch/fare/estimate` previews pending tows from a viewer position (display-only, never stored). Charges collect through the payment rails (`PAYMENTS.md`): `CASH` confirmed by the operator (`PENDING → CONFIRMED`), `SEPAY` held on the IPN (`PENDING → HELD`), with the commission split snapshotted at charge creation from `platform_config/global`. Full rules in `PAYMENTS.md`.
 
@@ -363,6 +374,543 @@ lists them). The IPN verifies the `Apikey` header against
 `SEPAY_SECRET_KEY`. Rider-visible pushes for payment legs reuse the
 dispatch-push queue; the mobile copy lives in the app's `PUSH.md`.
 
+## Routing pipeline
+
+`POST /routes` resolves one request through the cache, Valhalla, the hazard
+gate and the width gate, then records the live route for hazard push.
+
+```text
+client POST /routes {origin, dest, stops?, widthMeters, vehicleType?}
+        │
+        ▼
+routingService
+  1. cache key origin:stops:dest:widthBucket:costing
+  2. hit → revalidate flags → return {cached: true, routes}
+  3. miss → Valhalla POST /route
+       motor_scooter, or auto for CAR/VAN/TRUCK
+       stop-less requests ask for alternates: 4
+        │
+        ▼
+hazard gate
+  blocking flags + measured zones
+  hit → re-solve with exclude_polygons (up to 4 attempts)
+  cascade → corridor steering (up to 3 anchored solves)
+  still blocked → soft-blocked option with hazards
+        │
+        ▼
+width gate
+  incompatible segments inside the width pseudo-radius
+        │
+        ▼
+persist routing_cache (30-day TTL)
+record active_routes (30-minute TTL) for hazard push
+        │
+        ▼
+{source: "valhalla" | "cache" | "detour", routes, hazards?}
+```
+
+- The cache key includes stops, width bucket and costing; car and scooter
+  requests never share an entry. Stop-less responses carry up to 5 options;
+  requests with stops return 1.
+- Detours are not cached. A blocked option returns raw geometry plus
+  `hazards` instead of `409`; `409` is reserved for an origin, stop or
+  destination inside a flag zone, width-only blocks and unreachable engine
+  paths.
+- Every 200 response rewrites `active_routes`, which the hazard push pipeline
+  uses to find riders whose route still crosses a newly blocking flag.
+- Engine behavior, image settings and limits are in
+  [ENGINES.md](./ENGINES.md#routing-engine). Cache keys, TTLs and sweeps are
+  in [CACHE.md](./CACHE.md).
+
+## Radio hazard pipeline
+
+Server-side listener for VOH3 FM 95.6 - Giao thông đô thị, the HCMC-only
+traffic channel. It transcribes traffic audio with PhoWhisper, extracts
+`FLOOD`, `ACCIDENT`, `OBSTRUCTION` and `CONGESTION` candidates, geocodes
+them against a local HCMC gazetteer, and publishes through the backend. Setup, hardware and
+model sizing are in [RADIO.md](./RADIO.md).
+
+### Capture and queue
+
+The segmenter writes 30-second MP3 files. The worker never processes the
+newest file, because that is the file ffmpeg may still be writing. It
+enqueues only closed segments, and finalizes the last file after
+`RADIO_SEGMENT_FINALIZE_SECONDS` when the stream stops producing a newer
+file.
+
+Jobs are persisted in `/data/queue.db` with `PENDING`, `RUNNING`, `DONE`
+and `FAILED` states. A `RUNNING` job is returned to `PENDING` on startup,
+failed jobs retry up to three times, and failed audio is moved to
+`runtime/failed/`. The worker keeps one completed segment long enough to
+build a 5-second overlap window (`RADIO_SEGMENT_OVERLAP_SECONDS`) with the
+next segment, then deletes it unless `RADIO_KEEP_AUDIO=true`.
+
+Each processed segment also gets a short rolling copy under
+`runtime/recent/<source>/`, retained for `RADIO_RECENT_AUDIO_MINUTES` (30) and
+capped by `RADIO_RECENT_AUDIO_MAX_BYTES`. This buffer is separate from
+`RADIO_KEEP_AUDIO`; it exists so an empty or suspicious window can be
+reprocessed. Transcript records carry `segmentStart`, `segmentEnd`,
+`processedAt`, `durationSeconds` and `gapBeforeSeconds`. A
+`gapBeforeSeconds` above `RADIO_GAP_WARN_SECONDS` (45) emits a `gap` event,
+and `RADIO_EMPTY_STREAK_WARN` (3) consecutive empty or too-short segments
+emit an `empty_streak` event. Both alerts appear in `/health` and
+`radiotop`.
+
+A missing segment really is missing audio: the 5-second overlap only covers
+the boundary between adjacent segments and cannot recover a whole 30-second
+segment. The recent-audio buffer covers at most its configured retention
+window.
+
+The ASR stage re-chunks each segment into silence-aligned windows of at most
+24 seconds before decoding. This keeps every decode inside the model's
+30-second window and avoids the tail audio that faster-whisper otherwise
+drops at long-form boundaries.
+
+The queue and capture health are exposed by `GET /health` under `queue`;
+`capture_last_segment_at` reports the newest segment timestamp. ffmpeg is
+configured with reconnect and a 15-second read timeout; if the segment files
+stop growing for `2 × segment_seconds + 30`, the capture process is restarted.
+For HLS sources the `-reconnect_at_eof` flag is omitted, because it makes
+ffmpeg reconnect at the end of each playlist window instead of refreshing the
+live playlist. ffmpeg stderr is appended to `runtime/capture.log`.
+
+### Deployment modes
+
+| Mode | Build | Host | Use |
+|---|---|---|---|
+| `LL` | local Docker build | local machine | First test, Raspberry Pi 5, no cloud runtime |
+| `LC` | local Docker build | cloud VM | Same image, cloud host, local build |
+| `CC` | Cloud Build | cloud VM | CI-built image, cloud host |
+
+The model size is a separate choice:
+
+| Variable | Values |
+|---|---|
+| `ASR_BACKEND` | `transformers`, `faster-whisper` |
+| `ASR_MODEL` | `vinai/PhoWhisper-tiny`, `vinai/PhoWhisper-base`, `vinai/PhoWhisper-small`, `vinai/PhoWhisper-medium`, `vinai/PhoWhisper-large` |
+| `ASR_COMPUTE_TYPE` | `int8`, `float16`, `float32` for faster-whisper |
+| `ASR_DEVICE` | `cpu`, `cuda` |
+
+The same image serves all modes. Only the build/deploy path and the model
+selection change.
+
+### Architecture
+
+```text
+VOH3 FM 95.6 stream
+        │
+        ▼
+ffmpeg segmenter
+  30-second MP3 segments
+  reconnect + stall watchdog
+        │
+        ▼
+closed-segment queue
+  SQLite job states, retries
+  5-second overlap window
+        │
+        ▼
+active-window gate
+  RADIO_ACTIVE_WINDOWS
+        │
+        ▼
+PhoWhisper ASR
+  silence-aligned <24 s windows
+  faster-whisper int8 or transformers
+        │
+        ▼
+keyword gate
+  FLOOD / ACCIDENT / OBSTRUCTION / CONGESTION
+        │
+        ▼
+local rules or POST /radio/extract
+  Gemini returns locationText
+  backend MapTiler geocodes it
+        │
+        ▼
+dry-run outbox
+  or POST /radio/publish
+        │
+        ▼
+backend flag + hazard-push
+```
+
+The Listener Layer is represented by `RADIO_ACTIVE_WINDOWS` in the starter.
+A jingle fingerprint and an audio classifier are the next optimisation; the
+current version transcribes every segment inside the active windows and then
+filters on the transcript.
+
+### Gazetteer
+
+The gazetteer is a local dictionary of HCMC places, not a general geocoder.
+The checked-in `infra/radio/data/hcmc_gazetteer.json` is generated from the
+Vietnam OSM extract (`infra/valhalla/region.osm.pbf`) with `osmium`:
+
+```bash
+cd infra/radio
+python3 -m venv .venv-gazetteer
+.venv-gazetteer/bin/pip install osmium
+PYTHON_BIN=.venv-gazetteer/bin/python bash scripts/build_gazetteer.sh
+```
+
+The current build has about 39,000 named features:
+
+- roads, including residential and service roads
+- bridges, tunnels and motorway junctions
+- wards, quarters, villages and neighbourhoods
+- named landmarks such as hospitals, schools, markets, parks and stations
+
+Each entry keeps the canonical name, normalized aliases, coordinates, kind,
+priority, OSM IDs, up to 100 sampled way centres, and spatial components.
+A component is a group of points no more than 1.5 km apart; disconnected
+same-name roads are stored separately instead of being merged into one
+city-wide point cloud. The builder emits the same components for newly
+generated artifacts, and the runtime derives them for older flat entries.
+Prefix variants such as `Nguyễn Văn Linh` and `Đường Nguyễn Văn Linh` are
+merged at load time. When two entries share an alias, the entry whose
+canonical name equals the alias wins; this prevents a small alley named after
+a major road from shadowing the road itself.
+
+`infra/radio/data/hcmc_boundary.json` is the city scope used for clipping and
+validation. It contains the 21 pre-merger district polygons from OSM relation
+`1973756` version 200 plus a Thủ Đức fallback box; the old Thủ Đức relation was
+deleted before its boundary ways were rebuilt. The polygons are simplified to
+about 2,500 points. The backend drops candidate components with no point
+inside this boundary, so a same-name road in Bình Dương, Đồng Nai, Long An or
+Bà Rịa-Vũng Tàu cannot pull an incident out of the city.
+
+Aliases come from `name`, `name:en`, `alt_name`, `old_name`, `official_name`
+and `ref`, plus `infra/radio/data/gazetteer_overrides.json` for ASR-specific
+forms such as `dau day` for Dầu Giây and `quoc lo mot a` for Quốc lộ 1A.
+The same file pins HCMC coordinates for short features that also exist
+elsewhere in the metro extract. Long roads such as `Nguyễn Hữu Cảnh`,
+`Huỳnh Tấn Phát` and `Cách Mạng Tháng Tám` keep their OSM geometry instead
+of being replaced by one manual point. Route aliases such as `quoc lo 1a`
+are attached to `Quốc lộ 1`, so the long road keeps all of its components.
+
+Usage in the pipeline:
+
+1. The transcript is normalized: lowercase, `đ` → `d`, diacritics removed,
+   punctuation collapsed.
+2. `Gazetteer.match` scans normalized aliases and returns candidates with
+   coordinates and a match score.
+3. Local rules first remove advisory sentences introduced by
+   `Quý thính giả`, `Quý vị`, `Người dân` and `Tài xế`, then take the road
+   named after `tuyến đường`, `trên đường`, `đại lộ` or `quốc lộ`. For a long
+   road they choose the segment point nearest the cross-street or landmark
+   anchors in the same sentence, such as `Tây Thạnh` and `An Sương` for
+   `Trường Chinh`. This avoids the road-wide centroid and the alternate
+   routes in the advisory sentence.
+4. Gemini receives the transcript and optional candidates, including their
+   component arrays; it returns a specific `locationText`, not a coordinate.
+5. The backend selects the road component nearest `fromText`, `toText` or
+   `landmarkText`, then picks the point in that component closest to the
+   anchors. A point more than 12 km from its nearest anchor is rejected.
+   Ward anchors are ignored when a specific landmark, bridge or junction is
+   present; a ward alone cannot pull a long road into another district.
+6. If a name has multiple disconnected components and no anchors, MapTiler
+   disambiguates it. The geocoded point is snapped to the nearest component
+   within 2 km; if MapTiler is unavailable or no component is that close, the
+   location is rejected rather than falling back to the largest component.
+7. When anchors exist but no local point is available, MapTiler is the
+   fallback; the result must still pass the HCMC/exclusion and drift checks.
+   A road candidate never falls back to its city-wide centroid.
+8. Candidate geometry is clipped to `hcmc_boundary.json`, and the final point
+   must fall inside one of its polygons. The broad bounding box is only a
+   fast pre-check.
+9. No resolved location means `needs_location`; it is not auto-published.
+
+The safety boundary is unchanged: a vague phrase such as “gần cầu Sài Gòn”
+must resolve to a known bridge, street or junction before a flag can be
+created. The OSM component geometry is the primary local source; MapTiler is
+the cross-check for ambiguous long roads and the fallback when no component
+is available. The OSM data is ODbL and the gazetteer should be rebuilt when
+the extract is refreshed.
+
+### Extraction and Gemini
+
+Local rules remain the default and work offline:
+
+```text
+RADIO_EXTRACTOR=rules
+```
+
+The rule engine splits the bulletin into sections at cue phrases such as
+`Mở đầu bản tin`, `Chuyển sang` and `Cuối cùng là`, then uses phrase-level
+lists for `FLOOD`, `ACCIDENT`, `OBSTRUCTION` and `CONGESTION` and chooses
+the nearest
+gazetteer candidate around each hazard phrase. Each section is also cut at the
+first `Quý thính giả` / `Quý vị` advisory sentence after a hazard, so alternate
+routes such as `chuyển hướng sang` are not published as the hazard location.
+The lists cover Vietnamese reporting variants such as
+`ngập sâu`, `ngập lút bánh`, `triều cường`, `va chạm liên hoàn`, `va quẹt`,
+`tông vào đuôi`, `lật xe`, `cây bật gốc`, `sạt lở`, `sập mái che`,
+`rào chắn`, `nút thắt cổ chai`, `thu hẹp lòng đường` and
+`xe tải gặp sự cố`.
+
+Congestion is a first-class `CONGESTION` incident (`kẹt xe`, `ùn tắc`,
+`ùn ứ`, `dồn ứ`, `lưu thông chậm`, `xếp hàng dài`, and similar phrases).
+A congestion-only report with a specific location creates a short-lived flag
+with `LOW`, `MEDIUM` or `HIGH` severity. A hazard plus congestion publishes
+only the hazard; congestion caused by a hazard is linked to it without a
+second push.
+
+When a flood report also mentions `xe chết máy` or `xe hỏng`, the vehicle
+breakdown is treated as a consequence of the flood and does not create a
+second obstruction. An accident with a vehicle breakdown or vehicles lying
+`chắn ngang` is likewise kept as the accident, while an independent blockage
+such as `cây đổ` or a construction `rào chắn` remains a separate obstruction.
+A standalone `xe gặp sự cố`, `xe chết máy` or `xe hỏng` that blocks traffic is
+`OBSTRUCTION`, not `ACCIDENT`. `ACCIDENT` requires collision language such as
+`va chạm`, `tông`, `lật xe` or `tai nạn`.
+
+Location resolution prefers a specific road, bridge, tunnel or junction over a
+ward or neighbourhood. If Gemini puts a ward in `roadText` but the transcript
+also contains a road or bridge, the backend re-resolves using `locationText`
+and returns the specific feature as `matchedLabel`.
+Non-traffic incidents such as `tai nạn lao động` are ignored.
+
+Gemini is used as a semantic gate and for language and location anchors, not
+for coordinates. It decides whether the transcript describes a real traffic
+incident and returns a specific `locationText` plus `roadText`, `fromText`,
+`toText` and `landmarkText`. The backend grounds those anchors with MapTiler
+or the gazetteer. Direct LLM coordinate generation is not used because
+ungrounded coordinates are not reliably accurate.
+
+For Gemini extraction:
+
+```text
+RADIO_EXTRACTOR=gemini
+RADIO_EXTRACT_URL=https://api-pgjgmzblba-as.a.run.app/radio/extract
+RADIO_EXTRACT_SECRET=<RADIO_INGEST_SECRET>
+```
+
+The radio gate rejects candidates outside the HCMC box and excluded regional
+corridors before Gemini. The backend exclusion list also covers `Dầu Giây`
+and `Cầu Phú Cường`, which fall inside the broad bounding box but outside the
+HCMC scope. Hot mode lasts `RADIO_GATE_HOT_MINUTES` (default 5)
+and only calls Gemini while a hazard/congestion keyword or strong phrase is
+present. Congestion phrases allow up to two filler words between tokens, so
+`di chuyển rất chậm` and `xe đông chậm` reach Gemini; hazard, strong, and
+negative phrases remain exact to avoid matching `va xe đông chậm` as
+`va cham`.
+
+The local incident API defaults to a grouped view: duplicate rows are hidden,
+low-confidence rows remain as candidates, and `view=raw` keeps the full
+JSONL audit trail. A row is confirmed only when confidence, type, HCMC
+bounds, and excluded-corridor checks all pass.
+
+Radio incidents match all active flags near the reported point, not only
+flags previously created by radio. A rider `SUGGESTED` hazard is promoted to
+`CONFIRMED` when radio corroborates it; `CONFIRMED` and `LOCKED` flags keep
+their status; expired/rejected flags are not reused. The rider reporter,
+votes, photos, and note are preserved, while radio adds mentions, station
+names, `radioMentionCount`, and `radioLastSeenAt`. A radio clear requests
+admin review for user-created flags instead of expiring them immediately.
+Cleared flags are expired, not hard-deleted; the expiry sweep sends a
+`REMOVED` push. Expired/rejected flags older than `FLAG_ARCHIVE_DAYS`
+(default 90) are moved to `flags_archive` by the data sweep.
+
+The radio container sends `source`, `transcript` and optional gazetteer
+candidates, including up to 100 sampled way centres and their spatial
+components per candidate. The backend endpoint:
+
+- owns `GEMINI_API_KEY` and `MAPTILER_KEY`; neither key reaches the radio
+  container;
+- asks Gemini for schema-constrained JSON with `isTrafficIncident`, `reason`,
+  `evidenceQuote` and location anchors;
+- rejects non-traffic transcripts such as history, health, ads and music;
+  accepts congestion when it has a specific HCMC location and active wording;
+- verifies that `evidenceQuote` is a verbatim substring of the transcript;
+- chooses the component and point nearest the anchors when the candidate has
+  geometry, then uses MapTiler only to disambiguate a long road without
+  anchors or when no local component is available;
+- validates type, confidence, bounds, feature kind and quote length;
+- returns exactly the body accepted by `POST /radio/publish`, plus a
+  `decision` object for logging.
+
+MapTiler configuration:
+
+```text
+MAPTILER_KEY=<same MapTiler key used by FE/MOBILE>
+MAPTILER_GEOCODE_BBOX=106.3,10.3,107.2,11.2
+MAPTILER_GEOCODE_PROXIMITY=106.7,10.776
+MAPTILER_GEOCODE_LANGUAGE=vi
+MAPTILER_GEOCODE_COUNTRY=vn
+MAPTILER_GEOCODE_TIMEOUT_MS=10000
+```
+
+`POST /radio/geocode` exposes the same geocoder to local rules and
+setup checks.
+
+Print the final request without publishing:
+
+```bash
+docker compose run --rm radio \
+  python -m app.cli extract /data/test.mp3
+```
+
+If Gemini is unavailable, the run fails and writes an error result rather
+than silently falling back to rules.
+
+Key handling:
+
+- `functions/config/gemini.json` is git-crypt protected.
+- `npm run setup:secrets` syncs it into `GEMINI_API_KEY` and `GEMINI_MODEL`.
+- `MAPTILER_KEY` is the same public MapTiler key used by FE/MOBILE, kept in
+  the backend environment and never sent to the radio container.
+- Never commit a plaintext Gemini key or copy the decrypted file into an
+  image.
+- Keys are never written to logs.
+- For `CC`, use Secret Manager or a Cloud Build secret as an alternative.
+
+### ASR runtime
+
+The radio image supports both Transformers and faster-whisper. For live
+capture, use faster-whisper with a CTranslate2 int8 model:
+
+```bash
+cd infra/radio
+bash scripts/convert_model.sh small
+bash scripts/convert_model.sh medium
+```
+
+Then set:
+
+```text
+ASR_BACKEND=faster-whisper
+ASR_MODEL=/models/phowhisper-small-ct2
+ASR_COMPUTE_TYPE=int8
+ASR_BEAM_SIZE=5
+ASR_CPU_THREADS=8
+ASR_VAD_FILTER=true
+ASR_CONDITION_ON_PREVIOUS_TEXT=false
+```
+
+Measured on the current 24-thread CPU host with the 38-second test clip:
+
+| Runtime | Model | Time | Notes |
+|---|---|---:|---|
+| Transformers | PhoWhisper-medium | ~3–5 min | CPU float32, not live |
+| faster-whisper int8 | PhoWhisper-medium | ~25 s | Better accuracy, batch use |
+| faster-whisper int8 | PhoWhisper-small | ~9–18 s | Live default |
+
+The image pins `av<19` because faster-whisper 1.2.1 is incompatible with
+PyAV 19. Bump that pin only after faster-whisper releases the
+`metadata_errors` compatibility fix.
+
+### Publishing
+
+The starter defaults to `RADIO_DRY_RUN=true` and
+`RADIO_PUBLISH_ENABLED=false`. Every decision is written as JSON under
+`runtime/outbox/` with one of:
+
+- `dry_run`
+- `publish_disabled`
+- `api_not_configured`
+- `api`
+- `api_error`
+
+To publish through the backend:
+
+```bash
+RADIO_DRY_RUN=false
+RADIO_PUBLISH_ENABLED=true
+```
+
+Set `apiUrl` and `apiSecret` in `config/radio.json`. The endpoint is:
+
+```text
+POST /radio/publish
+X-Radio-Secret: <RADIO_INGEST_SECRET>
+```
+
+The backend handling in `functions/service/radioService.ts`:
+
+- validates the three hazard types, HCMC bounds and confidence;
+- creates a status `2` flag with `source: "RADIO"`, `sourceDetail`,
+  `confidence`, `lastSeenAt` and `mentionCount`;
+- deduplicates across sources by type, distance, corridor label and
+  type-specific time windows; merges mentions and upgrades
+  `CONGESTION` when a hazard arrives;
+- accepts `repeat: true` for host reminders; it only touches an existing
+  active flag, extends TTL and mention count, and never creates or pushes;
+- rate-limits to 10 radio flags per hour;
+- enqueues the existing `hazard-push` for confirmed flags;
+- expires matching radio flags when `cleared` is true;
+- invalidates the flag cache.
+
+The flag shape is:
+
+```json
+{
+  "type": "FLOOD",
+  "status": "2",
+  "lat": 10.7997,
+  "lng": 106.7218,
+  "radiusMeters": 200,
+  "reporterUid": "system-radio",
+  "reporterTrust": 100,
+  "note": "VOH3 FM 95.6 - Giao thông đô thị ...",
+  "source": "RADIO",
+  "sourceDetail": {
+    "station": "VOH3 FM 95.6 - Giao thông đô thị",
+    "frequency": "FM 95.6 MHz",
+    "heardAt": "2026-11-25T02:00:00+00:00",
+    "segment": "segment-20261125-090000.mp3"
+  },
+  "confidence": 0.94,
+  "lastSeenAt": "2026-11-25T02:00:00+00:00",
+  "mentionCount": 1
+}
+```
+
+The mobile and web admin UIs do not yet show `source` or radio candidates;
+that is the remaining integration work. Routing already sees the confirmed
+flag on the next route request.
+
+### Backend integration later
+
+The publish endpoint and flag source fields are in place. Remaining work:
+
+- A source/radio filter and badge in `FlagsPanel`.
+- A radio monitor panel with live status, candidates, pause and expire.
+- `radio_incidents` / `radio_runs` collections for queued low-confidence
+  candidates and run health.
+- A mobile “Radio” badge and “heard at” time.
+- A reserved system reporter identity for radio flags.
+
+### Current limitations
+
+- The audio gate is schedule-based; jingle fingerprinting and an audio
+  classifier are not implemented yet.
+- The gazetteer is OSM-derived but still needs periodic rebuilds; name
+  collisions across districts remain ambiguous without district context.
+- A long road without a cross-street or landmark anchor still falls back to
+  the road centroid, so the result is approximate and only the radius marks
+  the uncertainty.
+- The backend publish path and engine control panel are in place; radio
+  candidate review, the flag source badge and the live radio monitor are
+  still pending.
+- Gemini extraction is optional; the default local rules remain conservative
+  and may choose one nearby candidate when a report names several places.
+- No Cloud Build, Artifact Registry or deployment scripts for LC/CC yet.
+- Radio stream permission and terms still need to be confirmed.
+- Model licences: PhoWhisper is BSD-3-Clause per its model card; Whisper is
+  MIT; faster-whisper and CTranslate2 are MIT; OSM data requires ODbL
+  attribution.
+
+### Next steps
+
+1. Run the LL stack on the Pi with 30–60 minutes of recorded VOH3 FM 95.6
+   audio and inspect transcripts.
+2. Measure real-time factor and temperature for PhoWhisper-small and medium.
+3. Label 100–200 clips and tune the keyword gate and confidence threshold.
+4. Add jingle fingerprinting or a small traffic/non-traffic audio classifier
+   to cut ASR load.
+5. Add LC/CC build and deploy scripts after LL is stable.
+6. Add the backend Gemini extraction proxy and the admin radio monitor.
+
 ## Testing
 
 | File | Covers |
@@ -370,3 +918,5 @@ dispatch-push queue; the mobile copy lives in the app's `PUSH.md`.
 | `test/unit/service/taskQueueService.test.ts` | Idle when disabled / non-blocking type / missing config; dedup name + OIDC body; `ALREADY_EXISTS` → enqueued; other errors fail open |
 | `test/unit/service/pushService.test.ts` | Skipped when FCM off / unknown / non-pushable flag; suggested flags deliver; reporter excluded; live geometry re-match notifies only crossing routes; dead-token prune |
 | `test/integration/push.test.ts` | Register 201 + 5-token cap + dedupe; unregister true/false; deliver 403 without queue header; skipped with FCM off; `POST /routes` writes the `active_routes` doc |
+| `test/unit/service/radioService.test.ts` | Radio publish validation, dedupe, clearing and push enqueue |
+| `test/unit/utils/valhalla.test.ts`, `test/unit/service/routing/corridor.test.ts` | Valhalla request shape, alternates, exclusion rings and corridor steering |

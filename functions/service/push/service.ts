@@ -106,11 +106,16 @@ const deliverHazardPush = async (input: {
     typeof (flag as {reporterUid?: unknown}).reporterUid === "string" ?
     (flag as {reporterUid: string}).reporterUid :
     "";
+  const severity = !removed &&
+    typeof (flag as {severity?: unknown}).severity === "string" ?
+    (flag as {severity: string}).severity :
+    "";
   if (
     !removed &&
     (!BLOCKING_TYPES.includes(type) ||
       (!BLOCKING_STATUSES.includes(status) &&
-        status !== STATUS_FLAGS.SUGGESTED))
+        status !== STATUS_FLAGS.SUGGESTED) ||
+      (type === "CONGESTION" && status === STATUS_FLAGS.SUGGESTED))
   ) {
     return {delivered: 0, skipped: true};
   }
@@ -185,6 +190,7 @@ const deliverHazardPush = async (input: {
           lat: String(lat),
           lng: String(lng),
           radiusMeters: String(radius),
+          ...(severity ? {severity} : {}),
           ...(removed ? {removed: "true"} : {}),
         },
       })),

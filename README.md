@@ -27,7 +27,7 @@ Local emulators: Firestore `localhost:8080`, Auth `localhost:9099`, Storage `loc
 ## Base URL
 
 ```
-https://asia-southeast1-roadassistapp-c2e37.cloudfunctions.net/api
+https://api-pgjgmzblba-as.a.run.app
 ```
 
 All endpoints return JSON. Requests with a body must send `Content-Type: application/json`.
@@ -60,7 +60,7 @@ Clients can fetch the mapping at runtime via `POST /roles/all`, or resolve the c
 
 ## Secrets
 
-`functions/config/serviceAccountKey.json` and `functions/config/firebaseConfig.json` are git-crypt protected. Cloning requires `git-crypt unlock` with the repo key — otherwise those files check out as ciphertext.
+`functions/config/serviceAccountKey.json`, `firebaseConfig.json`, `gemini.json`, `radioIngestSecret.json` and `engineRegistrySecret.json` are git-crypt protected. Cloning requires `git-crypt unlock` with the repo key — otherwise those files check out as ciphertext. `gemini.json` holds the Gemini API key for the later radio extraction proxy; `radioIngestSecret.json` authenticates `/radio/publish`.
 
 Push delivery (`/push/deliver`, `/dispatch/deliver`) authenticates via
 `PUSH_DELIVER_SECRET`, whose canonical copy is the git-crypt protected
@@ -109,9 +109,28 @@ See [Architecture → Firestore Indexes](./documentation/ARCHITECTURE.md#firesto
 
 ## Routing Engine Ops
 
-`POST /routes` solves via a self-hosted Valhalla instance (`motor_scooter` costing, hazard/width closures passed per request as `exclude_polygons`) and is designed for a **scale-to-zero** engine — cost-per-request (~$0.5–1.5/mo at trial scale, storage included) instead of an always-on instance (~$190/mo at 8Gi/2vCPU). The engine is **provisioned by deploy, not by hand**: `infra/valhalla/` holds the `Dockerfile` (Vietnam tiles baked in as `tiles.tar`); `bash infra/valhalla/setup.sh` — run via `deploy:all` or standalone, not as a functions predeploy hook (predeploy runs only `env:check`, `lint`, `build`, `test:all`) — builds the image via Cloud Build only when the Dockerfile changes, deploys Cloud Run `valhalla` (`--min-instances=0 --max-instances=2`), writes `VALHALLA_URL` into `functions/.env`, and smoke-tests the live engine (route + polygons). Standalone: `npm run valhalla:setup` from `functions/`. Engine mode is picked by `VALHALLA_MODE`: `cloud` (default, non-interactive safe), `local` (local docker build + push, skips the Cloud Build bill), or `dev` (local build + local `valhalla_service` container at `http://localhost:8002`, emulator-only) — unset + TTY prompts for a choice. `npm run valhalla:remove` tears the engine down (service + images + local container + `VALHALLA_URL`).
+`POST /routes` solves via a self-hosted Valhalla instance (`motor_scooter` costing, hazard/width closures passed per request as `exclude_polygons`) and is designed for a **scale-to-zero** engine — cost-per-request (~$0.5–1.5/mo at trial scale, storage included) instead of an always-on instance (~$190/mo at 8Gi/2vCPU). The engine is **provisioned by deploy, not by hand**: `infra/valhalla/` holds the `Dockerfile` (Vietnam tiles baked in as `tiles.tar`); `bash infra/valhalla/setup.sh` — run via `deploy:all` or standalone, not as a functions predeploy hook (predeploy runs only `env:check`, `lint`, `build`, `test:all`) — builds the image via Cloud Build only when the Dockerfile changes, deploys Cloud Run `valhalla` (`--min-instances=0 --max-instances=2`), writes `VALHALLA_URL` into `functions/.env`, and smoke-tests the live engine (route + polygons). Standalone: `npm run valhalla:setup` from `functions/`. `VALHALLA_DATA_REFRESH=on` switches to a data-less engine with a GCS tile volume and a weekly Cloud Run Job/Scheduler refresh (`infra/valhalla/refresh.sh`); default is off. Engine mode is picked by `VALHALLA_MODE`: `cloud` (default, non-interactive safe), `local` (local docker build + push, skips the Cloud Build bill), or `dev` (local build + local `valhalla_service` container at `http://localhost:8002`, emulator-only) — unset + TTY prompts for a choice. `npm run valhalla:remove` tears the engine down (service + images + local container + `VALHALLA_URL`).
 
 Relevant functions env vars: `VALHALLA_URL` (deploy-managed), `ROUTING_CACHE_TTL_SECONDS` (route-cache TTL; prod recommendation `7776000` = 90 d for cache warmth). The service tolerates cold boots with a 15 s fetch timeout + one retry. See [Infrastructure](./documentation/INFRASTRUCTURE.md), [Deploy](./documentation/DEPLOY.md), [Architecture](./documentation/ARCHITECTURE.md) (engine-economics decision record) and [Caching](./documentation/CACHE.md).
+
+## Radio Hazard Pipeline (local LL)
+
+`infra/radio/` contains the PhoWhisper-based VOH3 FM 95.6 pipeline.
+It runs as a local Docker Compose stack in `LL` mode, writes dry-run JSON to
+`runtime/outbox`, and does not provision any GCP resource yet.
+`setup.sh -ll` chooses the PhoWhisper model and host (here or a Pi over
+Tailscale SSH), builds on the dev machine and transfers the arm64 image.
+Live flags go through the internal `POST /radio/publish` endpoint. Local rules
+are the default; `RADIO_EXTRACTOR=gemini` uses the backend
+`POST /radio/extract` endpoint, Gemini for location text and MapTiler for
+coordinates, with the OSM-derived HCMC gazetteer as fallback.
+For live capture, use faster-whisper int8 or keep the segment queue ahead of
+the model; sizes and conversion steps are in
+[Radio setup](./documentation/RADIO.md). LL/LC/CC modes, pipeline mechanics,
+the gazetteer and publishing are in
+[Pipelines](./documentation/PIPELINES.md#radio-hazard-pipeline). Engine/node
+registration, the node agent, admin commands and log downloads are in
+[Engines](./documentation/ENGINES.md).
 
 Hazard push (FCM + Cloud Tasks) is env-gated and idle unless enabled. One-time setup creates the queue and grants the two IAM bindings (queue-enqueue + function-invoke, single service account by default):
 
@@ -121,7 +140,7 @@ GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:setup
 GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:check   # verify only; exit 1 if anything is missing
 ```
 
-`TASK_INVOKER_EMAIL` defaults to the `api` function's runtime service account — set it explicitly only if you ever want a separate invoker identity. Then set `FCM_ENABLED=true`, `CLOUD_TASKS_ENABLED=true`, `PUSH_DELIVER_URL` (the deployed `/push/deliver` URL), and optionally `TASK_QUEUE_LOCATION` / `FUNCTION_REGION` (both default `asia-southeast1`). Whoever runs setup needs IAM-grant rights on the project. Full pipeline mechanics, config reference, and tests: [Pipeline](./documentation/PIPELINE.md). Endpoint shapes: [API → Push](./documentation/API.md#push).
+`TASK_INVOKER_EMAIL` defaults to the `api` function's runtime service account — set it explicitly only if you ever want a separate invoker identity. Then set `FCM_ENABLED=true`, `CLOUD_TASKS_ENABLED=true`, `PUSH_DELIVER_URL` (the deployed `/push/deliver` URL), and optionally `TASK_QUEUE_LOCATION` / `FUNCTION_REGION` (both default `asia-southeast1`). Whoever runs setup needs IAM-grant rights on the project. Full pipeline mechanics, config reference, and tests: [Pipelines](./documentation/PIPELINES.md). Endpoint shapes: [API → Push](./documentation/API.md#push).
 
 ## Full Documentation
 
@@ -132,7 +151,7 @@ GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:check   # verify only; exit 1 if
 - [Request Schemas](./documentation/SCHEMA.md) — Per-endpoint validation rules
 - [Status Codes](./documentation/STATUS.md) — Numeric status codes, the statuses collection, POST /statuses
 - [Caching](./documentation/CACHE.md) — In-process LRU namespaces + Firestore route cache
-- [Pipeline](./documentation/PIPELINE.md) — Hazard push pipeline (Cloud Tasks + FCM)
+- [Pipelines](./documentation/PIPELINES.md) — Hazard push, dispatch push, payments, routing and radio ingestion
 - [Trust, standing, ratings and points](./documentation/TRUST.md) — Reputation signals, rating window, points reconciliation, reporter scope
 - [Cases and appeals](./documentation/APPEALS.md) — Unified Cases queue, report/dispute/rating decisions, appeal intake
 - [Testing](./documentation/TESTING.md) — Jest unit/integration harness

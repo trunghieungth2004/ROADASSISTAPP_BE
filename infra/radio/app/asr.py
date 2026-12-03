@@ -1,0 +1,235 @@
+import os
+import subprocess
+import tempfile
+import threading
+import wave
+from typing import Any
+
+import numpy as np
+
+from .config import Settings
+
+
+def _normalise_chunks(chunks: Any) -> list[dict[str, Any]]:
+    if not isinstance(chunks, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        timestamp = chunk.get("timestamp")
+        if isinstance(timestamp, tuple):
+            timestamp = list(timestamp)
+        result.append(
+            {
+                "text": str(chunk.get("text", "")).strip(),
+                "timestamp": timestamp,
+            }
+        )
+    return result
+
+
+def prepare_audio(path: str) -> str:
+    handle, target = tempfile.mkstemp(suffix=".wav")
+    os.close(handle)
+    completed = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            path,
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            target,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        if os.path.exists(target):
+            os.unlink(target)
+        raise RuntimeError(completed.stderr.strip() or "ffmpeg conversion failed")
+    return target
+
+
+def _read_wav(path: str) -> tuple[np.ndarray, int]:
+    with wave.open(path, "rb") as handle:
+        sample_rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    return samples, sample_rate
+
+
+def _silence_midpoints(
+    samples: np.ndarray,
+    sample_rate: int,
+    frame_seconds: float = 0.02,
+    min_silence_seconds: float = 0.30,
+) -> list[float]:
+    frame_size = max(1, int(sample_rate * frame_seconds))
+    usable = len(samples) // frame_size * frame_size
+    if usable == 0:
+        return []
+    frames = samples[:usable].reshape(-1, frame_size)
+    energy = np.sqrt(np.mean(frames * frames, axis=1))
+    threshold = max(0.0015, float(np.percentile(energy, 95)) * 0.02)
+    quiet = energy < threshold
+    midpoints: list[float] = []
+    index = 0
+    minimum = max(1, int(min_silence_seconds / frame_seconds))
+    while index < len(quiet):
+        if not quiet[index]:
+            index += 1
+            continue
+        end = index
+        while end < len(quiet) and quiet[end]:
+            end += 1
+        if end - index >= minimum:
+            midpoints.append((index + end) / 2 * frame_seconds)
+        index = end
+    return midpoints
+
+
+def _chunk_bounds(
+    samples: np.ndarray,
+    sample_rate: int,
+    max_chunk_seconds: float = 24.0,
+    min_chunk_seconds: float = 6.0,
+    pad_seconds: float = 0.12,
+) -> list[tuple[float, float]]:
+    duration = len(samples) / sample_rate
+    if duration <= max_chunk_seconds:
+        return [(0.0, duration)]
+    cuts = _silence_midpoints(samples, sample_rate)
+    bounds: list[tuple[float, float]] = []
+    start = 0.0
+    while duration - start > max_chunk_seconds:
+        low = start + min_chunk_seconds
+        high = start + max_chunk_seconds
+        choices = [cut for cut in cuts if low <= cut <= high]
+        cut = choices[-1] if choices else high
+        bounds.append((start, cut))
+        start = cut
+    bounds.append((start, duration))
+    padded: list[tuple[float, float]] = []
+    for start, end in bounds:
+        padded.append(
+            (
+                max(0.0, start - pad_seconds),
+                min(duration, end + pad_seconds),
+            )
+        )
+    return padded
+
+
+class AsrEngine:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._lock = threading.Lock()
+        self._transformers_pipe = None
+        self._faster_model = None
+
+    def _load(self) -> None:
+        if self.settings.asr_backend == "faster-whisper":
+            from faster_whisper import WhisperModel
+
+            self._faster_model = WhisperModel(
+                self.settings.asr_model,
+                device=self.settings.asr_device,
+                compute_type=self.settings.asr_compute_type,
+                cpu_threads=self.settings.asr_cpu_threads,
+            )
+            return
+        import torch
+        from transformers import pipeline
+
+        device = 0 if self.settings.asr_device == "cuda" else -1
+        dtype = torch.float16 if device == 0 else torch.float32
+        self._transformers_pipe = pipeline(
+            "automatic-speech-recognition",
+            model=self.settings.asr_model,
+            device=device,
+            torch_dtype=dtype,
+            chunk_length_s=30,
+            stride_length_s=5,
+        )
+
+    def transcribe(self, audio_path: str) -> dict[str, Any]:
+        wav_path = prepare_audio(audio_path)
+        try:
+            with self._lock:
+                if self._transformers_pipe is None and self._faster_model is None:
+                    self._load()
+                if self._faster_model is not None:
+                    samples, sample_rate = _read_wav(wav_path)
+                    parts: list[str] = []
+                    chunks: list[dict[str, Any]] = []
+                    for start, end in _chunk_bounds(samples, sample_rate):
+                        clip = samples[
+                            int(start * sample_rate):int(end * sample_rate)
+                        ]
+                        segments, _ = self._faster_model.transcribe(
+                            clip,
+                            language=self.settings.asr_language,
+                            beam_size=self.settings.asr_beam_size,
+                            vad_filter=self.settings.asr_vad_filter,
+                            condition_on_previous_text=(
+                                self.settings.asr_condition_on_previous_text
+                            ),
+                        )
+                        text = " ".join(
+                            segment.text.strip()
+                            for segment in segments
+                            if segment.text.strip()
+                        ).strip()
+                        if not text:
+                            continue
+                        parts.append(text)
+                        chunks.append(
+                            {
+                                "text": text,
+                                "timestamp": [start, end],
+                            }
+                        )
+                    return {
+                        "text": " ".join(parts).strip(),
+                        "chunks": chunks,
+                        "backend": "faster-whisper",
+                        "model": self.settings.asr_model,
+                        "language": self.settings.asr_language,
+                        "duration": len(samples) / sample_rate,
+                    }
+                generate_kwargs: dict[str, Any] = {"task": "transcribe"}
+                if self.settings.asr_language:
+                    generate_kwargs["language"] = self.settings.asr_language
+                result = self._transformers_pipe(
+                    wav_path,
+                    return_timestamps=True,
+                    generate_kwargs=generate_kwargs,
+                )
+                return {
+                    "text": str(result.get("text", "")).strip(),
+                    "chunks": _normalise_chunks(result.get("chunks")),
+                    "backend": "transformers",
+                    "model": self.settings.asr_model,
+                    "language": self.settings.asr_language,
+                    "duration": None,
+                }
+        finally:
+            if os.path.exists(wav_path):
+                os.unlink(wav_path)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "backend": self.settings.asr_backend,
+            "model": self.settings.asr_model,
+            "device": self.settings.asr_device,
+            "compute_type": self.settings.asr_compute_type,
+            "loaded": self._transformers_pipe is not None
+            or self._faster_model is not None,
+        }

@@ -2,3 +2,7 @@ functions/config/serviceAccountKey.json filter=git-crypt diff=git-crypt
 functions/config/firebaseConfig.json filter=git-crypt diff=git-crypt
 functions/config/pushDeliverSecret.json filter=git-crypt diff=git-crypt
 functions/config/sepay.json filter=git-crypt diff=git-crypt
+functions/config/gemini.json filter=git-crypt diff=git-crypt
+functions/config/radioIngestSecret.json filter=git-crypt diff=git-crypt
+functions/config/engineRegistrySecret.json filter=git-crypt diff=git-crypt
+infra/radio/config/radio.json filter=git-crypt diff=git-crypt

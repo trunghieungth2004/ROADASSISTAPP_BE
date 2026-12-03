@@ -1,0 +1,7 @@
+.git
+.env
+models
+runtime
+config/radio.json
+__pycache__
+*.pyc

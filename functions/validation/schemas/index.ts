@@ -18,6 +18,8 @@ import {disputesSchemas} from "./disputes";
 import {bookingsSchemas} from "./bookings";
 import {supportSchemas} from "./support";
 import {reportsSchemas} from "./reports";
+import {radioSchemas} from "./radio";
+import {engineSchemas} from "./engines";
 
 export const schemas = {
   ...usersSchemas,
@@ -40,6 +42,8 @@ export const schemas = {
   ...bookingsSchemas,
   ...supportSchemas,
   ...reportsSchemas,
+  ...radioSchemas,
+  ...engineSchemas,
 };
 
 export {locationBody, MAX_STOPS} from "./primitives";

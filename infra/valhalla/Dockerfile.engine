@@ -1,0 +1,21 @@
+FROM ghcr.io/valhalla/valhalla:latest
+
+WORKDIR /data
+
+RUN set -eux; \
+  valhalla_build_config \
+    --mjolnir-tile-dir /data/tiles \
+    --mjolnir-tile-extract /gcs/tiles/current/tiles.tar \
+    --mjolnir-timezone /data/timezones.sqlite \
+    --mjolnir-admin /gcs/tiles/current/admins.sqlite \
+    > /data/valhalla.json; \
+  sed -i 's/"max_exclude_polygons_length": [0-9][0-9]*/"max_exclude_polygons_length": 100000/' /data/valhalla.json; \
+  grep -q '"max_exclude_polygons_length": 100000' /data/valhalla.json; \
+  sed -i 's/"max_alternates": 2/"max_alternates": 6/' /data/valhalla.json; \
+  grep -q '"max_alternates": 6' /data/valhalla.json
+
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+EXPOSE 8002
+ENTRYPOINT ["/entrypoint.sh"]

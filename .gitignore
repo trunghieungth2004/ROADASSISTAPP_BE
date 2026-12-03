@@ -79,3 +79,14 @@ test-report/
 
 # dataconnect generated files
 .dataconnect
+
+infra/radio/runtime/*
+!infra/radio/runtime/.gitkeep
+infra/radio/models/
+infra/radio/.venv-gazetteer/
+functions/.engine-registry/
+functions/config/maptiler.json
+infra/radio/config/sources.json
+__pycache__/
+*.pyc
+infra/radio/tools/radiotop/.venv/

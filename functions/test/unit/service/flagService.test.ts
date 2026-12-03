@@ -15,6 +15,7 @@ import {
   moderateFlag,
   unflagFlag,
   expireFlags,
+  archiveExpiredFlags,
   POINTS_PER_CONFIRMED,
   POINTS_PER_DOWNVOTE,
   POINTS_PER_UPVOTE,
@@ -47,6 +48,7 @@ describe("flagService.createFlag", () => {
     ["ACCIDENT", 60 * 60 * 1000],
     ["FLOOD", 6 * 60 * 60 * 1000],
     ["OBSTRUCTION", 3 * 60 * 60 * 1000],
+    ["CONGESTION", 20 * 60 * 1000],
     ["UNKNOWN", 3 * 60 * 60 * 1000],
   ])("assigns the %s TTL", async (type, ttlMs) => {
     jest.mocked(userRepository.findById).mockResolvedValue({
@@ -57,6 +59,29 @@ describe("flagService.createFlag", () => {
     await createFlag({userId: "u1", type, lat: 1, lng: 2});
     expect(flagRepository.create).toHaveBeenCalledWith(
       expect.objectContaining({ttlMs, trustScore: 10, reporterUid: "u1"}),
+    );
+  });
+
+  it("assigns congestion severity and radius", async () => {
+    jest.mocked(userRepository.findById).mockResolvedValue({
+      id: "u1",
+      trustScore: 10,
+    } as never);
+    jest.mocked(flagRepository.create).mockResolvedValue({id: "f1"} as never);
+    await createFlag({
+      userId: "u1",
+      type: "CONGESTION",
+      severity: "HIGH",
+      lat: 10.8,
+      lng: 106.7,
+    });
+    expect(flagRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "CONGESTION",
+        severity: "HIGH",
+        radiusMeters: 250,
+        ttlMs: 30 * 60 * 1000,
+      }),
     );
   });
 
@@ -136,6 +161,26 @@ describe("flagService.createFlag", () => {
       statusCode: 409,
       message: expect.stringContaining("Office"),
     });
+    expect(flagRepository.create).not.toHaveBeenCalled();
+  });
+
+  it("uses the congestion severity radius for destination checks", async () => {
+    jest.mocked(userRepository.findById).mockResolvedValue({
+      id: "u1",
+      trustScore: 10,
+    } as never);
+    jest.mocked(savedPlaceRepository.listByUserId).mockResolvedValue([
+      {id: "p1", label: "Office", lat: 10.8018, lng: 106.7},
+    ] as never);
+    await expect(
+      createFlag({
+        userId: "u1",
+        type: "CONGESTION",
+        severity: "HIGH",
+        lat: 10.8,
+        lng: 106.7,
+      }),
+    ).rejects.toMatchObject({statusCode: 409});
     expect(flagRepository.create).not.toHaveBeenCalled();
   });
 
@@ -895,18 +940,67 @@ describe("flagService.unflagFlag", () => {
 describe("flagService.expireFlags", () => {
   it("expires every lapsed flag and returns the count", async () => {
     jest.mocked(flagRepository.findExpired).mockResolvedValue([
-      {id: "f1"},
-      {id: "f2"},
+      {
+        id: "f1",
+        type: "FLOOD",
+        lat: 10.8,
+        lng: 106.7,
+        clearRequestedAt: new Date().toISOString(),
+      },
+      {
+        id: "f2",
+        type: "OBSTRUCTION",
+        lat: 10.7,
+        lng: 106.6,
+        clearRequestedAt: new Date().toISOString(),
+      },
     ] as never);
     jest.mocked(flagRepository.updateStatus).mockResolvedValue(undefined);
     await expect(expireFlags()).resolves.toBe(2);
     expect(flagRepository.updateStatus).toHaveBeenCalledWith("f1", "4");
     expect(flagRepository.updateStatus).toHaveBeenCalledWith("f2", "4");
+    expect(taskQueueService.enqueueHazardPush).toHaveBeenCalledWith(
+      "f1",
+      "FLOOD",
+      "REMOVED",
+      expect.objectContaining({removed: true}),
+    );
   });
 
   it("returns zero when nothing lapsed", async () => {
     jest.mocked(flagRepository.findExpired).mockResolvedValue([]);
     await expect(expireFlags()).resolves.toBe(0);
     expect(flagRepository.updateStatus).not.toHaveBeenCalled();
+  });
+
+  it("does not push for a natural expiration without a clear request", async () => {
+    jest.mocked(flagRepository.findExpired).mockResolvedValue([
+      {id: "f1", type: "FLOOD", lat: 10.8, lng: 106.7},
+    ] as never);
+    await expireFlags();
+    expect(taskQueueService.enqueueHazardPush).not.toHaveBeenCalled();
+  });
+});
+
+describe("flagService.archiveExpiredFlags", () => {
+  it("archives and deletes stale expired flags", async () => {
+    jest.mocked(flagRepository.findStaleFlags).mockResolvedValue([
+      {id: "f1", type: "FLOOD", photoUrls: []},
+    ] as never);
+    jest.mocked(flagRepository.archiveAndDelete).mockResolvedValue(undefined);
+    await expect(archiveExpiredFlags(90)).resolves.toBe(1);
+    expect(flagRepository.findStaleFlags).toHaveBeenCalledWith(
+      expect.any(String),
+      200,
+    );
+    expect(flagRepository.archiveAndDelete).toHaveBeenCalledWith(
+      expect.objectContaining({id: "f1"}),
+    );
+  });
+
+  it("returns zero when there is nothing stale", async () => {
+    jest.mocked(flagRepository.findStaleFlags).mockResolvedValue([]);
+    await expect(archiveExpiredFlags(90)).resolves.toBe(0);
+    expect(flagRepository.archiveAndDelete).not.toHaveBeenCalled();
   });
 });

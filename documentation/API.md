@@ -1,6 +1,6 @@
 # API Reference
 
-Base URL: `https://asia-southeast1-roadassistapp-c2e37.cloudfunctions.net/api`
+Base URL: `https://api-pgjgmzblba-as.a.run.app`
 
 All requests use `Content-Type: application/json`. Endpoints marked with **(Auth)** require an `Authorization: Bearer <idToken>` header. Endpoints marked with **(Admin)** require a valid token whose user has role `"1"`.
 
@@ -859,7 +859,7 @@ Create a landmark.
 
 ### `POST /routes` **(Auth + `RIDER` license)**
 
-Route between two points for the caller's vehicle width and type (`vehicleType`, optional: `SCOOTER`, `CUB`, `MANUAL`, `CAR`, `VAN`, `TRUCK`). Returns up to 5 route options (`routes[0]` is the primary). Served from the `routing_cache` collection on key hit (`cached: true`, per-option `source: "cache"`); the key is `origin:dest:bucket:costing` (stops-joined form when stops are present), so car and scooter requests never share cache entries. Otherwise computed by self-hosted Valhalla (`source: "valhalla"`, `motor_scooter` costing, or `auto` for `CAR`/`VAN`/`TRUCK`) and persisted (geometries stored JSON-stringified). `VALHALLA_AUTO_MAX_DISTANCE` optionally caps `auto` requests by straight-line OD distance (`400` beyond it; unset by default). Stop-less requests ask Valhalla for `alternates: 4` in the same single HTTP call; requests with `stops` solve one route (Valhalla `alternates` is stop-less only). The Valhalla fetch times out after 15 s with one retry (cold-boot tolerance for a scale-to-zero engine). Engine differences and limits vs the previous OSRM setup are tabulated in [ENGINE.md](./ENGINE.md).
+Route between two points for the caller's vehicle width and type (`vehicleType`, optional: `SCOOTER`, `CUB`, `MANUAL`, `CAR`, `VAN`, `TRUCK`). Returns up to 5 route options (`routes[0]` is the primary). Served from the `routing_cache` collection on key hit (`cached: true`, per-option `source: "cache"`); the key is `origin:dest:bucket:costing` (stops-joined form when stops are present), so car and scooter requests never share cache entries. Otherwise computed by self-hosted Valhalla (`source: "valhalla"`, `motor_scooter` costing, or `auto` for `CAR`/`VAN`/`TRUCK`) and persisted (geometries stored JSON-stringified). `VALHALLA_AUTO_MAX_DISTANCE` optionally caps `auto` requests by straight-line OD distance (`400` beyond it; unset by default). Stop-less requests ask Valhalla for `alternates: 4` in the same single HTTP call; requests with `stops` solve one route (Valhalla `alternates` is stop-less only). The Valhalla fetch times out after 15 s with one retry (cold-boot tolerance for a scale-to-zero engine). Engine differences and limits vs the previous OSRM setup are tabulated in [ENGINES.md](./ENGINES.md).
 
 **Request:**
 ```json
@@ -1058,7 +1058,7 @@ Read the standing score, restriction state, conduct flag and recent `standing_ev
 
 ## Push
 
-Hazard push notifications (FCM, direct-to-token — no topics). Clients register device tokens; every `POST /routes` 200 records the live route geometry for 30 min (`active_routes`); fresh reports (`"1"`) and transitions that newly block (consensus flip to `"2"`, admin moderate to `"2"`/`"3"`, blocking types only) enqueue one Cloud Tasks job per status that fans out to riders whose active route still crosses the flag, excluding the reporter. All push paths are env-gated (`FCM_ENABLED`, `CLOUD_TASKS_ENABLED`) and idle when the gates are off. Full pipeline in [`PIPELINE.md`](./PIPELINE.md).
+Hazard push notifications (FCM, direct-to-token — no topics). Clients register device tokens; every `POST /routes` 200 records the live route geometry for 30 min (`active_routes`); fresh reports (`"1"`) and transitions that newly block (consensus flip to `"2"`, admin moderate to `"2"`/`"3"`, blocking types only) enqueue one Cloud Tasks job per status that fans out to riders whose active route still crosses the flag, excluding the reporter. All push paths are env-gated (`FCM_ENABLED`, `CLOUD_TASKS_ENABLED`) and idle when the gates are off. Full pipeline in [`PIPELINES.md`](./PIPELINES.md).
 
 ### `POST /push/register` **(Auth)**
 
@@ -1114,6 +1114,141 @@ Enqueued automatically — guarded by the `X-CloudTasks-QueueName: hazard-push` 
 ```
 
 **Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "delivered": 1, "skipped": false } }` — `skipped: true` when FCM is disabled or the flag no longer blocks. Each notified device gets a notification (`"Road hazard on your route"`) plus data (`flagId`, `type`, `status`, `lat`, `lng`, `radiusMeters`); dead tokens are pruned.
+
+### `POST /radio/extract` (radio pipeline only)
+
+Internal Gemini traffic-incident gate and extraction endpoint. Requires
+`X-Radio-Secret` matching `RADIO_INGEST_SECRET`. The radio container sends the
+transcript and optional local gazetteer candidates. The backend owns the
+`GEMINI_API_KEY` and `MAPTILER_KEY`, asks Gemini whether the transcript is a
+real traffic incident, validates its evidence quote and location anchors,
+resolves coordinates, checks HCMC/metro bounds and returns exactly the body
+accepted by `POST /radio/publish`.
+
+**Request:**
+```json
+{
+  "source": {
+    "station": "VOH3 FM 95.6 - Giao thông đô thị",
+    "frequency": "FM 95.6 MHz",
+    "heardAt": "2026-11-25T02:00:00+00:00",
+    "segment": "segment-20261125-090000.mp3"
+  },
+  "transcript": "Ngập nặng ở Cầu Sài Gòn ...",
+  "candidates": [
+    {
+      "name": "Trường Chinh",
+      "aliases": ["truong chinh"],
+      "lat": 10.8202,
+      "lng": 106.6321,
+      "kind": "road",
+      "points": [
+        [10.7935, 106.6523],
+        [10.813, 106.6328],
+        [10.8234, 106.6299],
+        [10.8422, 106.6158]
+      ],
+      "components": [
+        [
+          [10.7935, 106.6523],
+          [10.813, 106.6328],
+          [10.8234, 106.6299],
+          [10.8422, 106.6158]
+        ]
+      ]
+    }
+  ]
+}
+```
+
+`candidates` is optional and is only a hint. `points` carries up to 100
+sampled OSM points; `components` splits disconnected same-name roads so a
+long road can be resolved between anchors instead of using its city-wide
+centroid. Components with no point inside the HCMC boundary are ignored. With
+no anchors, a multi-component road is snapped to the component nearest the
+MapTiler result, within 2 km; otherwise the location is rejected.
+
+**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." } } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring.
+
+### `POST /radio/geocode` (radio pipeline only)
+
+Internal MapTiler geocoder for local rules and setup checks. Requires
+`X-Radio-Secret`.
+
+**Request:** `{ "query": "Cầu Đồng Nai", "language": "vi" }`
+
+**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "lat": 10.90154, "lng": 106.83967, "label": "Cầu Đồng Nai", "kind": "street", "osmRef": "osm:w32899365", "relevance": 1 } }`. Returns `404` when no result is inside the configured metro bbox.
+
+### `POST /radio/publish` (radio pipeline only)
+
+Internal service-to-service endpoint for the PhoWhisper pipeline. Requires
+`X-Radio-Secret` matching `RADIO_INGEST_SECRET`; not a rider endpoint and not
+rate-limited by the public limiter.
+
+The backend validates the three hazard types, HCMC bounds (`10.3–11.2` lat,
+`106.3–107.2` lng), confidence, deduplication (300 m, same type, 90 minutes)
+and a 10-per-hour radio cap. It creates a `status: "2"` flag with
+`source: "RADIO"`, `sourceDetail`, `confidence`, `lastSeenAt` and
+`mentionCount`, enqueues the existing hazard push and invalidates the flag
+cache. `cleared: true` expires matching active radio flags within 300 m.
+
+**Request:**
+```json
+{
+  "source": {
+    "station": "VOH3 FM 95.6 - Giao thông đô thị",
+    "frequency": "FM 95.6 MHz",
+    "heardAt": "2026-11-25T02:00:00+00:00",
+    "segment": "segment-20261125-090000.mp3"
+  },
+  "transcript": "Ngập nặng ở Cầu Sài Gòn ...",
+  "incidents": [
+    {
+      "type": "FLOOD",
+      "lat": 10.7997,
+      "lng": 106.7218,
+      "confidence": 0.94,
+      "cleared": false,
+      "quote": "Ngập nặng ở Cầu Sài Gòn",
+      "matchedLabel": "Cầu Sài Gòn",
+      "kind": "bridge",
+      "radiusMeters": 200
+    }
+  ]
+}
+```
+
+**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "published": 1, "duplicates": 0, "cleared": 0, "skipped": 0 } }`.
+
+### Engine and node administration
+
+Internal engine registration and node-agent endpoints:
+
+- `POST /engines/register` — `X-Engine-Secret: ENGINE_REGISTRY_SECRET`; upserts a Cloud Run or hosted engine record.
+- `POST /engines/deregister` — `X-Engine-Secret: ENGINE_REGISTRY_SECRET`; removes an engine record during teardown.
+- `POST /nodes/register` — registers or updates a node; a new node starts `PENDING`.
+- `POST /nodes/deregister` — removes a node and its engines with the node secret.
+- `POST /nodes/heartbeat` — node metrics and approval status.
+- `POST /nodes/commands/next` — claims one pending command for an approved node.
+- `POST /nodes/commands/result` — reports a command result.
+
+Admin endpoints (`role "1"`):
+
+- `POST /admin/engines/overview`
+- `POST /admin/engines/nodes/approve`
+- `POST /admin/engines/nodes/revoke`
+- `POST /admin/engines/command`
+- `POST /admin/engines/commands`
+- `POST /admin/engines/logs`
+- `POST /admin/engines/logs/download`
+- `POST /admin/engines/logs/list`
+- `POST /admin/engines/routing/refresh`
+- `POST /admin/engines/routing/logs`
+- `POST /admin/engines/routing/restart`
+- `POST /admin/engines/routing/smoke`
+- `POST /admin/engines/routing/cache/clear`
+
+Node registration is one-time approved by an admin. `RADIO_LOGS`/`VALHALLA_LOGS` commands return the last N lines; the backend stores the result in `engine_logs` with a 30-day expiry. Cloud Run restart creates a new revision with the same image (`RESTARTED_AT` env); refresh starts the `valhalla-tiles-refresh` Cloud Run Job; logs come from Cloud Logging; cache clear wipes `routing_cache`.
 
 ---
 

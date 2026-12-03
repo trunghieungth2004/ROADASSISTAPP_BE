@@ -22,6 +22,7 @@
     "engine:deploy": "bash ../infra/valhalla/setup.sh -cl",
     "engine:dev": "bash ../infra/valhalla/setup.sh -ll",
     "engine:remove": "bash ../infra/valhalla/remove.sh",
+    "radio:setup": "bash ../infra/radio/setup.sh",
     "db:init": "npm run build && node lib/scripts/db.init.js",
     "db:init:emulator": "FUNCTIONS_EMULATOR=true FIRESTORE_EMULATOR_HOST=localhost:8080 GCLOUD_PROJECT=demo npm run db:init",
     "queue:init": "npm run build && node lib/scripts/createTaskQueue.js",

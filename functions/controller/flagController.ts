@@ -6,11 +6,20 @@ import {AuthedRequest} from "../middleware/auth";
 const createFlag = async (req: Request, res: Response) => {
   try {
     const {uid: userId} = req as AuthedRequest;
-    const {type, lat, lng, note, radiusMeters, photoUrls, ttlMinutes} =
-      req.body;
+    const {
+      type,
+      severity,
+      lat,
+      lng,
+      note,
+      radiusMeters,
+      photoUrls,
+      ttlMinutes,
+    } = req.body;
     const result = await flagService.createFlag({
       userId,
       type,
+      severity,
       lat,
       lng,
       note,

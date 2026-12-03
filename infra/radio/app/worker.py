@@ -1,0 +1,820 @@
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from .asr import AsrEngine
+from .capture import Segmenter, segment_start, segment_timing
+from .config import Settings
+from .events import EventBus
+from .incidents import IncidentStore
+from .jobs import JobQueue
+from .publish import Publisher
+from .retention import (
+    directory_stats,
+    prune_failed,
+    prune_recent,
+    prune_segments,
+)
+from .sources import SourceConfig, save_source_state
+
+
+LOGGER = logging.getLogger("radio.worker")
+
+
+def _minutes(value: str) -> int:
+    hour, minute = value.split(":")
+    return int(hour) * 60 + int(minute)
+
+
+def active_now(settings: Settings) -> bool:
+    if not settings.active_windows:
+        return True
+    now = datetime.now(ZoneInfo(settings.timezone))
+    current = now.hour * 60 + now.minute
+    for window in settings.active_windows.split(","):
+        if "-" not in window:
+            continue
+        start, end = window.split("-", 1)
+        begin = _minutes(start.strip())
+        finish = _minutes(end.strip())
+        if begin <= finish:
+            if begin <= current < finish:
+                return True
+        elif current >= begin or current < finish:
+            return True
+    return False
+
+
+class RadioWorker:
+    def __init__(
+        self,
+        settings: Settings,
+        asr: AsrEngine,
+        extractors: dict[str, object],
+        publisher: Publisher,
+        sources: list[SourceConfig],
+        events: EventBus,
+        incidents: IncidentStore,
+    ):
+        self.settings = settings
+        self.asr = asr
+        self.extractors = extractors
+        self.publisher = publisher
+        self.events = events
+        self.incidents = incidents
+        self.sources = {source.id: source for source in sources}
+        self.segmenters = {
+            source.id: Segmenter(settings, source)
+            for source in sources
+        }
+        self._enabled = {
+            source.id: source.enabled
+            for source in sources
+        }
+        self.queue = JobQueue(settings.queue_db)
+        self.queue.recover()
+        self._previous_segment: dict[str, str | None] = {
+            source.id: None for source in sources
+        }
+        self._last_segment_start: dict[str, datetime | None] = {
+            source.id: None for source in sources
+        }
+        self._empty_streak: dict[str, int] = {
+            source.id: 0 for source in sources
+        }
+        self._gap_events: dict[str, deque[float]] = {
+            source.id: deque(maxlen=240) for source in sources
+        }
+        self._cadence: dict[str, dict[str, object]] = {
+            source.id: {} for source in sources
+        }
+        self._last_retention = 0.0
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        directories = [
+            settings.data_dir,
+            settings.segments_dir,
+            settings.processed_dir,
+            settings.failed_dir,
+            settings.outbox_dir,
+            settings.uploads_dir,
+            settings.transcript_dir,
+            settings.recent_audio_dir,
+        ]
+        for source in sources:
+            directories.extend([
+                source.segments_dir,
+                source.failed_dir,
+                source.outbox_dir,
+                source.transcripts_dir,
+                source.recent_dir,
+            ])
+        for path in directories:
+            os.makedirs(path, exist_ok=True)
+
+    def start(self) -> None:
+        if not self.settings.worker_enabled:
+            return
+        with self._lock:
+            for source_id, enabled in self._enabled.items():
+                if enabled:
+                    self.segmenters[source_id].start()
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            for segmenter in self.segmenters.values():
+                segmenter.stop()
+        if self._thread is not None:
+            self._thread.join(timeout=15)
+        for source_id, path in list(self._previous_segment.items()):
+            if path and not self.settings.keep_audio:
+                self._remove(path)
+                self._previous_segment[source_id] = None
+
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def set_source_enabled(self, source_id: str, enabled: bool) -> dict:
+        with self._lock:
+            source = self.sources.get(source_id)
+            if source is None:
+                raise KeyError(source_id)
+            self._enabled[source_id] = enabled
+            segmenter = self.segmenters[source_id]
+            if enabled:
+                segmenter.start()
+            else:
+                segmenter.stop()
+                queued = self.queue.purge_pending(source_id)
+                for path in queued:
+                    self._remove(path)
+                for name in os.listdir(source.segments_dir):
+                    if name.lower().endswith((".mp3", ".wav", ".m4a")):
+                        self._remove(os.path.join(source.segments_dir, name))
+                previous = self._previous_segment.get(source_id)
+                if previous:
+                    self._remove(previous)
+                    self._previous_segment[source_id] = None
+            save_source_state(self.settings, self._enabled)
+            self.events.emit(
+                "control",
+                "source",
+                f"{source.name} {'enabled' if enabled else 'disabled'}",
+                "info",
+                sourceId=source.id,
+                enabled=enabled,
+            )
+            return self.source_status(source_id)
+
+    def restart_source(self, source_id: str) -> dict:
+        with self._lock:
+            source = self.sources.get(source_id)
+            if source is None:
+                raise KeyError(source_id)
+            if not self._enabled.get(source_id, False):
+                raise RuntimeError("Source is disabled")
+            segmenter = self.segmenters[source_id]
+            segmenter.stop()
+            segmenter.start()
+            self.events.emit(
+                "control",
+                "restart",
+                f"{source.name} capture restarted",
+                "info",
+                sourceId=source.id,
+            )
+            return self.source_status(source_id)
+
+    def source_status(self, source_id: str) -> dict:
+        source = self.sources[source_id]
+        segmenter = self.segmenters[source_id]
+        extractor = self.extractors.get(source_id)
+        health = {}
+        if extractor is not None and hasattr(extractor, "health"):
+            health = extractor.health()
+        return {
+            "id": source.id,
+            "name": source.name,
+            "frequency": source.frequency,
+            "enabled": self._enabled.get(source.id, False),
+            "capture_running": segmenter.running(),
+            "capture_failures": segmenter.failures(),
+            "last_segment_at": segmenter.last_segment_at(),
+            "last_error": segmenter.last_error(),
+            "queue": self.queue.stats(source.id),
+            "cadence": self._cadence_status(source.id),
+            "storage": {
+                "segments": directory_stats(source.segments_dir),
+                "failed": directory_stats(
+                    source.failed_dir,
+                    suffixes=None,
+                ),
+                "recent": directory_stats(source.recent_dir),
+            },
+            "extractor": health,
+        }
+
+    def _cadence_status(self, source_id: str) -> dict[str, object]:
+        moment = time.time()
+        gaps = [
+            value for value in self._gap_events.get(source_id, ())
+            if moment - value <= 3600
+        ]
+        cadence = dict(self._cadence.get(source_id) or {})
+        empty_streak = int(self._empty_streak.get(source_id, 0))
+        gap = cadence.get("gapBeforeSeconds")
+        alert = None
+        if isinstance(gap, (int, float)) and gap > self.settings.gap_warn_seconds:
+            alert = "gap"
+        elif empty_streak >= max(1, self.settings.empty_streak_warn):
+            alert = "empty"
+        cadence.update({
+            "gapsLastHour": len(gaps),
+            "emptyStreak": empty_streak,
+            "gapWarnSeconds": self.settings.gap_warn_seconds,
+            "emptyStreakWarn": self.settings.empty_streak_warn,
+            "alert": alert,
+        })
+        return cadence
+
+    def source_stats(self) -> list[dict]:
+        return [
+            self.source_status(source_id)
+            for source_id in self.sources
+        ]
+
+    def queue_stats(self, source_id: str | None = None) -> dict:
+        return self.queue.stats(source_id)
+
+    def storage_stats(self) -> dict[str, dict[str, int]]:
+        segments = {
+            "count": 0,
+            "bytes": 0,
+            "zeroBytes": 0,
+            "oldestAgeSeconds": 0,
+        }
+        failed = {
+            "count": 0,
+            "bytes": 0,
+            "zeroBytes": 0,
+            "oldestAgeSeconds": 0,
+        }
+        for source in self.sources.values():
+            segment = directory_stats(source.segments_dir)
+            failure = directory_stats(
+                source.failed_dir,
+                suffixes=None,
+            )
+            for key in ("count", "bytes", "zeroBytes"):
+                segments[key] += segment[key]
+                failed[key] += failure[key]
+            segments["oldestAgeSeconds"] = max(
+                segments["oldestAgeSeconds"],
+                segment["oldestAgeSeconds"],
+            )
+            failed["oldestAgeSeconds"] = max(
+                failed["oldestAgeSeconds"],
+                failure["oldestAgeSeconds"],
+            )
+        return {"segments": segments, "failed": failed}
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._retention_if_due()
+                for source_id, enabled in list(self._enabled.items()):
+                    if enabled:
+                        self._scan_segments(source_id)
+                job = self.queue.claim()
+                if job is None:
+                    for source_id in self.sources:
+                        self._expire_previous(source_id)
+                    self._stop.wait(2)
+                    continue
+                path = str(job["path"])
+                source_id = str(job.get("source_id") or "voh3")
+                try:
+                    if not os.path.exists(path):
+                        raise FileNotFoundError(path)
+                    self.process_file(path, source_id, keep=True)
+                    self.queue.complete(int(job["id"]))
+                    previous = self._previous_segment.get(source_id)
+                    if (
+                        previous and
+                        previous != path and
+                        not self.settings.keep_audio
+                    ):
+                        self._remove(previous)
+                    self._previous_segment[source_id] = path
+                except Exception as error:
+                    LOGGER.exception(
+                        "segment processing failed source=%s",
+                        source_id,
+                    )
+                    if self.queue.fail(int(job["id"]), str(error)):
+                        self._move_failed(path, source_id)
+                    self._stop.wait(2)
+            except Exception:
+                LOGGER.exception("worker cycle failed")
+                self._stop.wait(5)
+
+    def _retention_if_due(self) -> None:
+        interval = max(0, self.settings.retention_sweep_seconds)
+        if interval <= 0:
+            return
+        current = time.monotonic()
+        if current - self._last_retention < interval:
+            return
+        self._last_retention = current
+        for source_id, source in self.sources.items():
+            keep = self.queue.active_paths(source_id)
+            previous = self._previous_segment.get(source_id)
+            if previous:
+                keep.add(previous)
+            try:
+                segments = prune_segments(
+                    source.segments_dir,
+                    max_files=self.settings.segments_max_files,
+                    max_bytes=self.settings.segments_max_bytes,
+                    zero_grace_seconds=(
+                        self.settings.segments_zero_grace_seconds
+                    ),
+                    active_grace_seconds=(
+                        self.settings.segment_seconds
+                        + self.settings.segment_finalize_seconds
+                    ),
+                    keep_paths=keep,
+                )
+                failed = prune_failed(
+                    source.failed_dir,
+                    max_files=self.settings.failed_max_files,
+                    max_age_days=self.settings.failed_max_age_days,
+                )
+                recent = prune_recent(
+                    source.recent_dir,
+                    max_age_minutes=self.settings.recent_audio_minutes,
+                    max_bytes=self.settings.recent_audio_max_bytes,
+                )
+                if (
+                    segments["deleted"] or
+                    failed["deleted"] or
+                    recent["deleted"]
+                ):
+                    LOGGER.info(
+                        "retention pruned source=%s segments=%d failed=%d "
+                        "recent=%d freed=%d bytes",
+                        source_id,
+                        segments["deleted"],
+                        failed["deleted"],
+                        recent["deleted"],
+                        segments["freedBytes"]
+                        + failed["freedBytes"]
+                        + recent["freedBytes"],
+                    )
+            except Exception:
+                LOGGER.exception(
+                    "retention sweep failed source=%s",
+                    source_id,
+                )
+
+    def _scan_segments(self, source_id: str) -> None:
+        source = self.sources[source_id]
+        try:
+            names = sorted(os.listdir(source.segments_dir))
+        except OSError:
+            return
+        paths = [
+            os.path.join(source.segments_dir, name)
+            for name in names
+            if name.lower().endswith((".mp3", ".wav", ".m4a"))
+        ]
+        if not paths:
+            return
+        now = time.time()
+        newest = paths[-1]
+        for path in paths:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            if stat.st_size <= 0:
+                continue
+            age = now - stat.st_mtime
+            if path == newest:
+                if age < (
+                    self.settings.segment_seconds
+                    + self.settings.segment_finalize_seconds
+                ):
+                    continue
+            elif age < 2:
+                continue
+            self.queue.enqueue(
+                path,
+                source_id=source_id,
+                priority=source.priority,
+            )
+
+    def _remove(self, path: str) -> None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    def _previous_start(
+        self,
+        source_id: str,
+        start: datetime,
+    ) -> datetime | None:
+        previous = self._last_segment_start.get(source_id)
+        if previous is not None:
+            return previous if previous < start else None
+        source = self.sources.get(source_id)
+        if source is None:
+            return None
+        latest = None
+        for directory in (source.recent_dir, source.segments_dir):
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for name in names:
+                candidate = segment_start(name)
+                if candidate is None or candidate >= start:
+                    continue
+                if latest is None or candidate > latest:
+                    latest = candidate
+        return latest
+
+    def _retain_recent(self, path: str, source_id: str) -> None:
+        source = self.sources.get(source_id)
+        if source is None or not source.recent_dir:
+            return
+        try:
+            if os.path.getsize(path) <= 0:
+                return
+        except OSError:
+            return
+        os.makedirs(source.recent_dir, exist_ok=True)
+        target = os.path.join(source.recent_dir, os.path.basename(path))
+        if os.path.exists(target):
+            return
+        try:
+            os.link(path, target)
+            return
+        except OSError:
+            pass
+        try:
+            shutil.copy2(path, target)
+        except OSError:
+            LOGGER.exception(
+                "recent audio retention failed source=%s",
+                source_id,
+            )
+
+    def _empty_like(self, text: str, extraction: dict) -> bool:
+        gate = str(extraction.get("gate") or "")
+        decision = extraction.get("decision")
+        reason = ""
+        if isinstance(decision, dict):
+            reason = str(decision.get("reason") or "")
+        return (
+            not text.strip() or
+            gate in {"empty", "too_short"} or
+            reason in {"Empty transcript", "gate: empty", "gate: too_short"}
+        )
+
+    def _note_cadence(
+        self,
+        source_id: str,
+        timing: dict[str, object],
+        text: str,
+        extraction: dict,
+    ) -> int:
+        start_value = timing.get("segmentStart")
+        start = None
+        if isinstance(start_value, str):
+            try:
+                start = datetime.fromisoformat(start_value)
+            except ValueError:
+                start = None
+        gap_value = timing.get("gapBeforeSeconds")
+        gap = float(gap_value) if isinstance(gap_value, (int, float)) else None
+        if gap is not None and gap > self.settings.gap_warn_seconds:
+            self._gap_events[source_id].append(time.time())
+            self.events.emit(
+                source_id,
+                "gap",
+                f"{gap:.0f}s gap before segment",
+                "warning",
+                segment=os.path.basename(str(timing.get("file") or "")),
+                gapSeconds=round(gap, 3),
+            )
+        if self._empty_like(text, extraction):
+            streak = self._empty_streak.get(source_id, 0) + 1
+        else:
+            streak = 0
+        self._empty_streak[source_id] = streak
+        warn = max(1, self.settings.empty_streak_warn)
+        if streak > 0 and streak % warn == 0:
+            self.events.emit(
+                source_id,
+                "empty_streak",
+                f"{streak} consecutive empty or too-short segments",
+                "warning",
+                emptyStreak=streak,
+            )
+        if start is not None:
+            previous_start = self._last_segment_start.get(source_id)
+            if previous_start is None or start > previous_start:
+                self._last_segment_start[source_id] = start
+        cadence = {
+            "segmentStart": timing.get("segmentStart"),
+            "segmentEnd": timing.get("segmentEnd"),
+            "processedAt": timing.get("processedAt"),
+            "durationSeconds": timing.get("durationSeconds"),
+            "gapBeforeSeconds": timing.get("gapBeforeSeconds"),
+            "lastGapSeconds": gap,
+        }
+        self._cadence[source_id] = cadence
+        return streak
+
+    def _expire_previous(self, source_id: str) -> None:
+        previous = self._previous_segment.get(source_id)
+        if previous is None or self.settings.keep_audio:
+            return
+        try:
+            age = time.time() - os.path.getmtime(previous)
+        except OSError:
+            self._previous_segment[source_id] = None
+            return
+        if age > self.settings.segment_seconds * 2:
+            self._remove(previous)
+            self._previous_segment[source_id] = None
+
+    def _overlap_path(self, path: str, source_id: str) -> str:
+        overlap = self.settings.segment_overlap_seconds
+        previous = self._previous_segment.get(source_id)
+        if (
+            overlap <= 0
+            or previous is None
+            or previous == path
+            or not os.path.exists(previous)
+        ):
+            return path
+        handle, target = tempfile.mkstemp(suffix=".wav")
+        os.close(handle)
+        command = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-sseof",
+            f"-{overlap}",
+            "-i",
+            previous,
+            "-i",
+            path,
+            "-filter_complex",
+            "[0:a][1:a]concat=n=2:v=0:a=1[out]",
+            "-map",
+            "[out]",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            target,
+        ]
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if completed.returncode != 0:
+            self._remove(target)
+            return path
+        return target
+
+    def _move_failed(self, path: str, source_id: str) -> None:
+        source = self.sources.get(source_id)
+        if source is None:
+            return
+        os.makedirs(source.failed_dir, exist_ok=True)
+        target = os.path.join(source.failed_dir, os.path.basename(path))
+        try:
+            shutil.move(path, target)
+        except OSError:
+            LOGGER.exception("failed segment move failed source=%s", source_id)
+
+    def _source(self, path: str, source_id: str) -> dict[str, object]:
+        source = self.sources.get(source_id)
+        heard = datetime.now(timezone.utc)
+        try:
+            heard = datetime.fromtimestamp(
+                os.stat(path).st_mtime,
+                tz=timezone.utc,
+            )
+        except OSError:
+            pass
+        return {
+            "station": source.name if source else "Upload",
+            "frequency": source.frequency if source else "",
+            "heardAt": heard.isoformat(),
+            "segment": os.path.basename(path),
+        }
+
+    def _finish(self, path: str, keep: bool) -> None:
+        if keep:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    def process_file(
+        self,
+        path: str,
+        source_id: str,
+        keep: bool = False,
+    ) -> dict[str, object]:
+        if not active_now(self.settings):
+            self._finish(path, self.settings.keep_audio or keep)
+            return {"skipped": "inactive_window", "file": path}
+        timing = segment_timing(path, self.settings.segment_seconds)
+        timing["file"] = os.path.basename(path)
+        start_value = timing.get("segmentStart")
+        if isinstance(start_value, str):
+            try:
+                start = datetime.fromisoformat(start_value)
+            except ValueError:
+                start = None
+            if start is not None:
+                previous = self._previous_start(source_id, start)
+                if previous is not None:
+                    gap = (start - previous).total_seconds()
+                    if gap > 0:
+                        timing["gapBeforeSeconds"] = round(gap, 3)
+        self._retain_recent(path, source_id)
+        audio_path = self._overlap_path(path, source_id)
+        try:
+            asr_result = self.asr.transcribe(audio_path)
+            timing["processedAt"] = datetime.now(timezone.utc).isoformat()
+            source = self._source(path, source_id)
+            extractor = self.extractors.get(source_id)
+            if extractor is None:
+                raise RuntimeError(f"no extractor for source {source_id}")
+            text = str(asr_result.get("text", ""))
+            extraction = extractor.extract(
+                text,
+                source=source,
+                timing=timing,
+            )
+            empty_streak = self._note_cadence(
+                source_id,
+                timing,
+                text,
+                extraction,
+            )
+            if not extraction.get("shadow") and not extraction.get("repeat"):
+                recorded = self.incidents.record(
+                    source_id,
+                    source,
+                    os.path.basename(path),
+                    text,
+                    extraction,
+                    timing=timing,
+                )
+                if recorded:
+                    self.events.emit(
+                        source_id,
+                        "incident",
+                        ", ".join(
+                            str(item.get("type"))
+                            for item in recorded
+                        ),
+                        "success",
+                        segment=os.path.basename(path),
+                        incidents=len(recorded),
+                    )
+            if extraction.get("shadow"):
+                publish_result = {
+                    "published": 0,
+                    "queued": 0,
+                    "cleared": 0,
+                    "shadow": True,
+                }
+            else:
+                publish_result = self.publisher.publish(extraction, source)
+            decision = extraction.get("decision") or {}
+            incidents = extraction.get("incidents") or []
+            reason = ""
+            if isinstance(decision, dict):
+                reason = str(decision.get("reason") or "")
+            if not reason:
+                reason = str(extraction.get("gate") or "processed")
+            severity = "info"
+            if extraction.get("shadow"):
+                severity = "warning"
+            elif incidents:
+                severity = "success"
+            elif reason.startswith("gate:"):
+                severity = "muted"
+            self.events.emit(
+                source_id,
+                "decision",
+                reason[:300],
+                severity,
+                segment=os.path.basename(path),
+                incidents=len(incidents),
+                gate=extraction.get("gate"),
+                shadow=bool(extraction.get("shadow")),
+                repeat=bool(extraction.get("repeat")),
+                gapSeconds=timing.get("gapBeforeSeconds"),
+                emptyStreak=empty_streak,
+            )
+            result = {
+                "file": os.path.basename(path),
+                "asr": asr_result,
+                "extraction": extraction,
+                "publish": publish_result,
+                "source": source,
+                "timing": timing,
+            }
+            LOGGER.info(
+                "segment %s source=%s decision=%s incidents=%d",
+                os.path.basename(path),
+                source_id,
+                extraction.get("decision"),
+                len(extraction.get("incidents") or []),
+            )
+            self._finish(path, self.settings.keep_audio or keep)
+            return result
+        except Exception as error:
+            self.events.emit(
+                source_id,
+                "error",
+                str(error)[:300],
+                "error",
+                segment=os.path.basename(path),
+            )
+            self.write_json({
+                "decision": "error",
+                "file": os.path.basename(path),
+                "source": source_id,
+                "error": str(error),
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+            })
+            raise
+        finally:
+            if audio_path != path:
+                self._remove(audio_path)
+
+    def process_upload(self, path: str) -> dict[str, object]:
+        asr_result = self.asr.transcribe(path)
+        source = {
+            "station": "Upload",
+            "frequency": "",
+            "heardAt": datetime.now(timezone.utc).isoformat(),
+            "segment": os.path.basename(path),
+        }
+        extractor = self.extractors.get("voh3")
+        if extractor is None:
+            extractor = next(iter(self.extractors.values()))
+        extraction = extractor.extract(
+            str(asr_result.get("text", "")),
+            source=source,
+            force=True,
+        )
+        publish_result = self.publisher.publish(extraction, source)
+        return {
+            "file": os.path.basename(path),
+            "asr": asr_result,
+            "extraction": extraction,
+            "publish": publish_result,
+            "source": source,
+        }
+
+    def write_json(self, payload: dict[str, object]) -> str:
+        path = os.path.join(
+            self.settings.outbox_dir,
+            f"result-{int(time.time() * 1000)}.json",
+        )
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        return path

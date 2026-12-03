@@ -1,0 +1,331 @@
+import copy
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+from app.config import load_settings
+from app.incidents import IncidentStore
+
+
+class IncidentStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.settings = replace(
+            load_settings(),
+            data_dir=self.directory.name,
+            transcript_dir=os.path.join(
+                self.directory.name,
+                "transcripts",
+            ),
+        )
+        self.store = IncidentStore(self.settings)
+        self.extraction = {
+            "engine": "gemini",
+            "gate": "keyword_candidate",
+            "incidents": [{
+                "type": "FLOOD",
+                "matchedLabel": "Cầu Sài Gòn",
+                "lat": 10.7997,
+                "lng": 106.7218,
+                "confidence": 0.95,
+                "cleared": False,
+                "quote": "Ngập nặng ở Cầu Sài Gòn",
+            }],
+        }
+
+    def test_records_and_filters_incidents(self):
+        first = self.store.record(
+            "vov91",
+            {"station": "VOV91", "frequency": "FM 91.0"},
+            "one.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            self.extraction,
+        )
+        second = self.store.record(
+            "voh3",
+            {"station": "VOH3", "frequency": "FM 95.6"},
+            "two.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            self.extraction,
+        )
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(self.store.latest_seq(), 2)
+        filtered = self.store.since(0, "vov91")
+        self.assertEqual(len(filtered["incidents"]), 1)
+        self.assertEqual(filtered["incidents"][0]["type"], "FLOOD")
+
+    def test_records_segment_timing(self):
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "segment-20261129-044921.mp3",
+            "text",
+            self.extraction,
+            timing={
+                "segmentStart": "2026-11-29T04:49:21+00:00",
+                "segmentEnd": "2026-11-29T04:49:51+00:00",
+                "processedAt": "2026-11-29T04:50:03+00:00",
+                "durationSeconds": 30.0,
+                "gapBeforeSeconds": 30.0,
+            },
+        )
+        self.assertEqual(rows[0]["ts"], "2026-11-29T04:49:21+00:00")
+        self.assertEqual(rows[0]["gapBeforeSeconds"], 30.0)
+
+    def test_marks_candidate_below_confidence_threshold(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0]["confidence"] = 0.85
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            extraction,
+            timing={"segmentStart": "2026-11-29T04:49:21+00:00"},
+        )
+        self.assertFalse(rows[0]["publishable"])
+        self.assertEqual(rows[0]["confidenceBand"], "candidate")
+
+    def test_marks_out_of_scope_candidate(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "matchedLabel": "Dầu Giây",
+            "lat": 10.943,
+            "lng": 107.14,
+        })
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Xe đông trên cao tốc Dầu Giây",
+            extraction,
+            timing={"segmentStart": "2026-11-29T04:49:21+00:00"},
+        )
+        self.assertTrue(rows[0]["outOfScope"])
+        self.assertFalse(rows[0]["publishable"])
+
+    def test_rejects_high_confidence_point_outside_city_boundary(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "matchedLabel": "Nguyễn Thị Định",
+            "lat": 11.06,
+            "lng": 106.678,
+            "confidence": 0.99,
+        })
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Va chạm trên Nguyễn Thị Định",
+            extraction,
+            timing={"segmentStart": "2026-11-29T04:49:21+00:00"},
+        )
+        self.assertFalse(rows[0]["publishable"])
+        self.assertNotEqual(rows[0]["candidateState"], "confirmed")
+
+    def test_quote_text_does_not_trigger_out_of_scope(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "type": "ACCIDENT",
+            "matchedLabel": "Đường Nguyễn Văn Linh",
+            "lat": 10.6897,
+            "lng": 106.5946,
+            "quote": "chợ bình đường điền hướng đi giao lộ bình thuận",
+        })
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Va chạm trên đường Nguyễn Văn Linh",
+            extraction,
+            timing={"segmentStart": "2026-12-02T00:35:00+00:00"},
+        )
+        self.assertFalse(rows[0]["outOfScope"])
+        self.assertTrue(rows[0]["publishable"])
+
+    def test_groups_duplicate_incident_and_keeps_raw_view(self):
+        first = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            self.extraction,
+            timing={"segmentStart": "2026-11-29T04:49:21+00:00"},
+        )[0]
+        second = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "two.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            self.extraction,
+            timing={"segmentStart": "2026-11-29T04:50:00+00:00"},
+        )[0]
+        self.assertEqual(second["duplicateOf"], first["seq"])
+        grouped = self.store.since(0)
+        raw = self.store.since(0, view="raw")
+        self.assertEqual(len(grouped["incidents"]), 1)
+        self.assertEqual(len(raw["incidents"]), 2)
+        self.assertEqual(grouped["summary"]["confirmed"], 1)
+        self.assertEqual(grouped["summary"]["duplicates"], 1)
+        self.assertEqual(grouped["summary"]["raw"], 2)
+
+    def test_groups_same_label_short_window_across_bad_coordinates(self):
+        first_extraction = copy.deepcopy(self.extraction)
+        first_extraction["incidents"][0].update({
+            "matchedLabel": "Lê Quang Định",
+            "lat": 10.8192,
+            "lng": 106.6902,
+        })
+        second_extraction = copy.deepcopy(self.extraction)
+        second_extraction["incidents"][0].update({
+            "matchedLabel": "Lê Quang Định",
+            "lat": 10.7491,
+            "lng": 106.6594,
+        })
+        first = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Va chạm ở Lê Quang Định",
+            first_extraction,
+            timing={"segmentStart": "2026-11-29T04:49:21+00:00"},
+        )[0]
+        second = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "two.mp3",
+            "Va chạm ở Lê Quang Định",
+            second_extraction,
+            timing={"segmentStart": "2026-11-29T04:51:21+00:00"},
+        )[0]
+        self.assertEqual(second["duplicateOf"], first["seq"])
+
+    def _watch_extraction(self, confidence=0.85, quote="Xe đông chậm"):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "type": "CONGESTION",
+            "matchedLabel": "Đỗ Mười",
+            "lat": 10.87,
+            "lng": 106.77,
+            "confidence": confidence,
+            "quote": quote,
+        })
+        return extraction
+
+    def test_watch_repeats_become_mentions_and_high_priority(self):
+        now = datetime.now(timezone.utc)
+        first_time = (now - timedelta(minutes=10)).isoformat()
+        second_time = (now - timedelta(minutes=5)).isoformat()
+        first = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Xe đông chậm",
+            self._watch_extraction(),
+            timing={"segmentStart": first_time},
+        )[0]
+        self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "two.mp3",
+            "Xe đông chậm",
+            self._watch_extraction(),
+            timing={"segmentStart": second_time},
+        )
+        raw = self.store.since(0, view="raw")
+        grouped = self.store.since(0)
+        root = next(
+            row for row in raw["incidents"]
+            if int(row["seq"]) == int(first["seq"])
+        )
+        self.assertEqual(root["watchMentionCount"], 2)
+        self.assertEqual(root["watchPriority"], "high")
+        self.assertEqual(len(grouped["incidents"]), 1)
+        self.assertEqual(grouped["summary"]["watch"], 1)
+        self.assertEqual(grouped["summary"]["watchHigh"], 1)
+        self.assertEqual(grouped["summary"]["duplicates"], 1)
+
+    def test_watch_expires_after_ttl(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "old.mp3",
+            "Xe đông chậm",
+            self._watch_extraction(),
+            timing={"segmentStart": old},
+        )
+        raw = self.store.since(0, view="raw")
+        grouped = self.store.since(0)
+        self.assertEqual(raw["incidents"][0]["candidateState"], "stale")
+        self.assertEqual(len(grouped["incidents"]), 0)
+        self.assertEqual(grouped["summary"]["stale"], 1)
+        self.assertEqual(grouped["summary"]["watch"], 0)
+
+    def test_watch_strong_wording_is_high_priority(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "strong.mp3",
+            "Kẹt xe kéo dài",
+            self._watch_extraction(confidence=0.8, quote="Kẹt xe kéo dài"),
+            timing={"segmentStart": now},
+        )
+        raw = self.store.since(0, view="raw")
+        self.assertEqual(raw["incidents"][0]["candidateState"], "watch")
+        self.assertEqual(raw["incidents"][0]["watchPriority"], "high")
+
+    def test_backfills_from_transcripts(self):
+        directory = os.path.join(
+            self.settings.transcript_dir,
+            "vov91",
+        )
+        os.makedirs(directory, exist_ok=True)
+        row = {
+            "ts": "2026-11-29T00:00:00+00:00",
+            "source": "vov91",
+            "segment": "old.mp3",
+            "text": "Ngập nặng ở Cầu Sài Gòn",
+            "gemini": {
+                "called": True,
+                "decision": {"isTrafficIncident": True},
+                "incidents": self.extraction["incidents"],
+            },
+            "gate": {"reason": "keyword_candidate"},
+        }
+        with open(
+            os.path.join(directory, "2026-11-29.jsonl"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write(json.dumps(row) + "\n")
+        store = IncidentStore(self.settings)
+        self.assertEqual(store.latest_seq(), 1)
+        self.assertEqual(len(store.since(0)["incidents"]), 1)
+
+    def test_persists_jsonl_and_reloads(self):
+        self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "text",
+            self.extraction,
+        )
+        path = os.path.join(self.directory.name, "incidents.jsonl")
+        self.assertTrue(os.path.exists(path))
+        with open(path, encoding="utf-8") as handle:
+            row = json.loads(handle.readline())
+        self.assertEqual(row["matchedLabel"], "Cầu Sài Gòn")
+        reloaded = IncidentStore(self.settings)
+        self.assertEqual(reloaded.latest_seq(), 1)
+        self.assertEqual(len(reloaded.since(0)["incidents"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

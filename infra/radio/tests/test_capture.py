@@ -1,0 +1,122 @@
+import os
+import tempfile
+import unittest
+from datetime import datetime, timezone
+
+from app.capture import (
+    _capture_command,
+    _is_hls,
+    _reconnect_flags,
+    segment_start,
+    segment_timing,
+)
+from app.sources import SourceConfig
+
+
+class FakeSettings:
+    stream_url = "https://stream.example/live.m3u8"
+    stream_user_agent = "RoadAssistRadio/1.0"
+    segment_seconds = 30
+    segments_dir = "/data/segments"
+
+
+SOURCE = SourceConfig(
+    id="voh3",
+    name="VOH3",
+    frequency="FM 95.6 MHz",
+    url="https://stream.example/live.m3u8",
+    enabled=True,
+    priority=10,
+    gate_config_path="/config/gate.json",
+    segments_dir="/data/segments",
+    failed_dir="/data/failed",
+    outbox_dir="/data/outbox",
+    capture_log="/data/capture.log",
+    transcripts_dir="/data/transcripts/voh3",
+)
+
+
+class CaptureFlagsTests(unittest.TestCase):
+    def test_hls_url(self):
+        self.assertTrue(
+            _is_hls("https://stream.example/live.m3u8?token=abc")
+        )
+        self.assertTrue(
+            _is_hls("https://stream.example/LIVE.M3U8")
+        )
+
+    def test_non_hls_url(self):
+        self.assertFalse(
+            _is_hls("https://stream.example/live.mp3")
+        )
+
+    def test_hls_omits_reconnect_at_eof(self):
+        flags = _reconnect_flags("https://stream.example/live.m3u8")
+        self.assertNotIn("-reconnect_at_eof", flags)
+        self.assertIn("-reconnect", flags)
+        self.assertIn("-reconnect_streamed", flags)
+
+    def test_non_hls_keeps_reconnect_at_eof(self):
+        flags = _reconnect_flags("https://stream.example/live.mp3")
+        self.assertIn("-reconnect_at_eof", flags)
+
+    def test_hls_command_has_strftime_and_no_at_eof(self):
+        command = _capture_command(FakeSettings(), SOURCE)
+        self.assertEqual(command[command.index("-strftime") + 1], "1")
+        self.assertNotIn("-reconnect_at_eof", command)
+
+
+class SegmentTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def test_segment_start_from_filename(self):
+        start = segment_start("segment-20261129-044921.mp3")
+        self.assertEqual(
+            start,
+            datetime(2026, 11, 29, 4, 49, 21, tzinfo=timezone.utc),
+        )
+
+    def test_segment_start_ignores_other_names(self):
+        self.assertIsNone(segment_start("recording.mp3"))
+
+    def test_segment_timing_uses_start_and_mtime(self):
+        path = os.path.join(
+            self.directory.name,
+            "segment-20261129-044921.mp3",
+        )
+        with open(path, "wb") as handle:
+            handle.write(b"audio")
+        moment = datetime(
+            2026,
+            11,
+            29,
+            4,
+            49,
+            51,
+            tzinfo=timezone.utc,
+        ).timestamp()
+        os.utime(path, (moment, moment))
+        timing = segment_timing(path, 30)
+        self.assertEqual(
+            timing["segmentStart"],
+            "2026-11-29T04:49:21+00:00",
+        )
+        self.assertEqual(
+            timing["segmentEnd"],
+            "2026-11-29T04:49:51+00:00",
+        )
+        self.assertEqual(timing["durationSeconds"], 30.0)
+
+    def test_segment_timing_falls_back_without_segment_name(self):
+        path = os.path.join(self.directory.name, "upload.mp3")
+        with open(path, "wb") as handle:
+            handle.write(b"audio")
+        timing = segment_timing(path, 30)
+        self.assertEqual(timing["durationSeconds"], 30.0)
+        self.assertIn("segmentStart", timing)
+
+
+if __name__ == "__main__":
+    unittest.main()

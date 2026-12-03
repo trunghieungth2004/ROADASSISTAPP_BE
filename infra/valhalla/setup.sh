@@ -6,6 +6,7 @@ usage() {
   echo "  -cb  cloud build: build the engine image on the Cloud, deploy on the Cloud"
   echo "  -cl  cloud local: build the engine image on this machine, deploy on the Cloud"
   echo "  -ll  local local: build the engine image on this machine, run it locally"
+  echo "  VALHALLA_DATA_REFRESH=on  use GCS tiles + weekly refresh job (local/deploy modes)"
 }
 
 FLAG_MODE=""
@@ -38,6 +39,13 @@ REPO="${VALHALLA_REPO:-valhalla}"
 OSM_URL="${VALHALLA_OSM_URL:-https://download.geofabrik.de/asia/vietnam-latest.osm.pbf}"
 CONTAINER="${VALHALLA_CONTAINER:-valhalla-local}"
 PORT="${VALHALLA_PORT:-8002}"
+DATA_REFRESH="${VALHALLA_DATA_REFRESH:-off}"
+TILES_BUCKET="${VALHALLA_TILES_BUCKET:-${PROJECT}-valhalla-tiles}"
+TILES_PREFIX="${VALHALLA_TILES_PREFIX:-tiles}"
+ENGINE_ID="${VALHALLA_ENGINE_ID:-routing-cloud}"
+ENGINE_REGISTRY_URL="${ENGINE_REGISTRY_URL:-}"
+ENGINE_MANIFEST_DIR="$ROOT/functions/.engine-registry"
+ENGINE_MANIFEST="$ENGINE_MANIFEST_DIR/$ENGINE_ID.json"
 
 MODE="${FLAG_MODE:-${VALHALLA_MODE:-}}"
 if [ -z "$MODE" ]; then
@@ -61,12 +69,78 @@ case "$MODE" in
   cloud|local|dev) ;;
   *) echo "[valhalla] invalid VALHALLA_MODE='$MODE' (want cloud|local|dev)" >&2; exit 1;;
 esac
-echo "[valhalla] mode: $MODE"
+case "$DATA_REFRESH" in
+  on|off) ;;
+  *) echo "[valhalla] invalid VALHALLA_DATA_REFRESH='$DATA_REFRESH' (want on|off)" >&2; exit 1;;
+esac
+if [ "$DATA_REFRESH" = "on" ] && [ "$MODE" != "local" ]; then
+  echo "[valhalla] data refresh currently requires -cl (local build, cloud deploy)" >&2
+  exit 1
+fi
+if [ "$DATA_REFRESH" = "on" ] && [ "$TILES_PREFIX" != "tiles" ]; then
+  echo "[valhalla] data refresh requires VALHALLA_TILES_PREFIX=tiles" >&2
+  exit 1
+fi
+echo "[valhalla] mode: $MODE data-refresh: $DATA_REFRESH"
 
-TAG="vietnam-$(sha256sum "$ROOT/infra/valhalla/Dockerfile" | cut -c1-12)"
+ENGINE_DOCKERFILE="$ROOT/infra/valhalla/Dockerfile"
+if [ "$DATA_REFRESH" = "on" ]; then
+  ENGINE_DOCKERFILE="$ROOT/infra/valhalla/Dockerfile.engine"
+fi
+TAG="vietnam-$(sha256sum "$ENGINE_DOCKERFILE" | cut -c1-12)"
 IMAGE_PREFIX="$LOCATION-docker.pkg.dev/$PROJECT/$REPO/valhalla-vietnam"
 IMAGE="$IMAGE_PREFIX:$TAG"
 PBF="$ROOT/infra/valhalla/region.osm.pbf"
+
+write_engine_manifest() {
+  mkdir -p "$ENGINE_MANIFEST_DIR"
+  python3 - "$ENGINE_MANIFEST" "$ENGINE_ID" "$SERVICE" "$LOCATION" "$URL" "$IMAGE" "$TAG" <<'PY'
+import json, sys
+path, engine_id, service, region, url, image, version = sys.argv[1:]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump({
+        "engineId": engine_id,
+        "kind": "ROUTING",
+        "hosting": "CLOUD_RUN",
+        "control": "GCP",
+        "service": service,
+        "region": region,
+        "url": url,
+        "image": image,
+        "version": version,
+    }, handle, indent=2)
+PY
+}
+
+register_engine() {
+  write_engine_manifest
+  local secret
+  secret="$(python3 -c "import json; print(json.load(open('$ROOT/functions/config/engineRegistrySecret.json')).get('secret',''))" 2>/dev/null || true)"
+  if [ -z "$secret" ]; then
+    echo "[valhalla] engine registration pending: fill functions/config/engineRegistrySecret.json" >&2
+    return 0
+  fi
+  local url="$ENGINE_REGISTRY_URL"
+  if [ -z "$url" ]; then
+    local api_url
+    api_url="$(gcloud run services describe api --region="$LOCATION" \
+      --project="$PROJECT" --format='value(status.url)' 2>/dev/null || true)"
+    url="${api_url:+$api_url/engines/register}"
+  fi
+  if [ -z "$url" ]; then
+    echo "[valhalla] engine registration pending: API URL not found" >&2
+    return 0
+  fi
+  if curl -fsS --max-time 20 -X POST \
+    -H "Content-Type: application/json" \
+    -H "X-Engine-Secret: $secret" \
+    --data-binary "@$ENGINE_MANIFEST" "$url" >/dev/null; then
+    echo "[valhalla] engine registered: $ENGINE_ID"
+    rm -f "$ENGINE_MANIFEST"
+  else
+    echo "[valhalla] engine registration pending; deploy:all will replay $ENGINE_MANIFEST" >&2
+  fi
+}
 
 fetch_pbf() {
   echo "[valhalla] fetching $OSM_URL"
@@ -97,7 +171,9 @@ if [ "$MODE" != "cloud" ]; then
     echo "[valhalla] only ${FREE_GB:-0}G free on $ROOT, need 6G+ for a local build. Free space ('docker system prune') and retry." >&2
     exit 1
   fi
-  fetch_pbf
+  if [ "$DATA_REFRESH" != "on" ]; then
+    fetch_pbf
+  fi
 fi
 
 if [ "$MODE" != "dev" ]; then
@@ -113,7 +189,7 @@ if [ "$MODE" = "dev" ]; then
     echo "[valhalla] local image exists: $IMAGE"
   else
     echo "[valhalla] building $IMAGE locally"
-    docker build -t "$IMAGE" "$ROOT/infra/valhalla"
+    docker build -f "$ENGINE_DOCKERFILE" -t "$IMAGE" "$ROOT/infra/valhalla"
   fi
   if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
     echo "[valhalla] removing existing container $CONTAINER"
@@ -127,7 +203,7 @@ elif ! gcloud artifacts docker images describe "$IMAGE" \
   if [ "$MODE" = "local" ]; then
     echo "[valhalla] building $IMAGE locally"
     gcloud auth configure-docker "$LOCATION-docker.pkg.dev" --quiet
-    docker build -t "$IMAGE" "$ROOT/infra/valhalla"
+    docker build -f "$ENGINE_DOCKERFILE" -t "$IMAGE" "$ROOT/infra/valhalla"
     echo "[valhalla] pushing $IMAGE"
     docker push "$IMAGE"
   else
@@ -140,12 +216,34 @@ else
   echo "[valhalla] image exists: $IMAGE"
 fi
 
+if [ "$DATA_REFRESH" = "on" ]; then
+  echo "[valhalla] preparing GCS tiles + weekly refresh"
+  VALHALLA_TILES_BUCKET="$TILES_BUCKET" VALHALLA_TILES_PREFIX="$TILES_PREFIX" \
+    bash "$ROOT/infra/valhalla/refresh.sh" setup
+fi
+
 if [ "$MODE" != "dev" ]; then
 echo "[valhalla] deploying $SERVICE"
-gcloud run deploy "$SERVICE" --image="$IMAGE" --region="$LOCATION" \
-  --project="$PROJECT" --platform=managed --port=8002 \
-    --memory=4Gi --cpu=2 --min-instances=0 --max-instances=2 \
-  --allow-unauthenticated --quiet
+DEPLOY_ARGS=(
+  "$SERVICE"
+  "--image=$IMAGE"
+  "--region=$LOCATION"
+  "--project=$PROJECT"
+  "--platform=managed"
+  "--port=8002"
+  "--memory=4Gi"
+  "--cpu=2"
+  "--min-instances=0"
+  "--max-instances=2"
+  "--allow-unauthenticated"
+)
+if [ "$DATA_REFRESH" = "on" ]; then
+  DEPLOY_ARGS+=(
+    "--add-volume=name=valhalla-tiles,type=cloud-storage,bucket=$TILES_BUCKET"
+    "--add-volume-mount=volume=valhalla-tiles,mount-path=/gcs"
+  )
+fi
+gcloud run deploy "${DEPLOY_ARGS[@]}" --quiet
 
 URL="$(gcloud run services describe "$SERVICE" --region="$LOCATION" \
   --project="$PROJECT" --format='value(status.url)')"
@@ -207,6 +305,7 @@ for i in $(seq 1 10); do
           ;;
       esac
     done
+    register_engine
     exit 0
   fi
   echo "[valhalla] smoke attempt $i/10 failed, retrying in 30s..."

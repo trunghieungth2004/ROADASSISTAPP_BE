@@ -65,8 +65,10 @@ an explicit flag beats `VALHALLA_MODE`. Full mode matrix:
 | `api` (Cloud Functions) | `asia-southeast1` | gen 2 `onRequest`, 512MiB, 120 s, max 20 | `functions/` |
 | `valhalla` (Cloud Run) | `asia-southeast1` | scale-to-zero, max 2, 4GiB/2vCPU | `infra/valhalla/` → AR image |
 | `valhalla-vietnam` (Artifact Registry) | `asia-southeast1` | docker repo `valhalla/` | built by `setup.sh` |
+| `valhalla-tiles-refresh` (Cloud Run Job + Scheduler) | `asia-southeast1` | opt-in weekly tile build/upload, 8vCPU/16GiB | `infra/valhalla/refresh.sh` |
+| `valhalla` tile bucket | `asia-southeast1` | GCS volume for data-refresh mode (`tiles/current/`) | `infra/valhalla/build_tiles.py` |
 | `hazard-push`, `dispatch-push` (Cloud Tasks) | `asia-southeast1` | queues, OIDC invoke; `dispatch-push` also carries the 15-minute mobile-tow offer expiry and 2-minute unfix grace actions | `npm run push:setup` |
-| Scheduled functions | `asia-southeast1` | `sweepDispatch` (every 5 minutes: acceptance-SLA rebroadcasts, unfix grace, stale walk-ins, late tows, overdue mobile-tow offers, expired quotes and delay holds, unpaid payment reminders, booking reminders/no-shows), `sweepMaintenance` (every 15 minutes: warranty rework cleanup, chat expiry, stale provider presence), `sweepData` (every 30 minutes: flag expiry, expired active routes and routing-cache rows) | `functions/index.ts` (see CACHE.md "Scheduled functions") |
+| Scheduled functions | `asia-southeast1` | `sweepDispatch` (every 5 minutes: acceptance-SLA rebroadcasts, unfix grace, stale walk-ins, late tows, overdue mobile-tow offers, expired quotes and delay holds, unpaid payment reminders, booking reminders/no-shows), `sweepMaintenance` (every 15 minutes: warranty rework cleanup, chat expiry, stale provider presence), `sweepData` (every 30 minutes: flag expiry, expired active routes, routing-cache rows and engine logs) | `functions/index.ts` (see CACHE.md "Scheduled functions") |
 | Firestore / Auth | `asia-southeast1` | database + auth, seed via `db:init` | `functions/` + console |
 | Firebase Storage | `US-WEST1` | default bucket `<project>.firebasestorage.app` (photos and invoice PDFs) | console + `scripts/lib/setup-storage.sh` |
 
@@ -81,6 +83,39 @@ access nor IAM signed URLs. The functions deploy best-effort grants the
 runtime service account `roles/iam.serviceAccountTokenCreator` for legacy
 signing paths; invoice downloads continue to work if that grant is denied.
 
+## Radio pipeline (starter, local only)
+
+`infra/radio/` holds the PhoWhisper radio hazard starter. It is not deployed
+yet: `LL` runs the Docker Compose stack on a local machine, while `LC` and
+`CC` are reserved for a future cloud VM. The stack captures VOH3 FM 95.6
+TP.HCM audio, transcribes it, extracts `FLOOD`/`ACCIDENT`/`OBSTRUCTION`
+candidates, geocodes against a local HCMC gazetteer and writes dry-run JSON.
+Live publishing calls the internal `POST /radio/publish` endpoint with
+`RADIO_INGEST_SECRET`. Gemini extraction and MapTiler geocoding are available
+through `/radio/extract`; the local gazetteer remains the offline fallback.
+The admin/mobile source UI is still pending. The Gemini key lives in the
+git-crypt protected `functions/config/gemini.json`; MapTiler uses the same
+public key as FE/MOBILE. `setup.sh -ll` builds on the dev machine and transfers
+the arm64 image to the Pi over Tailscale SSH.
+
+The same Pi 5 can host the radio stack and Valhalla. The Valhalla image is
+multi-architecture, but use an HCMC-only OSM extract and expect a long tile
+build. Sizing, memory budgets, CPU pinning and tunnel guidance are in
+[RADIO.md](./RADIO.md#raspberry-pi-5).
+
+## Engine control plane
+
+`engine_nodes`, `engines`, `engine_commands` and `engine_logs` back the admin
+Engines section. Cloud Run engines register through
+`POST /engines/register` or the pending manifest replay in
+`scripts/deploy.sh`. Local hosts run `roadassist-node-agent.service` as a
+dedicated user with Docker group access; the agent polls outbound and accepts
+a fixed command whitelist. New nodes require one-time admin approval.
+
+Local logs are stored for 30 days in `engine_logs`, with known secret values
+masked; Cloud Run logs are intended to use Cloud Logging. Full flow,
+security and remaining GCP actions are in [ENGINES.md](./ENGINES.md).
+
 ## Env wiring
 
 | Var | Consumer | Set by |
@@ -89,6 +124,12 @@ signing paths; invoice downloads continue to work if that grant is denied.
 | `ROUTING_CACHE_TTL_SECONDS` | `api` | `functions/.env` (manual) |
 | `ALLOWED_ORIGINS` | `api` | `functions/config/allowedOrigins.json` → `functions/.env` (`env:sync-origins`) |
 | `FCM_ENABLED`, `CLOUD_TASKS_ENABLED`, `PUSH_DELIVER_URL`, `TASK_INVOKER_EMAIL`, `TASK_QUEUE_LOCATION` | `api` push paths | `functions/.env` (manual) + `push:setup` |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | `/radio/extract` | `functions/config/gemini.json` → `setup-secrets` |
+| `MAPTILER_KEY`, `MAPTILER_GEOCODE_*` | `/radio/extract`, `/radio/geocode` | `functions/config/maptiler.json` → `setup-secrets` (same key as FE/MOBILE) |
+| `RADIO_INGEST_SECRET` | `/radio/publish`, `/radio/extract`, `/radio/geocode` | `functions/config/radioIngestSecret.json` → `setup-secrets` |
+| `ENGINE_REGISTRY_SECRET` | `/engines/register` | `functions/config/engineRegistrySecret.json` → `setup-secrets` |
+| `RADIO_DEPLOY_MODE`, `RADIO_MODEL`, `RADIO_DEVICE`, `RADIO_SSH_TARGET` | `deploy.sh` radio step | shell |
+| `VALHALLA_DATA_REFRESH`, `VALHALLA_TILES_BUCKET` | engine setup | shell |
 | `GCLOUD_PROJECT` | scripts (`setup.sh`, `push:setup`) | shell (defaults to `.firebaserc`) |
 
 `functions/.env` is gitignored; `functions/.env.example` documents every var.

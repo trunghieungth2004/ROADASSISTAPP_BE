@@ -1,0 +1,140 @@
+{
+  "aliases": {
+    "Dầu Giây": [
+      "dau day",
+      "dau giay"
+    ],
+    "Phạm Văn Đồng": [
+      "pham van dong",
+      "pham van don",
+      "pham van dong boulevard"
+    ],
+    "Hoàng Diệu": [
+      "hoang dieu",
+      "hoang chiu"
+    ],
+    "Chợ đầu mối Bình Điền": [
+      "cho dau moi binh dien",
+      "cho binh dien"
+    ],
+    "Quốc lộ 1": [
+      "ql1",
+      "ql1a",
+      "quoc lo 1",
+      "quoc lo 1a",
+      "quoc lo mot",
+      "quoc lo mot a"
+    ],
+    "Ngã tư Hàng Xanh": [
+      "hang xanh",
+      "nga tu hang xanh"
+    ],
+    "Ngã ba Cát Lái": [
+      "cat lai",
+      "nga ba cat lai"
+    ],
+    "Hầm Thủ Thiêm": [
+      "ham thu thiem",
+      "thu thiem"
+    ],
+    "Võ Nguyên Giáp": [
+      "vo nguyen giap"
+    ],
+    "Cầu Đồng Nai": [
+      "cau dong nai",
+      "dong nai"
+    ],
+    "Nút giao An Phú": [
+      "nut giao an phu",
+      "an phu"
+    ],
+    "Nút giao Thủ Đức": [
+      "nut giao thu duc",
+      "thu duc"
+    ],
+    "Thủ Đức": [
+      "thu duc"
+    ],
+    "An Phú": [
+      "an phu"
+    ],
+    "Cầu Sài Gòn": [
+      "cau sai gon"
+    ],
+    "Điện Biên Phủ": [
+      "dien bien phu"
+    ],
+    "Nguyễn Hữu Cảnh": [
+      "nguyen huu canh"
+    ],
+    "Võ Văn Kiệt": [
+      "vo van kiet"
+    ],
+    "Xa lộ Hà Nội": [
+      "xa lo ha noi",
+      "ha noi"
+    ]
+  },
+  "entries": [
+    {
+      "name": "Thủ Đức",
+      "aliases": [
+        "thu duc"
+      ],
+      "lat": 10.8494,
+      "lng": 106.7537,
+      "kind": "ward"
+    },
+    {
+      "name": "An Phú",
+      "aliases": [
+        "an phu"
+      ],
+      "lat": 10.8015,
+      "lng": 106.7425,
+      "kind": "ward",
+      "override": true
+    },
+    {
+      "name": "Cầu Đồng Nai",
+      "aliases": [
+        "cau dong nai",
+        "dong nai"
+      ],
+      "lat": 10.90154,
+      "lng": 106.83967,
+      "kind": "bridge",
+      "override": true
+    },
+    {
+      "name": "Dầu Giây",
+      "aliases": [
+        "dau day",
+        "dau giay"
+      ],
+      "lat": 10.94,
+      "lng": 107.14,
+      "kind": "place"
+    },
+    {
+      "name": "Võ Nguyên Giáp",
+      "aliases": [
+        "vo nguyen giap"
+      ],
+      "lat": 10.81,
+      "lng": 106.73,
+      "kind": "road"
+    },
+    {
+      "name": "Hầm Thủ Thiêm",
+      "aliases": [
+        "ham thu thiem",
+        "thu thiem"
+      ],
+      "lat": 10.771,
+      "lng": 106.718,
+      "kind": "tunnel",
+      "override": true
+    }
+  ]
+}
