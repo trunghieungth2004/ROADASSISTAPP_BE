@@ -164,6 +164,107 @@ class HeaderBar(Static):
         self.update(Content.assemble(*parts))
 
 
+class ProviderBar(Static):
+    def update_health(self, health: dict) -> None:
+        providers = health.get("providers") or {}
+        today = health.get("today") or {}
+        gemini = providers.get("gemini") or {}
+        cloudflare = providers.get("cloudflare") or {}
+
+        def status(stats: dict, label: str) -> tuple[str, str]:
+            cooldown = int(stats.get("cooldownSeconds") or 0)
+            if cooldown > 0:
+                return f"{label} cooldown {cooldown // 60 or 1}m", "bold yellow"
+            last = stats.get("lastSuccessAt")
+            if last:
+                return f"{label} ok {segment_age(last)}", "bold green"
+            if stats.get("lastError"):
+                return f"{label} error", "bold red"
+            return f"{label} idle", "dim"
+
+        gemini_text, gemini_style = status(gemini, "Gemini")
+        cloudflare_text, cloudflare_style = status(
+            cloudflare,
+            "Cloudflare",
+        )
+        if int(cloudflare.get("success") or 0) > 0:
+            cloudflare_text = cloudflare_text.replace("ok ", "fallback ")
+
+        calls = int(gemini.get("calls") or 0) + int(
+            cloudflare.get("calls") or 0,
+        )
+        incident_count = int(today.get("incidents", 0) or 0)
+        today_text = (
+            f"{incident_count} "
+            f"{'incident' if incident_count == 1 else 'incidents'}"
+            f"  ACC {today.get('accident', 0)}"
+            f"  CON {today.get('congestion', 0)}"
+            f"  FLOOD {today.get('flood', 0)}"
+            f"  OBS {today.get('obstruction', 0)}"
+        )
+        self.update(Content.assemble(
+            (" LLM ", "bold reverse"),
+            ("  ", ""),
+            (gemini_text, gemini_style),
+            ("   ", ""),
+            (cloudflare_text, cloudflare_style),
+            ("   ", ""),
+            ("Rules ready", "dim"),
+            ("\n TODAY ", "bold reverse"),
+            (f" {today_text}", "bold" if today.get("incidents") else "dim"),
+            ("   session ", "dim"),
+            (f"{calls} LLM calls", ""),
+        ))
+
+
+class ProviderScreen(ModalScreen[None]):
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close"),
+    ]
+
+    def __init__(self, health: dict, tz_offset: float = 0):
+        super().__init__()
+        self.health = health
+        self.tz_offset = tz_offset
+
+    def _body(self) -> str:
+        providers = self.health.get("providers") or {}
+        today = self.health.get("today") or {}
+        lines = ["PROVIDER STATUS", ""]
+        for name in ("gemini", "cloudflare"):
+            stats = providers.get(name) or {}
+            lines.extend([
+                name.upper(),
+                f"  calls       {stats.get('calls', 0)}",
+                f"  success     {stats.get('success', 0)}",
+                f"  failures    {stats.get('failures', 0)}",
+                f"  last success {format_timestamp(stats.get('lastSuccessAt'), self.tz_offset)}",
+                f"  last error  {stats.get('lastError') or '-'}",
+                "",
+            ])
+        lines.extend([
+            "RULES",
+            "  status      ready (local fallback)",
+            "",
+            f"TODAY {today.get('localDate') or ''}",
+            f"  incidents   {today.get('incidents', 0)}",
+            f"  accident    {today.get('accident', 0)}",
+            f"  congestion  {today.get('congestion', 0)}",
+            f"  flood       {today.get('flood', 0)}",
+            f"  obstruction {today.get('obstruction', 0)}",
+            "",
+            "Esc / q close",
+        ])
+        return "\n".join(lines)
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._body(), id="provider-dialog")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class SourcePanel(Static):
     can_focus = True
 
@@ -366,6 +467,7 @@ class HelpScreen(ModalScreen[None]):
             "space                enable or disable source\n"
             "p                    pause or resume publishing\n"
             "R                    restart selected source capture\n"
+            "P                    provider status and today totals\n"
             "i                    focus incidents\n"
             "e                    focus event log\n"
             "f                    filter incidents by source\n"
@@ -559,6 +661,21 @@ class RadiotopApp(App[None]):
         padding: 0 1;
         background: $panel;
     }
+    #providers {
+        height: 2;
+        padding: 0 1;
+        background: $panel;
+    }
+    ProviderScreen {
+        align: center middle;
+    }
+    #provider-dialog {
+        width: 72;
+        height: auto;
+        padding: 1 2;
+        border: solid $accent;
+        background: $surface;
+    }
     #sources {
         height: 2fr;
         layout: horizontal;
@@ -622,6 +739,7 @@ class RadiotopApp(App[None]):
         Binding("space", "toggle_source", "Toggle"),
         Binding("p", "toggle_publish", "Pause"),
         Binding("R", "restart_source", "Restart"),
+        Binding("P", "provider_details", "Providers"),
         Binding("i", "focus_incidents", "Incidents"),
         Binding("e", "focus_events", "Events"),
         Binding("f", "cycle_source_filter", "Filter"),
@@ -667,6 +785,7 @@ class RadiotopApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield HeaderBar(id="header")
+        yield ProviderBar(id="providers")
         yield Horizontal(id="sources")
         with TabbedContent(initial="incidents", id="bottom"):
             with TabPane("Incidents", id="incidents"):
@@ -681,6 +800,7 @@ class RadiotopApp(App[None]):
             {},
             tz_offset=self.tz_offset_hours,
         )
+        self.query_one(ProviderBar).update_health({})
         table = self.query_one("#incidents-table", DataTable)
         table.cursor_type = "row"
         table.add_columns(
@@ -741,6 +861,7 @@ class RadiotopApp(App[None]):
             health,
             tz_offset=self.tz_offset_hours,
         )
+        self.query_one(ProviderBar).update_health(health)
         self._merge_incidents(incidents_payload)
         counts: dict[str, dict[str, int]] = {}
         for record in self.incident_records:
@@ -1080,6 +1201,12 @@ class RadiotopApp(App[None]):
             f"Display timezone: {tz_label(self.tz_offset_hours)}",
             severity="information",
         )
+
+    def action_provider_details(self) -> None:
+        self.push_screen(ProviderScreen(
+            self.health,
+            self.tz_offset_hours,
+        ))
 
     def action_help(self) -> None:
         self.push_screen(HelpScreen())

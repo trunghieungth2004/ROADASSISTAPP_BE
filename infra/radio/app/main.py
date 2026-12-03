@@ -3,8 +3,11 @@ import json
 import logging
 import os
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from starlette.concurrency import run_in_threadpool
@@ -100,6 +103,95 @@ async def _save_upload(file: UploadFile) -> str:
     return path
 
 
+def _provider_health(extractors: dict) -> dict:
+    result: dict[str, dict] = {}
+    for extractor in extractors.values():
+        try:
+            payload = extractor.health()
+        except Exception:
+            continue
+        cooldown = int(payload.get("cooldownSeconds") or 0)
+        for name, stats in (payload.get("providers") or {}).items():
+            item = result.setdefault(name, {
+                "calls": 0,
+                "success": 0,
+                "failures": 0,
+                "cooldownSeconds": 0,
+                "lastSuccessAt": None,
+                "lastError": None,
+            })
+            for key in ("calls", "success", "failures"):
+                item[key] += int(stats.get(key) or 0)
+            last_success = stats.get("lastSuccessAt")
+            if last_success and (
+                item["lastSuccessAt"] is None or
+                last_success > item["lastSuccessAt"]
+            ):
+                item["lastSuccessAt"] = last_success
+            if stats.get("lastError"):
+                item["lastError"] = stats["lastError"]
+        if cooldown > 0:
+            gemini = result.setdefault("gemini", {
+                "calls": 0,
+                "success": 0,
+                "failures": 0,
+                "cooldownSeconds": 0,
+                "lastSuccessAt": None,
+                "lastError": None,
+            })
+            gemini["cooldownSeconds"] = max(
+                gemini["cooldownSeconds"],
+                cooldown,
+            )
+    return result
+
+
+def _moment(value) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def _today_health(incidents, timezone_name: str) -> dict:
+    try:
+        tz = ZoneInfo(timezone_name)
+    except Exception:
+        tz = timezone.utc
+    local_now = datetime.now(tz)
+    start = local_now.replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    ).astimezone(timezone.utc)
+    records = incidents.since(0, view="raw").get("incidents") or []
+    today = [
+        record for record in records
+        if (_moment(record.get("ts")) or datetime.min.replace(
+            tzinfo=timezone.utc,
+        )) >= start
+    ]
+    types = Counter(str(record.get("type") or "?") for record in today)
+    states = Counter(
+        str(record.get("candidateState") or "?") for record in today
+    )
+    return {
+        "incidents": len(today),
+        "accident": types.get("ACCIDENT", 0),
+        "congestion": types.get("CONGESTION", 0),
+        "flood": types.get("FLOOD", 0),
+        "obstruction": types.get("OBSTRUCTION", 0),
+        "confirmed": states.get("confirmed", 0),
+        "watch": states.get("watch", 0),
+        "duplicate": states.get("duplicate", 0),
+        "localDate": local_now.date().isoformat(),
+    }
+
+
 @app.get("/health")
 def health():
     settings = app.state.settings
@@ -134,6 +226,11 @@ def health():
         "incident_seq": app.state.incidents.latest_seq(),
         "asr": app.state.asr.health(),
         "extractor": first.health() if first is not None else {},
+        "providers": _provider_health(app.state.extractors),
+        "today": _today_health(
+            app.state.incidents,
+            settings.timezone,
+        ),
         "sources": sources,
         "gazetteer_entries": len(app.state.gazetteer.entries),
         "queue": app.state.worker.queue_stats(),

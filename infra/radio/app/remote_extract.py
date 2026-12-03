@@ -54,6 +54,39 @@ class RemoteExtractor:
         self.store = store or TranscriptStore(settings)
         self.deduper = TranscriptDeduper(settings)
         self._cooldown_until = 0.0
+        self._provider_stats = {
+            "gemini": self._new_provider_stats(),
+            "cloudflare": self._new_provider_stats(),
+        }
+
+    @staticmethod
+    def _new_provider_stats() -> dict[str, Any]:
+        return {
+            "calls": 0,
+            "success": 0,
+            "failures": 0,
+            "lastSuccessAt": None,
+            "lastError": None,
+        }
+
+    def _record_provider(
+        self,
+        provider: str,
+        success: bool,
+        error: str | None = None,
+    ) -> None:
+        stats = self._provider_stats.setdefault(
+            provider,
+            self._new_provider_stats(),
+        )
+        stats["calls"] += 1
+        if success:
+            stats["success"] += 1
+            stats["lastSuccessAt"] = datetime.now(timezone.utc).isoformat()
+            stats["lastError"] = None
+        else:
+            stats["failures"] += 1
+            stats["lastError"] = error
 
     def health(self) -> dict[str, Any]:
         return {
@@ -66,6 +99,10 @@ class RemoteExtractor:
                 0,
                 int(self._cooldown_until - time.monotonic()),
             ),
+            "providers": {
+                name: dict(stats)
+                for name, stats in self._provider_stats.items()
+            },
             "gate": self.gate.health(),
             "dedupe": self.deduper.health(),
             "transcripts": self.store.stats(self.source_id),
@@ -366,6 +403,7 @@ class RemoteExtractor:
             response = _post_with_retry(self.settings, body)
         except httpx.HTTPError as error:
             LOGGER.warning("radio extract API unreachable: %s", error)
+            self._record_provider("gemini", False, str(error))
             self.gate.record(True, gate.shadow)
             result = self._skipped(
                 "radio extract API unreachable",
@@ -387,6 +425,7 @@ class RemoteExtractor:
             return result
         if response.status_code == 429:
             LOGGER.warning("radio extract API rate limited")
+            self._record_provider("gemini", False, "rate limited")
             cooldown = int(self.settings.radio_extract_cooldown_seconds)
             if cooldown > 0:
                 self._cooldown_until = time.monotonic() + cooldown
@@ -409,6 +448,11 @@ class RemoteExtractor:
             )
             return result
         if response.status_code >= 400:
+            self._record_provider(
+                "gemini",
+                False,
+                f"HTTP {response.status_code}",
+            )
             self.gate.record(True, gate.shadow)
             self._record(
                 source,
@@ -438,11 +482,13 @@ class RemoteExtractor:
             "incidents": incidents,
             "decision": decision,
         }
+        engine = str(data.get("provider") or "gemini")
+        self._record_provider(engine, True)
         result = {
             "text": request["transcript"],
             "incidents": incidents,
             "matches": [item["name"] for item in candidates],
-            "engine": str(data.get("provider") or "gemini"),
+            "engine": engine,
             "decision": decision,
             "request": request,
             "shadow": gate.shadow,

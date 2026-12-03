@@ -32,6 +32,7 @@ tab / left / right   select source
 space                enable or disable source
 p                    pause or resume publishing
 R                    restart source capture
+P                    provider status and today totals
 i                    focus confirmed incidents
 e                    focus event log
 f                    filter incidents by source
@@ -41,6 +42,10 @@ r                    refresh now
 ?                    help
 q                    quit
 ```
+
+The provider strip shows Gemini/Cloudflare/Rules status and today's incident
+counts by type. Press `P` for the full provider detail, including calls,
+successes, failures, last success and last error.
 
 The dashboard reads `/health`, `/events`, `/incidents` and `/sources`, and
 writes through `PATCH /sources/{id}`, `/sources/{id}/restart`,
