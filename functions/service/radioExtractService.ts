@@ -2,11 +2,7 @@ import {AppError, ValidationError} from "../utils/errors";
 import {callCloudflare, cloudflareConfig} from "./cloudflareExtract";
 import {insideHcmc} from "./hcmcBoundary";
 import {geocodeLocation} from "./mapTilerGeocoder";
-import {
-  classifyType,
-  isForecastQuote,
-  labelSupported,
-} from "./radioIncidentRules";
+import {classifyType, isForecastQuote, labelSupported} from "./radioIncidentRules";
 import {derivedAnchors} from "./radioAnchors";
 import {resolveIntersectionLocation} from "./radioLocation";
 import {normalise} from "./radioText";
@@ -533,6 +529,7 @@ const resolveMultiComponent = async (
     lng: snapped.point[1],
     label: road.name,
     kind: road.kind,
+    locationPrecision: "component",
   };
 };
 
@@ -552,6 +549,7 @@ const resolveWithAnchors = (
       lng: anchored.point[1],
       label: road.name,
       kind: road.kind,
+      locationPrecision: "component",
     };
   }
   if (components.length > 0) return null;
@@ -562,6 +560,7 @@ const resolveWithAnchors = (
     lng: point[1],
     label: road.name,
     kind: road.kind,
+    locationPrecision: "anchor",
   };
 };
 
@@ -580,6 +579,7 @@ const resolveWithoutAnchors = (
     lng: point[1],
     label: road.name,
     kind: road.kind,
+    locationPrecision: "component",
   };
 };
 
@@ -610,6 +610,7 @@ const resolveByGeocode = async (
     lng: geocoded.lng,
     label: road?.name ?? geocoded.label,
     kind: road?.kind ?? geocoded.kind,
+    locationPrecision: "geocode",
   };
 };
 
@@ -748,6 +749,7 @@ const resolveLocation = async (
     lng: candidate.lng,
     label: candidate.name,
     kind: candidate.kind,
+    locationPrecision: "candidate",
   };
 };
 

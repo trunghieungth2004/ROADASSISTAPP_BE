@@ -180,20 +180,24 @@ def peak_window(hours: list[int]) -> tuple[int, float]:
     return best_hour, round(best_score / total, 3) if total else 0.0
 
 
-def build(runtime_dir: str, days: int, timezone_name: str) -> dict:
+def build(
+    runtime_dir: str,
+    days: int,
+    timezone_name: str,
+    incidents: list[dict] | None = None,
+) -> dict:
     zone = local_zone(timezone_name)
     now = datetime.now(zone)
     since = (
         now - timedelta(days=days)
     ).replace(hour=0, minute=0, second=0, microsecond=0)
     since_utc = since.astimezone(timezone.utc)
+    source = incidents if incidents is not None else load_incidents(runtime_dir)
     incidents = [
-        record for record in load_incidents(runtime_dir)
+        record for record in source
         if (moment(record.get("ts")) or since_utc) >= since_utc
         and not is_excluded(record)
-        and record.get("candidateState") not in {
-            "duplicate", "cleared", "out_of_scope", "rejected",
-        }
+        and record.get("candidateState") in {"confirmed", "watch"}
     ]
     transcripts = load_transcripts(runtime_dir, since_utc)
     mentions = exposure_counts(transcripts)

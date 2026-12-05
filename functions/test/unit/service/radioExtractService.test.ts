@@ -94,6 +94,7 @@ describe("radioExtractService.extractRadio", () => {
         quote: "Ngập nặng ở Cầu Sài Gòn",
         matchedLabel: "Cầu Sài Gòn",
         kind: "bridge",
+        locationPrecision: "geocode",
       }],
       decision: {
         isTrafficIncident: true,
@@ -517,7 +518,9 @@ describe("radioExtractService.extractRadio", () => {
     });
     expect(
       result.incidents.every(
-        (incident) => incident.locationPrecision === undefined,
+        (incident) =>
+          incident.locationPrecision !== "intersection" &&
+          incident.locationPrecision !== "segment",
       ),
     ).toBe(true);
   });

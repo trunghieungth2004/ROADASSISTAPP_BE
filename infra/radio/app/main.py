@@ -250,10 +250,14 @@ def analytics_hotspots(days: int = 7):
 
     settings = app.state.settings
     window = max(1, min(int(days), 90))
+    records = app.state.incidents.since(0, view="raw").get(
+        "incidents"
+    ) or []
     return hotspot_report.build(
         settings.data_dir,
         window,
         settings.timezone,
+        records,
     )
 
 

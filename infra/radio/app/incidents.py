@@ -122,8 +122,10 @@ class IncidentStore:
 
     def _label_quality(self, label: str) -> str:
         normalised = _normalise(label)
+        if normalised in {"vong xoay", "vanh dai", "duong dan sinh"}:
+            return "generic"
         if normalised == "pham van" or re.match(
-            r"^(phuong|xa|hem|duong trung tam)\b",
+            r"^(phuong|xa|hem|kiet|duong trung tam|kenh)\b",
             normalised,
         ):
             return "generic"
@@ -131,7 +133,9 @@ class IncidentStore:
 
     def _out_of_scope(self, record: dict) -> bool:
         text = _normalise(str(record.get("matchedLabel") or ""))
-        return any(term in text for term in EXCLUDED_TERMS)
+        if any(term in text for term in EXCLUDED_TERMS):
+            return True
+        return not self._in_hcmc(record.get("lat"), record.get("lng"))
 
     def _in_hcmc(self, lat, lng) -> bool:
         if self.boundary is not None:
@@ -218,11 +222,11 @@ class IncidentStore:
             return "out_of_scope", "location outside HCMC scope"
         if record.get("duplicateOf") is not None:
             return "duplicate", f"duplicate of #{record.get('duplicateOf')}"
+        if record.get("locationQuality") == "generic":
+            return "rejected", "generic location label"
         if record.get("publishable"):
             return "confirmed", "passes publishability checks"
         confidence = float(record.get("confidence") or 0)
-        if record.get("locationQuality") == "generic":
-            return "rejected", "generic location label"
         if confidence < WATCH_MIN_CONFIDENCE:
             return "rejected", f"confidence {confidence:.2f} below watch floor"
         supporting = self._supporting_match(
@@ -332,20 +336,22 @@ class IncidentStore:
         except (TypeError, ValueError):
             confidence_value = 0.0
         out_of_scope = self._out_of_scope(record)
+        quality = self._label_quality(
+            str(record.get("matchedLabel") or ""),
+        )
         publishable = (
             incident_type in PUBLISHABLE_TYPES
             and confidence_value >= self.settings.min_confidence
             and self._in_hcmc(record.get("lat"), record.get("lng"))
             and not out_of_scope
+            and quality != "generic"
             and not bool(record.get("cleared"))
         )
         record["publishable"] = publishable
         record["confidenceBand"] = (
             "confirmed" if publishable else "candidate"
         )
-        record["locationQuality"] = self._label_quality(
-            str(record.get("matchedLabel") or ""),
-        )
+        record["locationQuality"] = quality
         record["outOfScope"] = out_of_scope
         record["duplicateOf"] = None
         record["clusterId"] = f"incident-{record.get('seq')}"

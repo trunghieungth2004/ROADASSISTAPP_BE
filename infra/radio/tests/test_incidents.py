@@ -327,5 +327,55 @@ class IncidentStoreTests(unittest.TestCase):
         self.assertEqual(len(reloaded.since(0)["incidents"]), 1)
 
 
+    def test_generic_label_is_rejected(self):
+        extraction = {
+            "engine": "gemini",
+            "gate": "keyword_candidate",
+            "incidents": [{
+                "type": "CONGESTION",
+                "matchedLabel": "vòng xoay",
+                "lat": 10.7239,
+                "lng": 106.6019,
+                "confidence": 0.95,
+                "cleared": False,
+                "quote": "kẹt xe ở vòng xoay",
+            }],
+        }
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "kẹt xe ở vòng xoay",
+            extraction,
+        )
+        self.assertEqual(records[0]["candidateState"], "rejected")
+        self.assertFalse(records[0]["publishable"])
+        self.assertEqual(records[0]["locationQuality"], "generic")
+
+    def test_outside_boundary_is_out_of_scope(self):
+        extraction = {
+            "engine": "gemini",
+            "gate": "keyword_candidate",
+            "incidents": [{
+                "type": "CONGESTION",
+                "matchedLabel": "Nguyễn Khang",
+                "lat": 10.368,
+                "lng": 107.09,
+                "confidence": 0.95,
+                "cleared": False,
+                "quote": "kẹt xe trên đường Nguyễn Khang",
+            }],
+        }
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "kẹt xe trên đường Nguyễn Khang",
+            extraction,
+        )
+        self.assertEqual(records[0]["candidateState"], "out_of_scope")
+        self.assertTrue(records[0]["outOfScope"])
+
+
 if __name__ == "__main__":
     unittest.main()
