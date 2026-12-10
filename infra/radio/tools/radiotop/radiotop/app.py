@@ -65,22 +65,44 @@ def human_bytes(value: float) -> str:
     return f"{value:.1f} GB"
 
 
-def segment_age(value) -> str:
+def segment_age_seconds(value) -> int | None:
     if not isinstance(value, str) or not value:
-        return "never"
+        return None
     try:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        return "?"
-    seconds = max(
+        return None
+    return max(
         0,
         int((datetime.now(timezone.utc) - moment).total_seconds()),
     )
+
+
+def segment_age(value) -> str:
+    seconds = segment_age_seconds(value)
+    if seconds is None:
+        return "never"
     if seconds < 60:
         return f"{seconds}s"
     if seconds < 3600:
         return f"{seconds // 60}m"
     return f"{seconds // 3600}h"
+
+
+def is_fallback(record: dict) -> bool:
+    value = record.get("fallback")
+    if isinstance(value, bool):
+        return value
+    return str(record.get("engine") or "") == "cloudflare"
+
+
+def engine_label(record: dict) -> str:
+    engine = str(record.get("engine") or "")
+    if engine == "cloudflare":
+        return "CF*" if is_fallback(record) else "CF"
+    if engine == "gemini":
+        return "G"
+    return engine or "-"
 
 
 class HeaderBar(Static):
@@ -149,6 +171,19 @@ class HeaderBar(Static):
                 "bold",
             ),
         ]
+        publish = health.get("publishQueue") or {}
+        if publish:
+            publish_text = (
+                f"{publish.get('pending', 0)}p/"
+                f"{publish.get('failed', 0)}f"
+            )
+            parts.extend([
+                ("  pub:", "dim"),
+                (
+                    publish_text,
+                    "bold yellow" if int(publish.get("failed") or 0) else "bold",
+                ),
+            ])
         if alerts:
             parts.extend([
                 ("  alert:", "dim"),
@@ -156,6 +191,18 @@ class HeaderBar(Static):
                     ", ".join(alerts),
                     "bold red" if down else "bold yellow",
                 ),
+            ])
+        host = health.get("host") or {}
+        uptime = float(host.get("uptimeSeconds") or 0)
+        fallback = int((health.get("today") or {}).get("fallback") or 0)
+        parts.extend([
+            ("  up:", "dim"),
+            (f"{uptime / 3600:.1f}h", "bold"),
+        ])
+        if fallback:
+            parts.extend([
+                ("  fb:", "dim"),
+                (str(fallback), "bold yellow"),
             ])
         parts.extend([
             ("  tz:", "dim"),
@@ -177,6 +224,13 @@ class ProviderBar(Static):
                 return f"{label} cooldown {cooldown // 60 or 1}m", "bold yellow"
             last = stats.get("lastSuccessAt")
             if last:
+                age = segment_age_seconds(last)
+                if age is None:
+                    return f"{label} idle", "dim"
+                if age > 300:
+                    return f"{label} stale {segment_age(last)}", "bold red"
+                if age > 120:
+                    return f"{label} slow {segment_age(last)}", "bold yellow"
                 return f"{label} ok {segment_age(last)}", "bold green"
             if stats.get("lastError"):
                 return f"{label} error", "bold red"
@@ -187,10 +241,29 @@ class ProviderBar(Static):
             cloudflare,
             "Cloudflare",
         )
+        gemini_age = segment_age_seconds(gemini.get("lastSuccessAt"))
+        cloudflare_age = segment_age_seconds(
+            cloudflare.get("lastSuccessAt"),
+        )
+        fallback_only = (
+            cloudflare_age is not None
+            and cloudflare_age <= 300
+            and (gemini_age is None or gemini_age > 300)
+        )
+        if fallback_only:
+            gemini_text = (
+                f"Gemini stale {segment_age(gemini.get('lastSuccessAt'))}"
+            )
+            gemini_style = "bold red"
+            cloudflare_text = (
+                f"Cloudflare fallback "
+                f"{segment_age(cloudflare.get('lastSuccessAt'))}"
+            )
+            cloudflare_style = "bold yellow"
         today_engines = today.get("engines") or {}
-        if int(cloudflare.get("success") or 0) > 0:
+        if int(cloudflare.get("success") or 0) > 0 and not fallback_only:
             cloudflare_text = cloudflare_text.replace("ok ", "fallback ")
-        elif int(today_engines.get("cloudflare") or 0) > 0:
+        elif int(today_engines.get("cloudflare") or 0) > 0 and not fallback_only:
             cloudflare_text = (
                 f"Cloudflare fallback today "
                 f"{today_engines.get('cloudflare')}"
@@ -216,7 +289,11 @@ class ProviderBar(Static):
             ("   ", ""),
             (cloudflare_text, cloudflare_style),
             ("   ", ""),
-            ("Rules ready", "dim"),
+            ("engine ", "dim"),
+            (
+                str((health.get("extractor") or {}).get("engine") or "-"),
+                "bold",
+            ),
             ("\n TODAY ", "bold reverse"),
             (f" {today_text}", "bold" if today.get("incidents") else "dim"),
             ("   session ", "dim"),
@@ -292,12 +369,13 @@ class HotspotScreen(ModalScreen[None]):
                 f"HOTSPOTS  incidents {totals.get('incidents', 0)}  "
                 f"segments {totals.get('segments', 0)}  "
                 f"blackspots {totals.get('blackspots', 0)}  "
-                f"bottlenecks {totals.get('bottlenecks', 0)}"
+                f"bottlenecks {totals.get('bottlenecks', 0)}  "
+                f"fallback {totals.get('fallback', 0)}"
             ),
             "",
             (
                 f"{'road':34} {'inc':>4} {'acc':>4} {'con':>4} "
-                f"{'peak':>7} {'seg':>3} {'flag':>10}"
+                f"{'cf':>3} {'peak':>7} {'seg':>3} {'flag':>10}"
             ),
         ]
         for item in rows[:40]:
@@ -316,6 +394,7 @@ class HotspotScreen(ModalScreen[None]):
                 f"{int(item.get('incidents') or 0):>4} "
                 f"{int(item.get('accident') or 0):>4} "
                 f"{int(item.get('congestion') or 0):>4} "
+                f"{int(item.get('fallback') or 0):>3} "
                 f"{peak:>7} "
                 f"{'Y' if item.get('segmentId') else '-':>3} "
                 f"{flag:>10}"
@@ -375,6 +454,11 @@ class SourcePanel(Static):
         extractor = source.get("extractor") or {}
         gate = extractor.get("gate") or {}
         dedupe = extractor.get("dedupe") or {}
+        cadence = source.get("cadence") or {}
+        window_state = str(source.get("windowState") or "live")
+        off_air = str(source.get("offAirState") or "live")
+        alert = cadence.get("alert")
+        empty_streak = int(cadence.get("emptyStreak") or 0)
         if not enabled:
             color = "gray"
             state = "DISABLED"
@@ -383,6 +467,22 @@ class SourcePanel(Static):
             color = "red"
             state = "ERROR"
             state_class = "error"
+        elif window_state == "off-hours":
+            color = "gray"
+            state = "OFF-HOURS"
+            state_class = "offhours"
+        elif off_air == "off-air":
+            color = "gray"
+            state = "OFF-AIR"
+            state_class = "offair"
+        elif off_air == "quiet":
+            color = "gray"
+            state = "QUIET"
+            state_class = "quiet"
+        elif alert == "empty":
+            color = "yellow"
+            state = "DEGRADED"
+            state_class = "degraded"
         elif capture:
             color = "green"
             state = "CAPTURE"
@@ -391,12 +491,17 @@ class SourcePanel(Static):
             color = "yellow"
             state = "STOPPED"
             state_class = "stopped"
-        for class_name in ("disabled", "error", "capture", "stopped"):
+        for class_name in (
+            "disabled", "error", "capture", "stopped",
+            "offhours", "offair", "quiet", "degraded",
+        ):
             self.remove_class(class_name)
         self.add_class(state_class)
         parts: list[tuple[str, str]] = [
             (state, f"bold {color}"),
         ]
+        if alert == "empty":
+            parts.append((f" empty×{empty_streak}", "yellow"))
         if frequency:
             parts.append((f"  {frequency}", "dim"))
         parts.extend([
@@ -538,7 +643,7 @@ class HelpScreen(ModalScreen[None]):
             "e                    focus event log\n"
             "f                    filter incidents by source\n"
             "g                    toggle grouped / raw incidents\n"
-            "c                    cycle all / confirmed / watch / support / clear\n"
+            "c                    cycle all / confirmed / watch / support / clear / reject / out / dup / stale\n"
             "w                    toggle all / warning events\n"
             "enter                open incident detail\n"
             "z / Z                increase / decrease display timezone\n"
@@ -622,6 +727,9 @@ class IncidentScreen(ModalScreen[None]):
             if isinstance(duration, (int, float)) else "-"
         )
         gap_text = f"{float(gap):.1f}s" if isinstance(gap, (int, float)) else "-"
+        override_action = str(record.get("overrideAction") or "")
+        override_reason = str(record.get("overrideReason") or "")
+        override_style = "bold red" if override_action == "reject" else ""
         return Content.assemble(
             ("aired    ", "dim"),
             (
@@ -649,14 +757,29 @@ class IncidentScreen(ModalScreen[None]):
             (str(record.get("station") or ""), ""),
             ("  confidence ", "dim"),
             (str(record.get("confidence") or "-"), "bold"),
+            ("  provider ", "dim"),
+            (engine_label(record), "bold"),
+            ("  fallback ", "dim"),
+            (
+                "yes" if is_fallback(record) else "no",
+                "bold yellow" if is_fallback(record) else "",
+            ),
+            ("  raw ", "dim"),
+            (str(record.get("providerConfidence") or "-"), ""),
+            ("  fallback why ", "dim"),
+            (str(record.get("fallbackReason") or "-"), ""),
             ("  severity ", "dim"),
             (str(record.get("severity") or "-"), ""),
             ("\nstate    ", "dim"),
             (
                 str(record.get("candidateState") or "unknown").upper(),
-                "bold green"
-                if record.get("candidateState") == "confirmed"
-                else "bold yellow",
+                (
+                    "bold green"
+                    if record.get("candidateState") == "confirmed"
+                    else "bold yellow"
+                    if record.get("candidateState") == "watch"
+                    else "dim"
+                ),
             ),
             ("  reason ", "dim"),
             (str(record.get("candidateReason") or "-"), ""),
@@ -683,6 +806,12 @@ class IncidentScreen(ModalScreen[None]):
             (str(record.get("engine") or "-"), ""),
             ("  cleared ", "dim"),
             (str(record.get("cleared") or "-"), ""),
+            ("\noverride ", "dim"),
+            (override_action or "-", override_style),
+            ("  note ", "dim"),
+            (override_reason or "-", ""),
+            ("\nalso     ", "dim"),
+            (", ".join(record.get("alsoLabels") or []) or "-", ""),
             ("\nlat/lng  ", "dim"),
             (
                 f"{record.get('lat')}, {record.get('lng')}",
@@ -778,6 +907,18 @@ class RadiotopApp(App[None]):
     SourcePanel.disabled {
         border: solid gray;
     }
+    SourcePanel.offhours {
+        border: solid gray;
+    }
+    SourcePanel.offair {
+        border: solid gray;
+    }
+    SourcePanel.quiet {
+        border: solid gray;
+    }
+    SourcePanel.degraded {
+        border: solid yellow;
+    }
     #bottom {
         height: 1fr;
         min-height: 9;
@@ -852,6 +993,7 @@ class RadiotopApp(App[None]):
         self.incident_seq = 0
         self.incident_records: list[dict] = []
         self.incident_summary: dict = {}
+        self.projection_revision = None
         self.incident_view = "grouped"
         self.state_filter = "all"
         self.audit: dict = {}
@@ -883,8 +1025,10 @@ class RadiotopApp(App[None]):
         table.add_columns(
             "Aired",
             "Source",
+            "Engine",
             "Type",
             "State",
+            "Reason",
             "Location",
             "Conf",
             "Gap",
@@ -896,11 +1040,19 @@ class RadiotopApp(App[None]):
     def refresh_data(self) -> None:
         try:
             health = self.client.health()
+            revision = health.get("projection_built_at")
+            full = not (revision and revision == self.projection_revision)
+            if full:
+                incidents = self.client.incidents(
+                    0,
+                    view=self.incident_view,
+                )
+            else:
+                incidents = self.client.incidents(
+                    self.incident_seq,
+                    view=self.incident_view,
+                )
             events = self.client.events(self.event_seq)
-            incidents = self.client.incidents(
-                self.incident_seq,
-                view=self.incident_view,
-            )
         except RadioError as error:
             self.call_from_thread(self.show_error, str(error))
             return
@@ -914,6 +1066,7 @@ class RadiotopApp(App[None]):
             events,
             incidents,
             audit,
+            full,
         )
 
     def show_error(self, message: str) -> None:
@@ -930,16 +1083,20 @@ class RadiotopApp(App[None]):
         events: dict,
         incidents_payload: dict,
         audit: dict | None = None,
+        full: bool = False,
     ) -> None:
         self.error = None
         self.health = health
+        self.projection_revision = (
+            health.get("projection_built_at") or self.projection_revision
+        )
         self.audit = audit or {}
         self.query_one(HeaderBar).update_health(
             health,
             tz_offset=self.tz_offset_hours,
         )
         self.query_one(ProviderBar).update_health(health)
-        self._merge_incidents(incidents_payload)
+        self._merge_incidents(incidents_payload, full=full)
         counts: dict[str, dict[str, int]] = {}
         for record in self.incident_records:
             source_id = str(record.get("source") or "")
@@ -1025,16 +1182,20 @@ class RadiotopApp(App[None]):
         for event in self.event_records:
             self._write_event(log, event)
 
-    def _merge_incidents(self, payload: dict) -> None:
+    def _merge_incidents(self, payload: dict, full: bool = False) -> None:
         self.incident_summary = payload.get("summary") or {}
-        existing = {
-            int(record.get("seq", 0)): record
-            for record in self.incident_records
-        }
-        for record in payload.get("incidents") or []:
-            existing[int(record.get("seq", 0))] = record
+        if full:
+            records = list(payload.get("incidents") or [])
+        else:
+            existing = {
+                int(record.get("seq", 0)): record
+                for record in self.incident_records
+            }
+            for record in payload.get("incidents") or []:
+                existing[int(record.get("seq", 0))] = record
+            records = list(existing.values())
         self.incident_records = sorted(
-            existing.values(),
+            records,
             key=lambda record: int(record.get("seq", 0)),
         )[-500:]
         if isinstance(payload.get("seq"), int):
@@ -1045,6 +1206,7 @@ class RadiotopApp(App[None]):
 
     def rebuild_incident_table(self) -> None:
         key = (
+            self.projection_revision,
             self.incident_seq,
             self.source_filter,
             self.state_filter,
@@ -1066,6 +1228,16 @@ class RadiotopApp(App[None]):
                 record for record in filtered
                 if str(record.get("candidateState") or "") == (
                     self.state_filter
+                )
+            ]
+        if self.incident_view != "raw":
+            seqs = {int(record.get("seq", 0)) for record in filtered}
+            filtered = [
+                record for record in filtered
+                if not (
+                    record.get("eventRootSeq") and
+                    int(record["eventRootSeq"]) in seqs and
+                    int(record["eventRootSeq"]) != int(record.get("seq", 0))
                 )
             ]
         self.visible_incidents = list(reversed(filtered[-200:]))
@@ -1106,6 +1278,7 @@ class RadiotopApp(App[None]):
                 f"errors {report.get('errors', '-')}",
                 "dim",
             ),
+            ("  | showing last 200", "dim"),
         ))
         table.clear()
         for record in self.visible_incidents:
@@ -1147,15 +1320,28 @@ class RadiotopApp(App[None]):
                 state_style = "bold red"
             else:
                 state_style = state_styles.get(state_key, "")
+            reason_text = ""
+            if state_key == "rejected":
+                reason_text = str(
+                    record.get("overrideReason") or
+                    record.get("candidateReason") or ""
+                )[:48]
             table.add_row(
                 format_timestamp(
                     record.get("segmentStart") or record.get("ts"),
                     self.tz_offset_hours,
                 ),
                 str(record.get("source") or "-"),
+                engine_label(record),
                 str(record.get("type") or "-"),
                 Text(state, style=state_style),
-                str(record.get("matchedLabel") or "-"),
+                Text(reason_text, style="red" if reason_text else ""),
+                (
+                    f"{record.get('matchedLabel') or '-'}"
+                    f" +{len(record.get('alsoLabels') or [])}"
+                    if record.get("alsoLabels") else
+                    str(record.get("matchedLabel") or "-")
+                ),
                 str(record.get("confidence") or "-"),
                 gap_text,
                 key=str(record.get("seq")),
@@ -1246,7 +1432,17 @@ class RadiotopApp(App[None]):
         )
 
     def action_cycle_state_filter(self) -> None:
-        choices = ["all", "confirmed", "watch", "supporting", "cleared"]
+        choices = [
+            "all",
+            "confirmed",
+            "watch",
+            "supporting",
+            "cleared",
+            "rejected",
+            "out_of_scope",
+            "duplicate",
+            "stale",
+        ]
         try:
             index = choices.index(self.state_filter)
         except ValueError:

@@ -36,7 +36,11 @@
     "giao thong dong",
     "dong cham",
     "dong duc",
-    "xe dong"
+    "xe dong",
+    "do dam",
+    "mau do",
+    "cung duong do",
+    "rat la dong"
   ],
   "strong_keywords": [
     "tai nan",
@@ -69,5 +73,14 @@
     "thoi tiet",
     "luat giao thong",
     "tu van"
+  ],
+  "strong_congestion_keywords": [
+    "ket xe",
+    "un tac",
+    "xep hang dai",
+    "di chuyen rat cham",
+    "dong cham keo dai",
+    "ket cung",
+    "un u"
   ]
 }

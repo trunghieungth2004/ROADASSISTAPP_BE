@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist routing health probe every 5 minutes
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/ENGINES.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=routing-health.service
+
+[Install]
+WantedBy=timers.target

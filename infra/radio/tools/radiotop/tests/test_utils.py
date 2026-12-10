@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from radiotop.app import (
+    IncidentScreen,
     format_timestamp,
     human_bytes,
     segment_age,
@@ -36,6 +37,20 @@ class UtilsTests(unittest.TestCase):
             datetime.now(timezone.utc) - timedelta(seconds=90)
         ).isoformat()
         self.assertEqual(segment_age(value), "1m")
+
+
+class DetailTests(unittest.TestCase):
+    def test_rejected_detail_shows_override_reason(self):
+        screen = IncidentScreen({
+            "candidateState": "rejected",
+            "overrideAction": "reject",
+            "overrideReason": "quote is out of scope",
+            "matchedLabel": "Nguyễn Thị Định",
+            "type": "CONGESTION",
+        })
+        text = str(screen._summary())
+        self.assertIn("reject", text)
+        self.assertIn("quote is out of scope", text)
 
 
 if __name__ == "__main__":

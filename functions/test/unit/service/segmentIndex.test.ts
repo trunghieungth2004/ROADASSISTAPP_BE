@@ -2,11 +2,12 @@ import {
   intersectionBetween,
   nearestIntersection,
   nearestSegment,
+  nearestSegmentAnywhere,
   roadIndexFor,
   roadKey,
   segmentBetween,
   segmentIndexSize,
-} from "../../../service/segmentIndex";
+} from "../../../service/radio/segmentIndex";
 
 describe("segmentIndex", () => {
   it("loads the HCMC segment index", () => {
@@ -88,5 +89,12 @@ describe("segmentIndex", () => {
     const road = roadIndexFor("Lũy Bán Bích") as number;
     const cross = roadIndexFor("Nguyễn Tất Thành") as number;
     expect(intersectionBetween([road, cross])).toBeNull();
+  });
+
+  it("finds the nearest segment anywhere", () => {
+    const nearest = nearestSegmentAnywhere(10.783065, 106.635025, 500);
+    expect(nearest).not.toBeNull();
+    expect(nearest?.segmentId).toContain("#");
+    expect(nearest?.road).toBeTruthy();
   });
 });

@@ -25,6 +25,9 @@ class SourceConfig:
     capture_log: str
     transcripts_dir: str
     recent_dir: str = ""
+    windows: str = ""
+    off_air: str = ""
+    quiet: str = ""
 
 
 def _read_json(path: str) -> dict:
@@ -124,6 +127,9 @@ def load_sources(settings: Settings) -> list[SourceConfig]:
             capture_log=dirs["capture_log"],
             transcripts_dir=os.path.join(settings.transcript_dir, source_id),
             recent_dir=dirs["recent_dir"],
+            windows=str(raw.get("windows", "")).strip(),
+            off_air=str(raw.get("off_air", "")).strip(),
+            quiet=str(raw.get("quiet", "")).strip(),
         ))
     return sources
 

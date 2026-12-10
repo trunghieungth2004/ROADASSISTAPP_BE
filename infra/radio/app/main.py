@@ -2,6 +2,7 @@ import hmac
 import json
 import logging
 import os
+import time
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -20,9 +21,10 @@ from .asr import AsrEngine
 from .config import load_settings
 from .events import EventBus
 from .gate import TrafficGate
-from .incidents import IncidentStore
+from .incidents import IncidentStore, load_overrides
+from .projection import IncidentProjection
 from .remote_extract import build_extractor
-from .geocode import HCMC_BOUNDS, Gazetteer
+from .geocode import HCMC_BOUNDS, Gazetteer, normalise
 from .publish import Publisher
 from .sources import load_sources
 from .transcripts import TranscriptStore
@@ -58,7 +60,30 @@ async def lifespan(app: FastAPI):
         )
     publisher = Publisher(settings)
     events = EventBus(settings)
-    incidents = IncidentStore(settings)
+    incidents = IncidentStore(
+        settings,
+        ward_names={
+            normalise(entry.name)
+            for entry in gazetteer.entries
+            if entry.kind == "ward"
+        },
+        overrides=load_overrides(
+            os.path.join(settings.data_dir, "location-overrides.json"),
+        ),
+    )
+    projection = IncidentProjection(settings.data_dir)
+    projection.rebuild(
+        incidents.since(0, view="raw").get("incidents") or [],
+        incidents.overrides,
+    )
+    def refresh_projection(store):
+        store.reload_overrides_if_changed()
+        projection.rebuild(
+            store.since(0, view="raw").get("incidents") or [],
+            store.overrides,
+        )
+
+    incidents.on_change = refresh_projection
     worker = RadioWorker(
         settings,
         asr,
@@ -76,6 +101,7 @@ async def lifespan(app: FastAPI):
     app.state.publisher = publisher
     app.state.events = events
     app.state.incidents = incidents
+    app.state.projection = projection
     app.state.worker = worker
     worker.start()
     LOGGER.info(
@@ -187,6 +213,7 @@ def _today_health(incidents, timezone_name: str) -> dict:
         "incidents": len(today),
         "engines": dict(engines),
         "precision": dict(precision),
+        "fallback": sum(1 for record in today if record.get("fallback")),
         "accident": types.get("ACCIDENT", 0),
         "congestion": types.get("CONGESTION", 0),
         "flood": types.get("FLOOD", 0),
@@ -195,6 +222,27 @@ def _today_health(incidents, timezone_name: str) -> dict:
         "watch": states.get("watch", 0),
         "duplicate": states.get("duplicate", 0),
         "localDate": local_now.date().isoformat(),
+    }
+
+
+def _host_health() -> dict:
+    try:
+        with open("/proc/uptime", encoding="utf-8") as handle:
+            uptime = float(handle.read().split()[0])
+    except (OSError, ValueError):
+        uptime = 0.0
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+            boot_id = handle.read().strip()
+    except OSError:
+        boot_id = None
+    return {
+        "bootId": boot_id,
+        "bootAt": datetime.fromtimestamp(
+            time.time() - uptime,
+            tz=timezone.utc,
+        ).isoformat(),
+        "uptimeSeconds": round(uptime, 1),
     }
 
 
@@ -230,6 +278,7 @@ def health():
         ),
         "event_seq": app.state.events.latest_seq(),
         "incident_seq": app.state.incidents.latest_seq(),
+        "projection_built_at": app.state.projection.meta().get("builtAt"),
         "asr": app.state.asr.health(),
         "extractor": first.health() if first is not None else {},
         "providers": _provider_health(app.state.extractors),
@@ -237,9 +286,11 @@ def health():
             app.state.incidents,
             settings.timezone,
         ),
+        "host": _host_health(),
         "sources": sources,
         "gazetteer_entries": len(app.state.gazetteer.entries),
         "queue": app.state.worker.queue_stats(),
+        "publishQueue": app.state.publisher.queue_stats(),
         "storage": app.state.worker.storage_stats(),
     }
 
@@ -250,7 +301,7 @@ def analytics_hotspots(days: int = 7):
 
     settings = app.state.settings
     window = max(1, min(int(days), 90))
-    records = app.state.incidents.since(0, view="raw").get(
+    records = app.state.projection.records(0, view="raw").get(
         "incidents"
     ) or []
     return hotspot_report.build(
@@ -328,7 +379,7 @@ def incident_list(
     _check_control(x_radio_control)
     if view not in {"grouped", "raw"}:
         raise HTTPException(status_code=400, detail="Invalid incident view")
-    return app.state.incidents.since(max(0, after), source, view)
+    return app.state.projection.records(max(0, after), source, view)
 
 
 @app.get("/audit")

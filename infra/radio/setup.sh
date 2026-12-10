@@ -4,13 +4,29 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-IMAGE="roadassist-radio:local"
+IMAGE="${RADIO_IMAGE:-roadassist-radio:local}"
 MODEL="${RADIO_MODEL:-}"
 DEVICE="${RADIO_DEVICE:-}"
 SSH_TARGET="${RADIO_SSH_TARGET:-}"
 REMOTE_DIR="${RADIO_REMOTE_DIR:-~/roadassist-radio}"
 RADIO_AGENT="${RADIO_AGENT:-on}"
+RADIO_MONITORING="${RADIO_MONITORING:-on}"
+RADIO_ALERT_WEBHOOK="${RADIO_ALERT_WEBHOOK:-}"
 RADIO_PURGE="${RADIO_PURGE:-off}"
+RADIO_CLOUD_ZONE="${RADIO_CLOUD_ZONE:-asia-southeast1-b}"
+RADIO_CLOUD_MACHINE="${RADIO_CLOUD_MACHINE:-e2-standard-2}"
+RADIO_CLOUD_VM="${RADIO_CLOUD_VM:-roadassist-radio}"
+RADIO_CLOUD_DISK="${RADIO_CLOUD_DISK:-roadassist-radio-data}"
+RADIO_CLOUD_DISK_SIZE="${RADIO_CLOUD_DISK_SIZE:-100GB}"
+RADIO_CLOUD_DISK_TYPE="${RADIO_CLOUD_DISK_TYPE:-pd-balanced}"
+RADIO_CLOUD_IMAGE_REPO="${RADIO_CLOUD_IMAGE_REPO:-roadassist}"
+RADIO_CLOUD_IMAGE_NAME="${RADIO_CLOUD_IMAGE_NAME:-radio}"
+RADIO_CLOUD_DIR="${RADIO_CLOUD_DIR:-/opt/radio}"
+RADIO_CLOUD_DATA_MOUNT="${RADIO_CLOUD_DATA_MOUNT:-/data}"
+RADIO_CLOUD_BOOT_SIZE="${RADIO_CLOUD_BOOT_SIZE:-50GB}"
+RADIO_CLOUD_FIREWALL="${RADIO_CLOUD_FIREWALL:-roadassist-radio-iap-ssh}"
+RADIO_CLOUD_TAGS="${RADIO_CLOUD_TAGS:-roadassist-radio}"
+RADIO_CLOUD_SERVICE_ACCOUNT="${RADIO_CLOUD_SERVICE_ACCOUNT:-}"
 NODE_ID="${RADIO_NODE_ID:-}"
 NODE_LABEL="${RADIO_NODE_LABEL:-}"
 NODE_HOSTING="${RADIO_NODE_HOSTING:-}"
@@ -23,8 +39,9 @@ trap 'rm -f "$TMP_ENV"' EXIT
 
 PROJECT="${GCLOUD_PROJECT:-$(node -p "JSON.parse(require('fs').readFileSync('$ROOT/../../.firebaserc','utf8')).projects.default" 2>/dev/null || true)}"
 API_URL=""
-if [ -n "$PROJECT" ] && command -v gcloud >/dev/null 2>&1; then
-  API_URL="$(gcloud run services describe api \
+if [ "$MODE" != "-h" ] && [ "$MODE" != "--help" ] && \
+  [ -n "$PROJECT" ] && command -v gcloud >/dev/null 2>&1; then
+  API_URL="$(timeout 8 gcloud run services describe api \
     --region="${FUNCTION_REGION:-asia-southeast1}" \
     --project="$PROJECT" --format='value(status.url)' 2>/dev/null || true)"
 fi
@@ -34,11 +51,12 @@ if [ -z "$PROJECT" ] && [ -z "${RADIO_BACKEND_URL:-}" ]; then
 fi
 
 usage() {
-  echo "usage: $(basename "$0") [-ll | -lc | -cc | -remove | -down | -logs | -h]"
+  echo "usage: $(basename "$0") [-ll | -lc | -cc | -remove | -remove-cloud | -status-cloud | -down | -logs | -h]"
   echo "  -ll    local build on this machine, then host here or on the Pi"
-  echo "  -lc    local build, cloud host (not implemented yet)"
-  echo "  -cc    cloud build, cloud host (not implemented yet)"
-  echo "  -remove stop and remove the stack, image and node agent"
+  echo "  -lc    local build, cloud host"
+  echo "  -cc    cloud build, cloud host"
+  echo "  -remove stop and remove the local stack, image, node agent and monitoring"
+  echo "  -remove-cloud remove the cloud VM and, with RADIO_PURGE=on, the data disk"
   echo "  -down  stop the local stack"
   echo "  -logs  follow the local radio logs"
 }
@@ -52,8 +70,8 @@ ask_mode() {
   if [ -t 0 ]; then
     echo "Radio mode:"
     echo "  1) LL - build locally, run here or on the Pi"
-    echo "  2) LC - local build, cloud host (not implemented)"
-    echo "  3) CC - cloud build, cloud host (not implemented)"
+    echo "  2) LC - local build, cloud host"
+    echo "  3) CC - cloud build, cloud host"
     read -rp "Mode [1/2/3, default 1]: " choice || choice=""
     case "${choice:-}" in
       2) MODE=-lc ;;
@@ -322,7 +340,99 @@ remove_agent_remote() {
   fi
 }
 
+install_monitoring_here() {
+  if [ "$RADIO_MONITORING" = "off" ]; then
+    echo "[radio] monitoring skipped (RADIO_MONITORING=off)"
+    return 0
+  fi
+  local user="${SUDO_USER:-$(id -un)}"
+  if [ ! -f "$ROOT/tools/install_monitoring.sh" ]; then
+    echo "[radio] monitoring installer not found; skipping" >&2
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    bash "$ROOT/tools/install_monitoring.sh" --root "$ROOT" --user "$user" --webhook "$RADIO_ALERT_WEBHOOK"
+  elif sudo -n true 2>/dev/null; then
+    sudo bash "$ROOT/tools/install_monitoring.sh" --root "$ROOT" --user "$user" --webhook "$RADIO_ALERT_WEBHOOK"
+  else
+    echo "[radio] run the monitoring installer manually:"
+    echo "  sudo bash $ROOT/tools/install_monitoring.sh --root $ROOT --user $user --webhook '$RADIO_ALERT_WEBHOOK'"
+  fi
+}
+
+remove_monitoring_here() {
+  if [ "$RADIO_MONITORING" = "off" ]; then
+    return 0
+  fi
+  if [ ! -f "$ROOT/tools/install_monitoring.sh" ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    bash "$ROOT/tools/install_monitoring.sh" --uninstall >/dev/null 2>&1 || true
+  elif sudo -n true 2>/dev/null; then
+    sudo bash "$ROOT/tools/install_monitoring.sh" --uninstall >/dev/null 2>&1 || true
+  else
+    echo "[radio] run the monitoring uninstaller manually:"
+    echo "  sudo bash $ROOT/tools/install_monitoring.sh --uninstall"
+  fi
+}
+
+install_monitoring_remote() {
+  if [ "$RADIO_MONITORING" = "off" ]; then
+    echo "[radio] monitoring skipped (RADIO_MONITORING=off)"
+    return 0
+  fi
+  local user webhook remote_root
+  user="$(ssh "$SSH_TARGET" 'id -un')" || return 1
+  remote_root="$(remote_compose_dir)"
+  webhook="$(printf '%q' "$RADIO_ALERT_WEBHOOK")"
+  if ssh "$SSH_TARGET" "sudo -n bash '$remote_root/tools/install_monitoring.sh' --root '$remote_root' --user '$user' --port 8090 --webhook $webhook"; then
+    echo "[radio] monitoring installed on $SSH_TARGET"
+  else
+    echo "[radio] run the monitoring installer on $SSH_TARGET:"
+    echo "  sudo bash $remote_root/tools/install_monitoring.sh --root $remote_root --user $user --webhook $webhook"
+  fi
+}
+
+remove_monitoring_remote() {
+  if [ "$RADIO_MONITORING" = "off" ]; then
+    return 0
+  fi
+  local remote_root
+  remote_root="$(remote_compose_dir)"
+  ssh "$SSH_TARGET" "sudo -n bash '$remote_root/tools/install_monitoring.sh' --uninstall" >/dev/null 2>&1 || true
+}
+
+run_cloud() {
+  local build="$1"
+  ask_model
+  [ -n "$PROJECT" ] || fail "GCLOUD_PROJECT or .firebaserc project is required for cloud mode"
+  write_env .env
+  ensure_config
+  export PROJECT BACKEND_URL
+  export RADIO_MODEL="vinai/PhoWhisper-$MODEL"
+  export RADIO_MODEL_SHORT="$MODEL"
+  export RADIO_CLOUD_BUILD="$build"
+  export RADIO_IMAGE_TAG="${RADIO_IMAGE_TAG:-$(date -u +%Y%m%d%H%M%S)}"
+  export RADIO_AGENT RADIO_MONITORING RADIO_ALERT_WEBHOOK RADIO_PURGE
+  export NODE_ID NODE_LABEL NODE_HOSTING RADIO_ENGINE_ID ENABLE_VALHALLA
+  export RADIO_CLOUD_ZONE RADIO_CLOUD_MACHINE RADIO_CLOUD_VM
+  export RADIO_CLOUD_DISK RADIO_CLOUD_DISK_SIZE RADIO_CLOUD_DISK_TYPE
+  export RADIO_CLOUD_IMAGE_REPO RADIO_CLOUD_IMAGE_NAME
+  export RADIO_CLOUD_DIR RADIO_CLOUD_DATA_MOUNT RADIO_CLOUD_BOOT_SIZE
+  export RADIO_CLOUD_FIREWALL RADIO_CLOUD_TAGS RADIO_CLOUD_SERVICE_ACCOUNT
+  bash "$ROOT/cloud/deploy.sh" deploy
+}
+
+remove_cloud() {
+  [ -n "$PROJECT" ] || fail "GCLOUD_PROJECT or .firebaserc project is required for cloud mode"
+  export PROJECT RADIO_PURGE
+  export RADIO_CLOUD_ZONE RADIO_CLOUD_VM RADIO_CLOUD_DISK
+  bash "$ROOT/cloud/deploy.sh" remove
+}
+
 remove_here() {
+  remove_monitoring_here
   remove_agent_here
   docker compose down --remove-orphans >/dev/null 2>&1 || true
   docker rmi "$IMAGE" >/dev/null 2>&1 || true
@@ -343,6 +453,7 @@ remove_pi() {
     fi
   fi
   [ -n "$SSH_TARGET" ] || fail "RADIO_SSH_TARGET is required for the Pi"
+  remove_monitoring_remote
   remove_agent_remote
   ssh "$SSH_TARGET" "cd $REMOTE_DIR && docker compose down --remove-orphans" >/dev/null 2>&1 || true
   ssh "$SSH_TARGET" "docker rmi $IMAGE" >/dev/null 2>&1 || true
@@ -367,6 +478,7 @@ run_here() {
   docker compose up -d
   health_local
   install_agent_here
+  install_monitoring_here
 }
 
 run_pi() {
@@ -388,15 +500,20 @@ run_pi() {
   write_env "$TMP_ENV"
   ensure_config
   build_image
-  ssh "$SSH_TARGET" "mkdir -p $REMOTE_DIR/config $REMOTE_DIR/runtime $REMOTE_DIR/models"
+  ssh "$SSH_TARGET" "mkdir -p $REMOTE_DIR/config $REMOTE_DIR/runtime $REMOTE_DIR/models $REMOTE_DIR/tools $REMOTE_DIR/deploy"
   docker save "$IMAGE" | gzip -1 | ssh "$SSH_TARGET" "gunzip | docker load"
   scp -q docker-compose.yml "$SSH_TARGET:$REMOTE_DIR/docker-compose.yml"
   scp -q "$TMP_ENV" "$SSH_TARGET:$REMOTE_DIR/.env"
   scp -q config/radio.json "$SSH_TARGET:$REMOTE_DIR/config/radio.json"
+  scp -q config/gate.json config/gate-voh3.json config/gate-vov91.json \
+    config/sources.json "$SSH_TARGET:$REMOTE_DIR/config/"
+  scp -q tools/healthcheck.py tools/coverage.py tools/audit_daily.py tools/install_monitoring.sh "$SSH_TARGET:$REMOTE_DIR/tools/"
+  scp -q deploy/*.service deploy/*.timer "$SSH_TARGET:$REMOTE_DIR/deploy/"
   ssh "$SSH_TARGET" "chmod 600 $REMOTE_DIR/.env $REMOTE_DIR/config/radio.json"
   ssh "$SSH_TARGET" "cd $REMOTE_DIR && docker compose up -d"
   health_remote
   install_agent_remote
+  install_monitoring_remote
 }
 
 if [ -z "$MODE" ]; then
@@ -414,12 +531,18 @@ case "$MODE" in
     fi
     ;;
   -lc)
-    echo "LC build/deploy is not implemented yet"
-    exit 1
+    run_cloud local
     ;;
   -cc)
-    echo "CC build/deploy is not implemented yet"
-    exit 1
+    run_cloud cloud
+    ;;
+  -remove-cloud)
+    remove_cloud
+    ;;
+  -status-cloud)
+    [ -n "$PROJECT" ] || fail "GCLOUD_PROJECT or .firebaserc project is required for cloud mode"
+    export PROJECT RADIO_CLOUD_ZONE RADIO_CLOUD_VM
+    bash "$ROOT/cloud/deploy.sh" status
     ;;
   -remove)
     ask_device

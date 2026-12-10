@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist routing health probe
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/ENGINES.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+TimeoutStartSec=45
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/valhalla
+Environment=ROUTING_ALERT_WEBHOOK=
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/valhalla/tools/routing_health.py --root /home/archlinux/ROADASSISTAPP_BE/infra/valhalla

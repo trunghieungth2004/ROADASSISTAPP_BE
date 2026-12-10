@@ -200,6 +200,7 @@ class RemoteExtractor:
                         "decision": result.get("decision"),
                         "incidents": result.get("incidents"),
                         "engine": result.get("engine"),
+                        "fallbackReason": result.get("fallbackReason"),
                     }
                 ),
                 "error": error,
@@ -494,6 +495,7 @@ class RemoteExtractor:
             "shadow": gate.shadow,
             "gate": gate.reason,
             "gemini_called": True,
+            "fallbackReason": data.get("fallbackReason"),
         }
         self.gate.record(True, gate.shadow)
         if incidents or (

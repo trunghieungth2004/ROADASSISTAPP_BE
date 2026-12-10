@@ -90,3 +90,7 @@ infra/radio/config/sources.json
 __pycache__/
 *.pyc
 infra/radio/tools/radiotop/.venv/
+
+infra/valhalla/runtime/
+
+infra/valhalla/tools/routetop/.venv/

@@ -30,22 +30,69 @@ infra/radio/
   data/
     hcmc_gazetteer.json
     hcmc_boundary.json
+    hcmc_segments.json
     gazetteer_overrides.json
   scripts/
     build_gazetteer.py
     build_gazetteer.sh
+    build_segments.py
+    compact_segments.py
+    build_geo.sh
     convert_model.sh
+  deploy/
+    radio-health.service
+    radio-health.timer
+    radio-coverage.service
+    radio-coverage.timer
+    radio-audit.service
+    radio-audit.timer
   tools/
     audit_transcripts.py
+    audit_daily.py
+    coverage.py
+    healthcheck.py
+    hotspots.py
+    location_overrides.py
+    rebuild_projection.py
     reprocess.py
+    install_monitoring.sh
     radiotop/
   config/
     radio.json
+    gate.json
+    gate-voh3.json
+    gate-vov91.json
   runtime/
 ```
 
+The backend radio service lives under `functions/service/radio/`:
+
+```text
+functions/service/radio/
+  radioService.ts
+  radioExtractService.ts
+  cloudflareExtract.ts
+  radioAnchors.ts
+  radioIncidentRules.ts
+  radioLocation.ts
+  radioText.ts
+  segmentIndex.ts
+  hcmcBoundary.ts
+  mapTilerGeocoder.ts
+  data/
+    hcmc_boundary.json
+    segment_index.json
+```
+
+The route, controller, auth middleware and request schema stay in the shared
+layers: `functions/routes/radioRoutes.ts`,
+`functions/controller/radioController.ts`,
+`functions/middleware/radioAuth.ts` and
+`functions/validation/schemas/radio.ts`.
+
 `runtime/` holds segments, the recent-audio buffer, `queue.db`, failures,
-transcripts and the dry-run outbox.
+transcripts, the dry-run outbox, the `radio.db` incident projection and
+`location-overrides.json`.
 `models/` holds the Hugging Face cache and converted CTranslate2 models. Both
 are mounted from the host and are gitignored. The container runs as UID 1000,
 so `models/` must be writable by that user; `setup.sh` creates both
@@ -101,8 +148,18 @@ and is configured as `MAPTILER_KEY` in the backend environment. The backend
 `/radio/extract` endpoint uses both: Gemini returns a schema-constrained
 traffic decision, evidence quote and location anchors; the backend verifies
 the evidence, resolves the anchors through the candidate road component or
-MapTiler and returns publishable incidents. Set `RADIO_EXTRACTOR=gemini` and
-`RADIO_EXTRACT_URL` in `.env` to use that path instead of local rules.
+MapTiler and returns publishable incidents. When a long road has no in-city
+component, the resolver uses the named anchor nearest that road instead of an
+arbitrary anchor, and drops the incident when no anchor is within 3 km.
+Cloudflare fallback incidents are capped at `RADIO_FALLBACK_CONFIDENCE`
+(default 0.9) and returned with `providerConfidence` and `fallback`; the cap
+is a confidence ceiling, not a watch-only rule. Gemini must return a `checks`
+array alongside `incidents`; when a checked `CONGESTION`/`HAZARD` candidate is
+missing from `incidents`, the backend treats the Gemini result as incomplete
+and switches to Cloudflare. When fallback is disabled, the partial Gemini
+result is returned with a `Thiếu địa điểm` reason instead of failing the
+request. Set `RADIO_EXTRACTOR=gemini` and `RADIO_EXTRACT_URL` in `.env` to use
+that path instead of local rules.
 
 Build and start:
 
@@ -282,6 +339,8 @@ Each source keeps its own recent-audio buffer under
   "emptyStreak": 0,
   "gapWarnSeconds": 45,
   "emptyStreakWarn": 3,
+  "windowState": "live",
+  "offAirState": "live",
   "alert": null
 }
 ```
@@ -289,6 +348,55 @@ Each source keeps its own recent-audio buffer under
 `alert` is `gap` when the last segment followed more than
 `RADIO_GAP_WARN_SECONDS` of missing audio, and `empty` when the source has
 `RADIO_EMPTY_STREAK_WARN` consecutive empty or too-short transcripts.
+
+### Broadcast windows and CPU
+
+`config/sources.json` can carry per-source schedule fields:
+
+```json
+{
+  "id": "voh3",
+  "windows": "05:00-23:00",
+  "off_air": "23:00-05:00"
+},
+{
+  "id": "vov91",
+  "windows": "06:00-23:00",
+  "quiet": "02:00-06:00"
+}
+```
+
+- `windows` is when the source is captured. Outside it the segmenter is
+  stopped and pending segments are purged, so ffmpeg, ASR and LLM work stop.
+  `RADIO_ACTIVE_WINDOWS` remains the global fallback.
+- `off_air` marks hours when the station is not broadcasting. Empty
+  transcripts there are labelled `off-air` and do not raise `empty` alerts.
+- `quiet` marks music or no-speech blocks on a 24/7 station. Empty
+  transcripts there are labelled `quiet` and do not raise alerts.
+
+`/health` exposes `windowState` (`live` / `off-hours`) and `offAirState`
+(`live` / `off-air` / `quiet`) per source. The TUI shows `OFF-HOURS`,
+`OFF-AIR`, `QUIET` and `DEGRADED` states.
+
+The current schedule is VOH3 05:00–23:00 and VOV Giao thông 06:00–23:00,
+with VOV music between 02:00 and 06:00. On the desktop host this dropped the
+container from about 177% CPU to about 2.5% outside the windows.
+
+`runtime/outbox` keeps publish decisions for audit. The retention sweep removes
+files older than 7 days and trims to 500 files.
+
+### Publish retry queue
+
+When publishing is live, confirmed incidents are sent immediately. A network,
+429 or 5xx failure is written to the SQLite `publish_queue` in
+`runtime/queue.db` instead of being dropped. The worker retries due items with
+exponential backoff, respecting `RADIO_MAX_PUBLISH_PER_HOUR`. A 4xx response is
+treated as permanent and is not retried. Queue flushing stops while
+`RADIO_DRY_RUN`, `RADIO_PUBLISH_ENABLED=false`, or `runtime/pause_publish` is
+active, so pending items wait. `GET /health` exposes
+`publishQueue.pending`, `running`, `done`, `failed` and `oldestPending`; the
+TUI header shows pending and failed counts. `runtime/outbox` remains the audit
+trail, including `queue_api` and `queue_api_error` decisions.
 
 The node agent exposes `RADIO_SOURCES_STATUS` and `RADIO_SOURCE_SET` to the
 admin. Heartbeats include a compact source summary.
@@ -314,15 +422,24 @@ It creates `tools/radiotop/.venv` on first run. Options:
 ./radiotop --url http://127.0.0.1:8090 --env-file .env
 ```
 
-The bottom pane defaults to confirmed incidents; the full decision stream is
+The bottom pane defaults to all active states; the header shows confirmed,
+watch, supporting, cleared, rejected, out-of-scope, duplicate and stale
+counters. Press `c` to filter confirmed/watch/etc. The full decision stream is
 under the Events tab. The incident table `Aired` column is the segment start
 time, not the processing time. `Gap` shows a warning when the segment followed
-more than 45 seconds of missing audio. The detail view adds the segment end,
-processing time, duration and gap before the segment.
+more than 45 seconds of missing audio. The incident table appends `+N` to a
+location when the same event carries additional labels, and the detail view
+lists them under `also`. Grouped view shows one representative per event; raw
+view shows every label. Rejected incidents show a short reason in the table
+`Reason` column and the full manual reject reason under `override` and
+`reason` in the detail view. The detail view adds the
+segment end, processing time, duration, provider, raw provider confidence and
+gap before the segment.
 
 Timestamps show the full system date and time in GMT by default. Use
-`--tz-offset HOURS` or `z` / `Z` inside the dashboard. The header shows an
-alert when any source has an active gap or empty-transcript streak.
+`--tz-offset HOURS` or `z` / `Z` inside the dashboard. The header shows the
+host uptime, today's fallback count, publish queue pending/failed counts, and
+an alert when any source has an active gap or empty-transcript streak.
 
 Keys:
 
@@ -331,11 +448,11 @@ tab / left / right   select source
 space                enable or disable source
 p                    pause or resume publishing
 R                    restart source capture
-i                    focus confirmed incidents
+i                    focus incidents
 e                    focus event log
 f                    filter incidents by source
 g                    toggle grouped / raw incidents
-c                    cycle all / confirmed / watch / support / clear
+c                    cycle all / confirmed / watch / support / clear / reject / out / dup / stale
 w                    toggle all / warning events
 enter                open incident detail
 z / Z                increase / decrease display timezone
@@ -551,6 +668,19 @@ docker compose exec -T radio python -m tools.reprocess \
   --source voh3 --failed --limit 0
 ```
 
+### Re-geocoding legacy incidents
+
+`tools/regeocode_incidents.py` reviews records that have no
+`locationPrecision` and are more than 1 km from their gazetteer component.
+It writes a report under `runtime/audit/` and does not change anything by
+default. `--apply` writes a timestamped backup of `incidents.jsonl` and
+updates only the clear single/nearest-component snaps. Review the report
+before applying.
+
+Records with a manual decision in `runtime/location-overrides.json` are
+skipped. Use `tools/location_overrides.py` for decisions that cannot be
+snapped automatically instead of editing the ledger.
+
 ## Within-source duplicates
 
 Each source keeps a short transcript history. A repeated or near-repeated
@@ -567,6 +697,112 @@ RADIO_TRANSCRIPT_DEDUPE_HISTORY=20
 A reminder that is still the same incident is sent with `repeat: true`.
 The backend only touches an existing active flag, extends TTL and
 `mentionCount`, and never creates a new flag or sends a second push.
+
+Incident-level dedupe also merges the same event when the model returns
+different labels. Records sharing the same `segmentId` are clustered.
+Accidents, obstructions and floods are clustered when their evidence quotes
+overlap by at least 60% within 3 km, or within 5 minutes at any distance.
+An accident and an obstruction at the same point within 45 minutes are also
+clustered, keeping the accident as the root. Congestion uses a 45-minute
+window and clusters within 1 km at 60% quote overlap or along the same label
+within 2 km. Obstructions and floods cluster along the same label up to 5 km
+when the quotes overlap by at least 30% beyond 1.5 km. This keeps one
+accident reported as `Võ Nguyên Giáp`, `An Khánh` and `Cầu Sài Gòn` from
+becoming three confirmed incidents. When a later report in a cluster is
+publishable and the earlier root is not, the publishable report becomes the
+event representative and the earlier root becomes a duplicate.
+
+The incident store persists the backend `kind`. A `ward` label is treated as
+generic, so a ward such as `An Khánh` cannot confirm as a road incident.
+Historical labels are backfilled from the gazetteer on load, so an untyped
+ward such as `Bến Thành` is also rejected. A `xa lộ` highway label is exempt
+from the ward `xa` rule, and generic labels such as `vòng xoay` or
+`đường dân sinh` are rejected.
+
+### Incident projection and location overrides
+
+`incidents.jsonl` is the append-only report ledger. The API, TUI and CLI read
+the materialized projection in `runtime/radio.db`, which is rebuilt from the
+ledger after every recorded batch and on startup. `radio.db` is disposable:
+rebuild it at any time from the ledger and overrides.
+
+```bash
+python tools/rebuild_projection.py
+python tools/hotspots.py --days 7
+python tools/hotspots.py --days 7 --raw
+```
+
+`tools/hotspots.py` rebuilds the projection when the ledger is newer than the
+database, so it stays accurate even when the worker is not running. `--raw`
+reads `incidents.jsonl` directly and is intended only for debugging.
+
+Hotspots count confirmed incidents only. Watch, duplicate, stale, rejected,
+and out-of-scope rows are excluded. Confirmed rows from one extraction are
+grouped into events when they share a batch and are within 300 m with the same
+type, so a multi-location report counts once for the event while every label
+remains visible. The report includes `reports` separately from event
+`incidents`, and each road carries `also` for the additional labels in its
+event. The report also tracks how many confirmed incidents came from the
+Cloudflare fallback, so a fallback-heavy day is visible without mixing it into
+the confirmed totals.
+
+Manual location decisions are never written into `incidents.jsonl`. They live
+in `runtime/location-overrides.json` and are applied during materialization:
+
+```bash
+python tools/location_overrides.py list
+python tools/location_overrides.py set 79 --lat 10.75517 --lng 106.71669 \
+  --reason "quote: Cầu Tân Thuận 2 to Xóm Chiếu"
+python tools/location_overrides.py set 199 --reject --reason "wrong label"
+python tools/location_overrides.py set 126 --keep --precision component \
+  --reason "point lies on the named road"
+python tools/location_overrides.py set 243 --lat 10.8618474 \
+  --lng 106.6498275 --label "Cầu vượt Tân Thới Hiệp" --kind bridge \
+  --reason "quote names the flyover"
+python tools/rebuild_projection.py
+```
+
+`relocate` changes the point and marks it `regeocoded`. `reject` removes the
+record from confirmed and hotspot counts with `manual location review`.
+`keep` records the decision without changing the point; with `--precision` it
+also fills precision for records created before precision metadata existed.
+`--label` and `--kind` are applied by `relocate`. The re-geocode report skips
+every record that has an override.
+
+### Coverage, health and audit
+
+`tools/healthcheck.py` probes `GET /health` and appends to
+`runtime/health/health.jsonl`, writes the latest probe to
+`runtime/health/latest.json`, and records each host boot in
+`runtime/health/boots.jsonl`. A state change can be POSTed to
+`RADIO_ALERT_WEBHOOK`; without a webhook the probe is local-only.
+
+`tools/coverage.py` reports scheduled-window coverage per source, segment
+counts, peak hours and gaps. It reads host boot intervals from
+`journalctl --list-boots` and labels each gap `host_down` or `capture_gap`, so
+an overnight power loss is not confused with a stream failure. The daily
+report is written to `runtime/audit/coverage-daily.json`.
+
+`tools/audit_daily.py` writes `runtime/audit/latest.json`, which `GET /audit`
+serves. It reports multi-location events, same-response collapses, fallback
+incidents, confirmed/watch rows without precision, and the largest coverage
+gaps.
+
+The `deploy/` directory contains systemd units for a five-minute health probe
+and daily coverage and audit reports:
+
+`setup.sh` installs them automatically after the stack is healthy and the
+node agent is installed. Disable with `RADIO_MONITORING=off`.
+
+```bash
+sudo tools/install_monitoring.sh --root "$PWD" --user "$USER"
+systemctl list-timers 'radio-*'
+```
+
+The installer templates the root, service user and port. See
+[MONITORING.md](./MONITORING.md) for installation, checks, logs and removal,
+and [WEBHOOKS.md](./WEBHOOKS.md) for alert payloads, delivery and receiver
+examples.
 
 ## User-reported flags
 
@@ -743,32 +979,56 @@ docker compose --profile routing up -d
 
 ## LC and CC
 
-`LC` builds the same image locally, pushes it to a registry, and runs it on a
-cloud VM. `CC` builds it in Cloud Build and deploys it. The runtime cost is
-the VM, not the build path.
+`LC` builds locally, pushes to Artifact Registry and runs the stack on a GCE
+VM. `CC` builds with Cloud Build and deploys the same VM. Full provisioning
+details, prerequisites, VM defaults, secrets and access live in
+[DEPLOY.md](./DEPLOY.md#radio-cloud-provisioning).
 
-Suggested cloud shape for the starter:
+```bash
+RADIO_MODEL=small bash setup.sh -lc
+RADIO_MODEL=small bash setup.sh -cc
+```
 
-| Model | VM | Approx monthly |
-|---|---|---:|
-| PhoWhisper-small | 2 vCPU / 8 GB | $50–60 |
-| PhoWhisper-medium | 4 vCPU / 16 GB | $100–120 |
-| PhoWhisper-large | 8 vCPU / 32 GB or GPU | $200–700 |
+The cloud VM uses a persistent disk:
 
-Use a 50–80 GB disk. Do not use Cloud Run with `min-instances=1` for the
-ASR service; a warm VM is cheaper.
+```text
+/data/runtime
+/data/models
+```
 
-`setup.sh -ll` now builds on the dev machine and hosts locally or on the Pi
-over Tailscale SSH. `LC`/`CC` build/deploy scripts are still pending; the
-first milestone is LL on the Pi or a local machine.
+Cloud bundles default to the transformers backend and download the model into
+the persistent cache on first boot. The node agent and monitoring timers are
+installed by default (`RADIO_AGENT=on`, `RADIO_MONITORING=on`).
+
+Status and removal:
+
+```bash
+bash setup.sh -status-cloud
+bash setup.sh -remove-cloud
+RADIO_PURGE=on bash setup.sh -remove-cloud
+```
+
+The VM is removed by default; the data disk is removed only with
+`RADIO_PURGE=on`.
 
 ## Remove
+
+Local:
 
 ```bash
 bash setup.sh -remove
 ```
 
-`-remove` uninstalls the node agent, stops the Compose stack and removes the
-radio image. Runtime, models, `.env` and `config/radio.json` are kept unless
-`RADIO_PURGE=on` is set. For the Pi, also set `RADIO_DEVICE=pi` and
-`RADIO_SSH_TARGET=user@host.tailnet`.
+`-remove` uninstalls the node agent and monitoring timers, stops the Compose
+stack and removes the radio image. Runtime, models, `.env` and
+`config/radio.json` are kept unless `RADIO_PURGE=on` is set. For the Pi, also
+set `RADIO_DEVICE=pi` and `RADIO_SSH_TARGET=user@host.tailnet`.
+
+Cloud:
+
+```bash
+bash setup.sh -remove-cloud
+RADIO_PURGE=on bash setup.sh -remove-cloud
+```
+
+The VM is removed; the data disk is removed only with `RADIO_PURGE=on`.

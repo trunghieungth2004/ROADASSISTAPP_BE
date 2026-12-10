@@ -1,4 +1,4 @@
-import {AppError, ValidationError} from "../utils/errors";
+import {AppError, ValidationError} from "../../utils/errors";
 
 const MAPTILER_BASE = "https://api.maptiler.com/geocoding";
 const DEFAULT_BBOX = "106.3,10.3,107.2,11.2";

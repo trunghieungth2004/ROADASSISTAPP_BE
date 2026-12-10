@@ -1,6 +1,7 @@
 import {Request, Response} from "express";
 import * as analyticsService from "../service/analyticsService";
 import * as dayDetailService from "../service/dayDetailService";
+import * as hotspotService from "../service/hotspotService";
 import {sendSuccess, handleServiceError} from "../utils/response";
 import {AuthedRequest} from "../middleware/auth";
 
@@ -35,4 +36,18 @@ const myDayDetail = async (req: Request, res: Response) => {
   }
 };
 
-export {myAnalytics, myDayDetail};
+const hotspots = async (req: Request, res: Response) => {
+  try {
+    const days = Math.max(1, Math.min(Number(req.query.days) || 30, 90));
+    const minCount = Math.max(
+      1,
+      Math.min(Number(req.query.minCount) || 1, 50),
+    );
+    const result = await hotspotService.buildHotspots({days, minCount});
+    sendSuccess(res, result);
+  } catch (error) {
+    handleServiceError(res, error as Error);
+  }
+};
+
+export {myAnalytics, myDayDetail, hotspots};

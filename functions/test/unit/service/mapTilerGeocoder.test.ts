@@ -1,7 +1,7 @@
 import {
   clearGeocodeCache,
   geocodeLocation,
-} from "../../../service/mapTilerGeocoder";
+} from "../../../service/radio/mapTilerGeocoder";
 
 const response = (features: unknown[]) => ({
   ok: true,

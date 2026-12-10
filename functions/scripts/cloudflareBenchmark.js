@@ -3,7 +3,7 @@ const path = require("path");
 const {
   callCloudflare,
   cloudflareConfig,
-} = require("../lib/service/cloudflareExtract.js");
+} = require("../lib/service/radio/cloudflareExtract.js");
 
 const loadEnv = () => {
   const file = path.join(__dirname, "..", ".env");

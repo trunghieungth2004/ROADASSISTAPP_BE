@@ -1,0 +1,12 @@
+[Unit]
+Description=RoadAssist radio daily coverage report at 06:10
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/RADIO.md
+
+[Timer]
+OnCalendar=*-*-* 06:10:00
+AccuracySec=1min
+Persistent=true
+Unit=radio-coverage.service
+
+[Install]
+WantedBy=timers.target

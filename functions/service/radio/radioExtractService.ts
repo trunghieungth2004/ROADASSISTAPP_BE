@@ -1,12 +1,16 @@
-import {AppError, ValidationError} from "../utils/errors";
+import {AppError, ValidationError} from "../../utils/errors";
 import {callCloudflare, cloudflareConfig} from "./cloudflareExtract";
 import {insideHcmc} from "./hcmcBoundary";
 import {geocodeLocation} from "./mapTilerGeocoder";
-import {classifyType, isForecastQuote, labelSupported} from "./radioIncidentRules";
+import {aliasSupported, classifyType, isForecastQuote} from "./radioIncidentRules";
 import {derivedAnchors} from "./radioAnchors";
 import {resolveIntersectionLocation} from "./radioLocation";
 import {normalise} from "./radioText";
-import {roadIndexFor} from "./segmentIndex";
+import {
+  nearestSegment,
+  roadIndexFor,
+  roadIndicesFor,
+} from "./segmentIndex";
 
 const GEMINI_URL =
   "https://generativelanguage.googleapis.com/v1beta/models";
@@ -49,6 +53,7 @@ const GENERIC_ALIASES = new Set([
 ]);
 const GEOCODE_MAX_DRIFT_METERS = 3000;
 const MAX_ANCHOR_DISTANCE_METERS = 12000;
+const ANCHOR_FALLBACK_METERS = 3000;
 const COMPONENT_SNAP_METERS = 2000;
 const MAX_CANDIDATES = 50;
 const EXCLUDED_LOCATION = new RegExp(
@@ -93,6 +98,8 @@ type Incident = {
   lat: number;
   lng: number;
   confidence: number;
+  providerConfidence?: number;
+  fallback?: boolean;
   cleared: boolean;
   severity?: string;
   quote?: string;
@@ -112,6 +119,20 @@ const RESPONSE_SCHEMA = {
   properties: {
     isTrafficIncident: {type: "BOOLEAN"},
     reason: {type: "STRING"},
+    checks: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          roadText: {type: "STRING"},
+          state: {
+            type: "STRING",
+            enum: ["CONGESTION", "CLEAR", "UNKNOWN", "HAZARD"],
+          },
+        },
+        required: ["roadText", "state"],
+      },
+    },
     incidents: {
       type: "ARRAY",
       items: {
@@ -148,7 +169,7 @@ const RESPONSE_SCHEMA = {
       },
     },
   },
-  required: ["isTrafficIncident", "reason", "incidents"],
+  required: ["isTrafficIncident", "reason", "checks", "incidents"],
 };
 
 const inHcmc = (lat: number, lng: number): boolean =>
@@ -184,8 +205,15 @@ Chỉ coi là sự cố khi hội đủ: sự kiện FLOOD/ACCIDENT/OBSTRUCTION/
 đang xảy ra, địa điểm giao thông cụ thể, và evidenceQuote trích nguyên văn.
 Không coi là sự cố: lịch sử, chiến tranh, sức khỏe, quảng cáo, âm nhạc,
 thời tiết chung, luật giao thông, hoặc mô tả đông xe chung chung.
-CONGESTION chỉ hợp lệ khi có từ ngữ ùn tắc rõ ràng như kẹt xe, ùn tắc,
-dồn ứ, di chuyển chậm kéo dài và phải có địa điểm cụ thể.
+CONGESTION hợp lệ khi một địa điểm cụ thể được mô tả là xe đông, di chuyển chậm,
+xếp hàng dài, dồn ứ, kẹt xe, ùn tắc hoặc mật độ đỏ trên camera.
+Đánh giá từng địa điểm riêng: một địa điểm khác thông thoáng, ổn định hoặc
+di chuyển được không được dùng để bỏ qua địa điểm đang đông chậm.
+Nếu bản tin nêu nhiều địa điểm đông chậm, trả về mỗi địa điểm thành một incident riêng.
+Trước khi trả incidents, lập checks cho từng địa điểm ứng viên hoặc được nêu:
+CONGESTION nếu địa điểm đó đông chậm/kẹt xe, CLEAR nếu thông thoáng/ổn định,
+HAZARD nếu tai nạn/ngập/chắn đường, UNKNOWN nếu không rõ.
+Sau đó incidents chỉ gồm các địa điểm CONGESTION/HAZARD, mỗi địa điểm một object.
 Nếu bản tin có tai nạn, ngập hoặc chắn đường kèm ùn tắc, chỉ trả về sự cố gốc,
 không trả thêm CONGESTION.
 Xe gặp sự cố, xe chết máy, xe hỏng, xe tải gặp sự cố gây cản trở giao thông
@@ -212,8 +240,8 @@ cầu, ngã tư hoặc mốc giao cắt. Bỏ tiền tố 'giao lộ', 'ngã tư
 landmarkText là mốc cụ thể khác không phải đầu/cuối đoạn.
 locationText là tên đầy đủ để geocode, gồm đường và các mốc nếu có.
 evidenceQuote phải là một đoạn nguyên văn trong bản tin, tối đa 300 ký tự.
-confidence từ 0.90 đến 0.99 khi rõ ràng; từ 0.70 đến 0.89 khi còn mơ hồ;
-dưới 0.70 thì không nên trả về.
+confidence từ 0.90 đến 0.99 khi rõ ràng; 0.85 khi đông chậm nhẹ nhưng địa điểm cụ thể;
+từ 0.70 đến 0.84 khi còn mơ hồ; dưới 0.70 thì không nên trả về.
 Với CONGESTION, trả về severity: LOW khi di chuyển chậm, MEDIUM khi ùn tắc
 hoặc kẹt xe, HIGH khi kẹt cứng hoặc dồn ứ kéo dài. Với loại khác bỏ qua severity.
 cleared=true khi bản tin nói đã hết, đã thông, đã xử lý hoặc đã giải tỏa.
@@ -237,7 +265,7 @@ Ví dụ âm: 'Cầu vượt Tân Vạn trên QL51 hướng về Long Thành, V�
 Ví dụ dương: 'Kẹt xe kéo dài trên đường Cộng Hòa hướng về ngã tư Bảy Hiền.'
 → CONGESTION, roadText='Cộng Hòa', toText='Bảy Hiền', severity='MEDIUM',
 locationText='Cộng Hòa, Bảy Hiền'.
-Ví dụ âm: 'Đường đông xe vào giờ cao điểm.' → false, vì chỉ là mô tả chung.`;
+Ví dụ âm: 'Đường đông xe vào giờ cao điểm.' → false, vì không có tên đường cụ thể.`;
   const lines = template.trim().split("\n");
   if (compact.length > 0) {
     lines.push(
@@ -553,7 +581,32 @@ const resolveWithAnchors = (
     };
   }
   if (components.length > 0) return null;
-  const point = anchorPoints(anchors[0])[0];
+  const roadPoints = validPoints(road);
+  if (roadPoints.length === 0 && inHcmc(road.lat, road.lng)) {
+    roadPoints.push([road.lat, road.lng]);
+  }
+  if (roadPoints.length === 0) return null;
+  let chosen: Candidate | null = null;
+  let chosenDistance = Number.POSITIVE_INFINITY;
+  for (const anchor of anchors) {
+    const targets = anchorPoints(anchor);
+    if (targets.length === 0) continue;
+    let nearest = Number.POSITIVE_INFINITY;
+    for (const target of targets) {
+      for (const roadPoint of roadPoints) {
+        nearest = Math.min(
+          nearest,
+          haversineMeters(roadPoint, target),
+        );
+      }
+    }
+    if (nearest < chosenDistance) {
+      chosenDistance = nearest;
+      chosen = anchor;
+    }
+  }
+  if (!chosen || chosenDistance > ANCHOR_FALLBACK_METERS) return null;
+  const point = anchorPoints(chosen)[0];
   if (!point) return null;
   return {
     lat: point[0],
@@ -564,10 +617,44 @@ const resolveWithAnchors = (
   };
 };
 
+const segmentAlignedPoint = (
+  road: Candidate,
+  components: number[][][],
+): number[] | null => {
+  const indices = roadIndicesFor(road);
+  if (indices.length === 0) return null;
+  let best: {point: number[]; distance: number} | null = null;
+  for (const component of components) {
+    for (const point of component) {
+      const segment = nearestSegment(
+        indices,
+        point[0],
+        point[1],
+        2000,
+      );
+      if (!segment) continue;
+      if (!best || segment.distance < best.distance) {
+        best = {point, distance: segment.distance};
+      }
+    }
+  }
+  return best?.point ?? null;
+};
+
 const resolveWithoutAnchors = (
   road: Candidate,
   components: number[][][],
 ): ResolvedLocation | null => {
+  const aligned = segmentAlignedPoint(road, components);
+  if (aligned) {
+    return {
+      lat: aligned[0],
+      lng: aligned[1],
+      label: road.name,
+      kind: road.kind,
+      locationPrecision: "component",
+    };
+  }
   if (components.length !== 1) return null;
   const point = components[0].reduce((best, current) =>
     nearestDistance([current], [road.lat, road.lng]) <
@@ -667,6 +754,19 @@ const intersectionAnchorsFor = (
   return anchors;
 };
 
+const addAnchorCandidate = (
+  candidate: Candidate | undefined,
+  road: Candidate | undefined,
+  names: Set<string>,
+  anchors: Candidate[],
+): void => {
+  if (!candidate || names.has(candidate.name)) return;
+  if (road && candidate.name === road.name) return;
+  if (anchorPoints(candidate).length === 0) return;
+  names.add(candidate.name);
+  anchors.push(candidate);
+};
+
 const resolveLocation = async (
   row: Record<string, unknown>,
   index: Map<string, Candidate>,
@@ -685,27 +785,37 @@ const resolveLocation = async (
     roadCandidate = findSpecificCandidate(locationText, index) ??
       roadCandidate;
   }
+  const intersectionAnchors = intersectionAnchorsFor(
+    roadCandidate,
+    {from: fromText, to: toText, landmark: landmarkText},
+    index,
+    transcript,
+    quote,
+  );
   const intersected = resolveIntersectionLocation(
     roadCandidate,
-    intersectionAnchorsFor(
-      roadCandidate,
-      {from: fromText, to: toText, landmark: landmarkText},
-      index,
-      transcript,
-      quote,
-    ),
+    intersectionAnchors,
     snapAnchor,
   );
   if (intersected) return intersected;
   const anchorCandidates: Candidate[] = [];
   const anchorNames = new Set<string>();
   for (const anchorText of anchorTexts) {
-    const candidate = findCandidate(anchorText, index);
-    if (!candidate || anchorNames.has(candidate.name)) continue;
-    if (roadCandidate && candidate.name === roadCandidate.name) continue;
-    if (anchorPoints(candidate).length === 0) continue;
-    anchorNames.add(candidate.name);
-    anchorCandidates.push(candidate);
+    addAnchorCandidate(
+      findCandidate(anchorText, index),
+      roadCandidate,
+      anchorNames,
+      anchorCandidates,
+    );
+  }
+  for (const anchor of intersectionAnchors) {
+    if (anchor.kind === "ward") continue;
+    addAnchorCandidate(
+      anchor,
+      roadCandidate,
+      anchorNames,
+      anchorCandidates,
+    );
   }
   const specificAnchors = anchorCandidates.filter(
     (anchor) => anchor.kind !== "ward",
@@ -758,7 +868,6 @@ const parseIncident = async (
   transcriptText: string,
   transcript: string,
   index: Map<string, Candidate>,
-  strict: boolean,
 ): Promise<Incident | null> => {
   const declaredType = String(row.type ?? "").toUpperCase();
   const confidence = Number(row.confidence);
@@ -778,8 +887,11 @@ const parseIncident = async (
   if (resolved === null || !inHcmc(resolved.lat, resolved.lng)) {
     return null;
   }
-  if (!labelSupported(resolved.label, resolved.kind, transcriptText) &&
-      strict) {
+  if (!aliasSupported(
+    resolved.label,
+    (value) => findCandidate(value, index),
+    transcriptText,
+  )) {
     return null;
   }
   const regional = [resolved.label, textValue(row.roadText)]
@@ -794,6 +906,7 @@ const parseIncident = async (
     lat: resolved.lat,
     lng: resolved.lng,
     confidence,
+    providerConfidence: confidence,
     cleared,
     ...(resolvedSeverity !== undefined ? {severity: resolvedSeverity} : {}),
     quote,
@@ -806,17 +919,58 @@ const parseIncident = async (
   };
 };
 
+const checkLabels = (
+  payload: Record<string, unknown>,
+  index: Map<string, Candidate>,
+): Array<{label: string; state: string}> => {
+  const checks = payload.checks;
+  if (!Array.isArray(checks)) return [];
+  const labels: Array<{label: string; state: string}> = [];
+  const seen = new Set<string>();
+  for (const item of checks) {
+    if (typeof item !== "object" || item === null) continue;
+    const row = item as Record<string, unknown>;
+    const state = textValue(row.state).toUpperCase();
+    if (state !== "CONGESTION" && state !== "HAZARD") continue;
+    const candidate = findCandidate(textValue(row.roadText), index);
+    if (!candidate) continue;
+    const key = normalise(candidate.name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    labels.push({label: candidate.name, state});
+  }
+  return labels;
+};
+
+const labelCovered = (label: string, incidents: Incident[]): boolean => {
+  const wanted = normalise(label);
+  if (!wanted) return true;
+  return incidents.some((incident) => {
+    const got = normalise(incident.matchedLabel ?? "");
+    if (!got) return false;
+    return got === wanted ||
+      (got.length >= 4 && wanted.length >= 4 &&
+        (got.includes(wanted) || wanted.includes(got)));
+  });
+};
+
 const resolveIncidents = async (
   raw: unknown,
   candidates: Candidate[],
   transcript: string,
-  strict = false,
-): Promise<{incidents: Incident[]; decision: Decision}> => {
+): Promise<{
+  incidents: Incident[];
+  decision: Decision;
+  incomplete: string[];
+}> => {
   if (typeof raw !== "object" || raw === null) {
     throw new AppError("Gemini returned an invalid incident list", 502);
   }
   const payload = raw as Record<string, unknown>;
   const reason = textValue(payload.reason).slice(0, 500);
+  const index = candidateIndex(candidates);
+  const transcriptText = normalise(transcript);
+  const checks = checkLabels(payload, index);
   if (payload.isTrafficIncident === false) {
     return {
       incidents: [],
@@ -824,14 +978,13 @@ const resolveIncidents = async (
         isTrafficIncident: false,
         reason: reason || "Gemini classified the transcript as non-traffic",
       },
+      incomplete: checks.map((check) => check.label),
     };
   }
   const list = payload.incidents;
   if (!Array.isArray(list)) {
     throw new AppError("Gemini returned an invalid incident list", 502);
   }
-  const index = candidateIndex(candidates);
-  const transcriptText = normalise(transcript);
   const incidents: Incident[] = [];
   const seen = new Set<string>();
   for (const item of list) {
@@ -841,10 +994,14 @@ const resolveIncidents = async (
       transcriptText,
       transcript,
       index,
-      strict,
     );
     if (incident === null) continue;
-    const key = `${incident.type}:${normalise(incident.matchedLabel ?? "")}`;
+    const locationKey = incident.segmentId ??
+      `${incident.lat.toFixed(3)}:${incident.lng.toFixed(3)}`;
+    const key = (
+      `${incident.type}:${normalise(incident.matchedLabel ?? "")}:` +
+      locationKey
+    );
     if (seen.has(key)) continue;
     seen.add(key);
     incidents.push(incident);
@@ -856,6 +1013,12 @@ const resolveIncidents = async (
   const publishable = hasHazard ?
     incidents.filter((incident) => incident.type !== "CONGESTION") :
     incidents;
+  const expected = hasHazard ?
+    checks.filter((check) => check.state === "HAZARD") :
+    checks;
+  const incomplete = expected
+    .filter((check) => !labelCovered(check.label, publishable))
+    .map((check) => check.label);
   return {
     incidents: publishable,
     decision: {
@@ -866,6 +1029,7 @@ const resolveIncidents = async (
           "Gemini returned no publishable traffic incident"
       ),
     },
+    incomplete,
   };
 };
 
@@ -887,7 +1051,9 @@ const callGemini = async (
       parts: [{text: prompt}],
     }],
     generationConfig: {
-      temperature: 0.1,
+      temperature: 0,
+      topP: 1,
+      topK: 1,
       responseMimeType: "application/json",
       responseSchema: RESPONSE_SCHEMA,
     },
@@ -922,10 +1088,21 @@ const callGemini = async (
   throw new AppError(`Gemini request failed: ${lastStatus}`, 502);
 };
 
-const capFallbackConfidence = (incidents: Incident[]): Incident[] =>
+const fallbackConfidence = (): number => {
+  const raw = Number(process.env.RADIO_FALLBACK_CONFIDENCE ?? 0.9);
+  if (!Number.isFinite(raw)) return 0.9;
+  return Math.max(0, Math.min(1, raw));
+};
+
+const capFallbackConfidence = (
+  incidents: Incident[],
+  cap: number,
+): Incident[] =>
   incidents.map((incident) => ({
     ...incident,
-    confidence: Math.min(incident.confidence, 0.85),
+    providerConfidence: incident.providerConfidence ?? incident.confidence,
+    confidence: Math.min(incident.confidence, cap),
+    fallback: true,
   }));
 
 const extractRadio = async ({
@@ -970,11 +1147,18 @@ const extractRadio = async ({
       transcript,
     );
     return {
-      source,
-      transcript,
-      incidents: resolved.incidents,
-      decision: resolved.decision,
-      provider: "gemini",
+      result: {
+        source,
+        transcript,
+        incidents: resolved.incidents.map((incident) => ({
+          ...incident,
+          fallback: false,
+        })),
+        decision: resolved.decision,
+        provider: "gemini",
+        fallbackReason: undefined,
+      },
+      incomplete: resolved.incomplete,
     };
   };
 
@@ -991,14 +1175,17 @@ const extractRadio = async ({
       raw,
       limited,
       transcript,
-      true,
     );
     return {
       source,
       transcript,
-      incidents: capFallbackConfidence(resolved.incidents),
+      incidents: capFallbackConfidence(
+        resolved.incidents,
+        fallbackConfidence(),
+      ),
       decision: resolved.decision,
       provider: "cloudflare",
+      fallbackReason: undefined,
     };
   };
 
@@ -1014,7 +1201,37 @@ const extractRadio = async ({
   }
 
   try {
-    return await runGemini();
+    const gemini = await runGemini();
+    if (gemini.incomplete.length === 0) return gemini.result;
+    const partial = () => {
+      const missing = gemini.incomplete.slice(0, 5).join(", ");
+      return {
+        ...gemini.result,
+        decision: {
+          ...gemini.result.decision,
+          reason: [
+            gemini.result.decision.reason,
+            missing ? `Thiếu địa điểm: ${missing}` : "",
+          ].filter(Boolean).join(" ").slice(0, 500),
+        },
+      };
+    };
+    if (!cloudflare || !fallbackEnabled) return partial();
+    try {
+      const fallback = await runCloudflare();
+      if (
+        fallback.incidents.length === 0 &&
+        gemini.result.incidents.length > 0
+      ) {
+        return partial();
+      }
+      return {
+        ...fallback,
+        fallbackReason: "incomplete",
+      };
+    } catch {
+      return partial();
+    }
   } catch (error) {
     if (
       cloudflare &&
@@ -1023,7 +1240,10 @@ const extractRadio = async ({
       (error.statusCode === 429 || error.statusCode === 502)
     ) {
       try {
-        return await runCloudflare();
+        return {
+          ...await runCloudflare(),
+          fallbackReason: "provider_error",
+        };
       } catch {
         throw error;
       }

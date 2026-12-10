@@ -21,4 +21,4 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 "$PYTHON_BIN" "$ROOT/scripts/compact_segments.py" \
   --source "$ROOT/data/hcmc_segments.json" \
-  --output "$ROOT/../functions/service/segment_index.json"
+  --output "$ROOT/../../functions/service/radio/data/segment_index.json"

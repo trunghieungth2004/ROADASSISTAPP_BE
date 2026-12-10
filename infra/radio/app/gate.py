@@ -52,6 +52,10 @@ DEFAULT_CONFIG = {
         "dong cham",
         "dong duc",
         "xe dong",
+        "do dam",
+        "mau do",
+        "cung duong do",
+        "rat la dong",
     ],
     "strong_keywords": [
         "tai nan",
@@ -66,6 +70,15 @@ DEFAULT_CONFIG = {
         "chan duong",
         "cay do",
         "sat lo",
+    ],
+    "strong_congestion_keywords": [
+        "ket xe",
+        "un tac",
+        "xep hang dai",
+        "di chuyen rat cham",
+        "dong cham keo dai",
+        "ket cung",
+        "un u",
     ],
     "negative_keywords": [
         "quang cao",
@@ -261,6 +274,9 @@ class TrafficGate:
         strong = any(
             pattern.search(normalised)
             for pattern in self._patterns("strong_keywords")
+        ) or any(
+            pattern.search(normalised)
+            for pattern in self._patterns("strong_congestion_keywords")
         )
         negative = any(
             pattern.search(normalised)

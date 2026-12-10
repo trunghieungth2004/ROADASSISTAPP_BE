@@ -83,11 +83,14 @@ access nor IAM signed URLs. The functions deploy best-effort grants the
 runtime service account `roles/iam.serviceAccountTokenCreator` for legacy
 signing paths; invoice downloads continue to work if that grant is denied.
 
-## Radio pipeline (starter, local only)
+## Radio pipeline
 
-`infra/radio/` holds the PhoWhisper radio hazard starter. It is not deployed
-yet: `LL` runs the Docker Compose stack on a local machine, while `LC` and
-`CC` are reserved for a future cloud VM. The stack captures VOH3 FM 95.6
+`infra/radio/` holds the PhoWhisper radio hazard pipeline. `LL` runs the
+Docker Compose stack on a local machine or Pi. `LC` builds locally and deploys
+a GCE VM; `CC` builds with Cloud Build and deploys the same VM stack. The VM
+uses a persistent data disk for runtime state and model cache, the node agent
+for control, and the radio monitoring timers. See
+[DEPLOY.md](./DEPLOY.md#radio-cloud-provisioning). The stack captures VOH3 FM 95.6
 TP.HCM audio, transcribes it, extracts `FLOOD`/`ACCIDENT`/`OBSTRUCTION`
 candidates, geocodes against a local HCMC gazetteer and writes dry-run JSON.
 Live publishing calls the internal `POST /radio/publish` endpoint with

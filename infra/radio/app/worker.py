@@ -8,7 +8,6 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 from .asr import AsrEngine
 from .capture import Segmenter, segment_start, segment_timing
@@ -20,37 +19,15 @@ from .publish import Publisher
 from .retention import (
     directory_stats,
     prune_failed,
+    prune_outbox,
     prune_recent,
     prune_segments,
 )
+from .schedule import active_now, off_air_state, window_state
 from .sources import SourceConfig, save_source_state
 
 
 LOGGER = logging.getLogger("radio.worker")
-
-
-def _minutes(value: str) -> int:
-    hour, minute = value.split(":")
-    return int(hour) * 60 + int(minute)
-
-
-def active_now(settings: Settings) -> bool:
-    if not settings.active_windows:
-        return True
-    now = datetime.now(ZoneInfo(settings.timezone))
-    current = now.hour * 60 + now.minute
-    for window in settings.active_windows.split(","):
-        if "-" not in window:
-            continue
-        start, end = window.split("-", 1)
-        begin = _minutes(start.strip())
-        finish = _minutes(end.strip())
-        if begin <= finish:
-            if begin <= current < finish:
-                return True
-        elif current >= begin or current < finish:
-            return True
-    return False
 
 
 class RadioWorker:
@@ -97,6 +74,11 @@ class RadioWorker:
             source.id: {} for source in sources
         }
         self._last_retention = 0.0
+        self._last_window_check = 0.0
+        self._live = {
+            source.id: active_now(settings, source)
+            for source in sources
+        }
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -126,7 +108,7 @@ class RadioWorker:
             return
         with self._lock:
             for source_id, enabled in self._enabled.items():
-                if enabled:
+                if enabled and self._live.get(source_id, True):
                     self.segmenters[source_id].start()
         if self._thread is not None and self._thread.is_alive():
             return
@@ -155,9 +137,11 @@ class RadioWorker:
             if source is None:
                 raise KeyError(source_id)
             self._enabled[source_id] = enabled
+            self._live[source_id] = active_now(self.settings, source)
             segmenter = self.segmenters[source_id]
             if enabled:
-                segmenter.start()
+                if self._live[source_id]:
+                    segmenter.start()
             else:
                 segmenter.stop()
                 queued = self.queue.purge_pending(source_id)
@@ -212,6 +196,8 @@ class RadioWorker:
             "name": source.name,
             "frequency": source.frequency,
             "enabled": self._enabled.get(source.id, False),
+            "windowState": window_state(self.settings, source),
+            "offAirState": off_air_state(self.settings, source),
             "capture_running": segmenter.running(),
             "capture_failures": segmenter.failures(),
             "last_segment_at": segmenter.last_segment_at(),
@@ -238,16 +224,22 @@ class RadioWorker:
         cadence = dict(self._cadence.get(source_id) or {})
         empty_streak = int(self._empty_streak.get(source_id, 0))
         gap = cadence.get("gapBeforeSeconds")
+        source = getattr(self, "sources", {}).get(source_id)
+        off_air = off_air_state(self.settings, source)
         alert = None
         if isinstance(gap, (int, float)) and gap > self.settings.gap_warn_seconds:
             alert = "gap"
         elif empty_streak >= max(1, self.settings.empty_streak_warn):
             alert = "empty"
+        if off_air != "live" and alert == "empty":
+            alert = None
         cadence.update({
             "gapsLastHour": len(gaps),
             "emptyStreak": empty_streak,
             "gapWarnSeconds": self.settings.gap_warn_seconds,
             "emptyStreakWarn": self.settings.empty_streak_warn,
+            "windowState": window_state(self.settings, source),
+            "offAirState": off_air,
             "alert": alert,
         })
         return cadence
@@ -297,8 +289,13 @@ class RadioWorker:
         while not self._stop.is_set():
             try:
                 self._retention_if_due()
+                self._window_if_due()
+                try:
+                    self.publisher.flush_queue()
+                except Exception:
+                    LOGGER.exception("publish queue flush failed")
                 for source_id, enabled in list(self._enabled.items()):
-                    if enabled:
+                    if enabled and self._live.get(source_id, True):
                         self._scan_segments(source_id)
                 job = self.queue.claim()
                 if job is None:
@@ -332,6 +329,55 @@ class RadioWorker:
             except Exception:
                 LOGGER.exception("worker cycle failed")
                 self._stop.wait(5)
+
+    def _window_if_due(self) -> None:
+        current = time.monotonic()
+        if current - self._last_window_check < 30:
+            return
+        self._last_window_check = current
+        for source_id, source in self.sources.items():
+            if not self._enabled.get(source_id):
+                continue
+            live = active_now(self.settings, source)
+            if live == self._live.get(source_id, True):
+                continue
+            self._live[source_id] = live
+            segmenter = self.segmenters[source_id]
+            if live:
+                segmenter.start()
+                self.events.emit(
+                    source_id,
+                    "window",
+                    f"{source.name} capture window opened",
+                    "info",
+                )
+            else:
+                segmenter.stop()
+                self._purge_source(source_id)
+                self.events.emit(
+                    source_id,
+                    "window",
+                    f"{source.name} capture window closed",
+                    "info",
+                )
+
+    def _purge_source(self, source_id: str) -> None:
+        keep = self.queue.active_paths(source_id)
+        for path in self.queue.purge_pending(source_id):
+            if path not in keep:
+                self._remove(path)
+        source = self.sources.get(source_id)
+        if source is not None:
+            for name in os.listdir(source.segments_dir):
+                if not name.lower().endswith((".mp3", ".wav", ".m4a")):
+                    continue
+                path = os.path.join(source.segments_dir, name)
+                if path not in keep:
+                    self._remove(path)
+        previous = self._previous_segment.get(source_id)
+        if previous and previous not in keep and not self.settings.keep_audio:
+            self._remove(previous)
+            self._previous_segment[source_id] = None
 
     def _retention_if_due(self) -> None:
         interval = max(0, self.settings.retention_sweep_seconds)
@@ -370,21 +416,25 @@ class RadioWorker:
                     max_age_minutes=self.settings.recent_audio_minutes,
                     max_bytes=self.settings.recent_audio_max_bytes,
                 )
+                outbox = prune_outbox(source.outbox_dir)
                 if (
                     segments["deleted"] or
                     failed["deleted"] or
-                    recent["deleted"]
+                    recent["deleted"] or
+                    outbox["deleted"]
                 ):
                     LOGGER.info(
                         "retention pruned source=%s segments=%d failed=%d "
-                        "recent=%d freed=%d bytes",
+                        "recent=%d outbox=%d freed=%d bytes",
                         source_id,
                         segments["deleted"],
                         failed["deleted"],
                         recent["deleted"],
+                        outbox["deleted"],
                         segments["freedBytes"]
                         + failed["freedBytes"]
-                        + recent["freedBytes"],
+                        + recent["freedBytes"]
+                        + outbox["freedBytes"],
                     )
             except Exception:
                 LOGGER.exception(
@@ -653,7 +703,7 @@ class RadioWorker:
         source_id: str,
         keep: bool = False,
     ) -> dict[str, object]:
-        if not active_now(self.settings):
+        if not active_now(self.settings, self.sources.get(source_id)):
             self._finish(path, self.settings.keep_audio or keep)
             return {"skipped": "inactive_window", "file": path}
         timing = segment_timing(path, self.settings.segment_seconds)

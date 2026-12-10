@@ -6,7 +6,7 @@ All entity statuses in the backend are **short numeric codes stored as strings**
 
 `functions/constants/status.ts` defines `STATUS_USER`, `STATUS_FLAGS`, and `STATUS_DISPATCH` plus the `*_STATUSES` definition records (`domain`, `code`, `name`, `description`, `order`). Everything else derives from it, so stored and accepted codes cannot drift:
 
-- `functions/validation/schemas.ts` builds the Joi status enums from `Object.values(...)` of these constants.
+- `functions/validation/schemas/index.ts` builds the Joi status enums from `Object.values(...)` of these constants.
 - `functions/scripts/db.init.ts` seeds the `statuses` collection from `STATUS_GROUPS` (merge writes, so re-running is safe).
 - `POST /statuses` serves whatever is in the collection, grouped by domain and sorted by `order`.
 

@@ -1,6 +1,6 @@
 import * as flagRepository from "../../../repository/flagRepository";
 import * as taskQueueService from "../../../service/taskQueueService";
-import {publishRadio} from "../../../service/radioService";
+import {publishRadio} from "../../../service/radio/radioService";
 
 jest.mock("../../../repository/flagRepository");
 jest.mock("../../../service/taskQueueService", () => ({

@@ -1,7 +1,7 @@
 import {Request, Response} from "express";
-import * as radioService from "../service/radioService";
-import * as radioExtractService from "../service/radioExtractService";
-import * as mapTilerGeocoder from "../service/mapTilerGeocoder";
+import * as radioService from "../service/radio/radioService";
+import * as radioExtractService from "../service/radio/radioExtractService";
+import * as mapTilerGeocoder from "../service/radio/mapTilerGeocoder";
 import {handleServiceError, sendSuccess} from "../utils/response";
 
 const extract = async (req: Request, res: Response) => {

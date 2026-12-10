@@ -1,0 +1,9 @@
+[Unit]
+Description=RoadAssist radio daily audit report
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/RADIO.md
+
+[Service]
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/radio
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/radio/tools/audit_daily.py --root /home/archlinux/ROADASSISTAPP_BE/infra/radio --days 2 --output runtime/audit/latest.json

@@ -1,6 +1,6 @@
 # Testing
 
-Backend tested with **Jest** across two tiers — 49 unit suites (863 tests) and 24 integration suites (217 tests), all green:
+Backend tested with **Jest** across two tiers — 99 unit suites (1249 tests) and 25 integration suites (215 tests), all green:
 
 - **Unit tests** — mocked Firestore, run offline, no credentials needed.
 - **Integration tests** — real Firestore + Auth emulators, exercise the full request lifecycle.
@@ -33,7 +33,7 @@ functions/
     │   └── integration.ts       ← emulator host env vars, CACHE_ENABLED=false
     ├── utils/
     │   ├── stubs.ts             ← stubRequireAuth/Role (unit) + integration variants
-    │   ├── app.ts               ← buildUnitApp(), buildIntegrationApp() — all 14 routes wired
+    │   ├── app.ts               ← buildUnitApp(), buildIntegrationApp() — all 29 route modules wired
     │   └── seed.ts              ← cleanAll + per-collection seed helpers
     │   └── valhalla.ts          ← trip/alternates fixtures for the engine wire tests
     ├── unit/
@@ -111,7 +111,7 @@ functions/
 | File | Purpose |
 |------|---------|
 | `stubs.ts` | Four auth stubs: `stubRequireAuth`/`stubRequireRole` (unit — ignore request, set admin defaults) and `integrationRequireAuth`/`integrationRequireRole` (read `Authorization: Bearer <uid>`, load that uid's `users` doc for `userRole`, 401/404/403 otherwise — mirroring production; stub bearers are raw uids, while `integration/auth.test.ts` uses real emulator-minted JWTs against the real middleware). |
-| `app.ts` | `buildUnitApp()` — Express app with all 14 route files wired with unit stubs + `validate` middleware + error handler. `buildIntegrationApp()` — same but with integration stubs. |
+| `app.ts` | `buildUnitApp()` — Express app with all 29 route module files wired with unit stubs + `validate` middleware + error handler. `buildIntegrationApp()` — same but with integration stubs. |
 | `seed.ts` | Firestore seed helpers: `cleanAll()` (top-level collections plus `vehicle_profiles`/`ride_configs` subcollections), `cleanCollection(name)`, `seedUser()`, `seedRole()`, `seedProfile()`, `seedRideConfig()`, `seedSegment()`, `seedFlag()`, `seedLandmark()`, `seedShop()`, `seedTicket()`, `seedRoute()`. |
 
 ### test/unit/

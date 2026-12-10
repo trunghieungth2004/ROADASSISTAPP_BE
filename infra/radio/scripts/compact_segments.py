@@ -75,6 +75,9 @@ def main() -> None:
         "version": 1,
         "generated": data.get("generated"),
         "roads": road_keys,
+        "roadNames": [
+            roads[key].get("name") or key for key in road_keys
+        ],
         "names": names,
         "intersections": compact_intersections,
         "segments": segment_lists,

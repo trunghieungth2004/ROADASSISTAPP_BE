@@ -377,5 +377,227 @@ class IncidentStoreTests(unittest.TestCase):
         self.assertTrue(records[0]["outOfScope"])
 
 
+    def test_xa_lo_is_not_generic(self):
+        extraction = {
+            "engine": "gemini",
+            "gate": "keyword_candidate",
+            "incidents": [{
+                "type": "CONGESTION",
+                "matchedLabel": "Xa lộ Hà Nội",
+                "kind": "road",
+                "lat": 10.849,
+                "lng": 106.774,
+                "confidence": 0.95,
+                "cleared": False,
+                "quote": "xa lộ hà nội xe đông",
+            }],
+        }
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "xa lộ hà nội xe đông",
+            extraction,
+        )
+        self.assertEqual(records[0]["locationQuality"], "specific")
+        self.assertEqual(records[0]["kind"], "road")
+
+    def test_ward_kind_is_rejected(self):
+        extraction = {
+            "engine": "gemini",
+            "gate": "keyword_candidate",
+            "incidents": [{
+                "type": "ACCIDENT",
+                "matchedLabel": "An Khánh",
+                "kind": "ward",
+                "lat": 10.785,
+                "lng": 106.729,
+                "confidence": 0.95,
+                "cleared": False,
+                "quote": "phường an khánh có va chạm",
+            }],
+        }
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "phường an khánh có va chạm",
+            extraction,
+        )
+        self.assertEqual(records[0]["locationQuality"], "generic")
+        self.assertFalse(records[0]["publishable"])
+        self.assertEqual(records[0]["candidateState"], "rejected")
+
+    def test_ward_label_is_backfilled_from_gazetteer(self):
+        store = IncidentStore(
+            self.settings,
+            ward_names={"ben thanh"},
+        )
+        extraction = {
+            "engine": "gemini",
+            "gate": "keyword_candidate",
+            "incidents": [{
+                "type": "CONGESTION",
+                "matchedLabel": "Bến Thành",
+                "lat": 10.7725,
+                "lng": 106.698,
+                "confidence": 0.95,
+                "cleared": False,
+                "quote": "kẹt xe khu vực bến thành",
+            }],
+        }
+        records = store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "kẹt xe khu vực bến thành",
+            extraction,
+        )
+        self.assertEqual(records[0]["kind"], "ward")
+        self.assertEqual(records[0]["locationQuality"], "generic")
+        self.assertEqual(records[0]["candidateState"], "rejected")
+
+    def test_quote_similarity_clusters_distant_accidents(self):
+        first = {
+            "type": "ACCIDENT",
+            "matchedLabel": "Võ Nguyên Giáp",
+            "kind": "road",
+            "lat": 10.79983,
+            "lng": 106.73171,
+            "confidence": 0.95,
+            "cleared": False,
+            "quote": (
+                "đường võ nguyên giáp qua giao lộ thảo điền hướng đi "
+                "cầu sài gòn phường an khánh có va chạm giữa hai xe ô tô "
+                "gây cản trở giao thông"
+            ),
+        }
+        second = {
+            "type": "ACCIDENT",
+            "matchedLabel": "An Khánh",
+            "kind": "road",
+            "lat": 10.785089,
+            "lng": 106.729365,
+            "confidence": 0.95,
+            "cleared": False,
+            "quote": (
+                "phường an khánh có va chạm xảy ra giữa hai xe ô tô "
+                "gây cản trở giao thông"
+            ),
+        }
+        self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            first["quote"],
+            {
+                "engine": "gemini",
+                "gate": "keyword_candidate",
+                "incidents": [first],
+            },
+        )
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "two.mp3",
+            second["quote"],
+            {
+                "engine": "gemini",
+                "gate": "keyword_candidate",
+                "incidents": [second],
+            },
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["candidateState"], "duplicate")
+        self.assertEqual(records[0]["duplicateOf"], 1)
+
+    def test_same_road_segment_clusters_distant_incidents(self):
+        segment = "test-road:10.10000:106.10000"
+        first = {
+            "type": "CONGESTION",
+            "matchedLabel": "Road A",
+            "kind": "road",
+            "segmentId": segment,
+            "lat": 10.75,
+            "lng": 106.65,
+            "confidence": 0.9,
+            "cleared": False,
+            "quote": "kẹt xe",
+        }
+        second = {
+            "type": "CONGESTION",
+            "matchedLabel": "Road B",
+            "kind": "road",
+            "segmentId": segment,
+            "lat": 10.77,
+            "lng": 106.67,
+            "confidence": 0.9,
+            "cleared": False,
+            "quote": "ùn tắc",
+        }
+        self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "kẹt xe",
+            {
+                "engine": "gemini",
+                "gate": "keyword_candidate",
+                "incidents": [first],
+            },
+        )
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "two.mp3",
+            "ùn tắc",
+            {
+                "engine": "gemini",
+                "gate": "keyword_candidate",
+                "incidents": [second],
+            },
+        )
+        self.assertEqual(records[0]["candidateState"], "duplicate")
+        self.assertEqual(records[0]["duplicateOf"], 1)
+
+    def test_same_response_multi_label_incidents_are_kept(self):
+        first = {
+            "type": "CONGESTION",
+            "matchedLabel": "Trường Chinh",
+            "kind": "road",
+            "lat": 10.81359,
+            "lng": 106.63312,
+            "confidence": 0.95,
+            "cleared": False,
+            "quote": "mũi tàu trường chinh xe đang đông dần",
+        }
+        second = {
+            "type": "CONGESTION",
+            "matchedLabel": "Phạm Văn Bạch",
+            "kind": "road",
+            "lat": 10.81359,
+            "lng": 106.63312,
+            "confidence": 0.95,
+            "cleared": False,
+            "quote": "phạm văn bạch xe đông và di chuyển chậm",
+        }
+        records = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "trường chinh đông, phạm văn bạch chậm",
+            {
+                "engine": "gemini",
+                "gate": "keyword_candidate",
+                "incidents": [first, second],
+            },
+        )
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["duplicateOf"], None)
+        self.assertEqual(records[1]["duplicateOf"], None)
+        self.assertEqual(records[0]["candidateState"], "confirmed")
+        self.assertEqual(records[1]["candidateState"], "confirmed")
+
+
 if __name__ == "__main__":
     unittest.main()

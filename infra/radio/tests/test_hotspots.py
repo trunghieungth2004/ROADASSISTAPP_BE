@@ -59,7 +59,7 @@ class HotspotReportTest(unittest.TestCase):
                 "ts": stamp(3),
                 "type": "ACCIDENT",
                 "matchedLabel": "Hẻm Phạm Văn Đồng",
-                "candidateState": "watch",
+                "candidateState": "confirmed",
                 "lat": 10.8,
                 "lng": 106.7,
             },
@@ -81,6 +81,15 @@ class HotspotReportTest(unittest.TestCase):
                 "lat": 10.79,
                 "lng": 106.66,
             },
+            {
+                "seq": 5,
+                "ts": stamp(6),
+                "type": "ACCIDENT",
+                "matchedLabel": "Võ Thị Sáu",
+                "candidateState": "watch",
+                "lat": 10.79,
+                "lng": 106.68,
+            },
         ])
         self.write_transcripts([
             {
@@ -100,8 +109,10 @@ class HotspotReportTest(unittest.TestCase):
         self.assertEqual(roads["Hẻm Phạm Văn Đồng"]["incidents"], 2)
         self.assertEqual(roads["Hẻm Phạm Văn Đồng"]["accident"], 2)
         self.assertTrue(roads["Hẻm Phạm Văn Đồng"]["blackspot"])
-        self.assertEqual(roads["Cộng Hòa"]["incidents"], 1)
+        self.assertNotIn("Cộng Hòa", roads)
+        self.assertNotIn("Võ Thị Sáu", roads)
         self.assertEqual(roads["Hẻm Phạm Văn Đồng"]["mentions"], 1)
+        self.assertEqual(report["totals"]["incidents"], 2)
 
     def test_flags_a_bottleneck_with_a_peak_window(self) -> None:
         records = []
@@ -111,7 +122,7 @@ class HotspotReportTest(unittest.TestCase):
                 "ts": stamp(index + 1),
                 "type": "CONGESTION",
                 "matchedLabel": "Đường Đỗ Mười",
-                "candidateState": "watch",
+                "candidateState": "confirmed",
                 "lat": 10.8,
                 "lng": 106.6,
             })
@@ -135,7 +146,7 @@ class HotspotReportTest(unittest.TestCase):
                 "ts": stamp(1),
                 "type": "CONGESTION",
                 "matchedLabel": "Dầu Giây",
-                "candidateState": "watch",
+                "candidateState": "confirmed",
                 "lat": 10.94,
                 "lng": 107.14,
             },
@@ -156,6 +167,113 @@ class HotspotReportTest(unittest.TestCase):
             timezone_name="Asia/Ho_Chi_Minh",
         )
         self.assertEqual(report["totals"]["incidents"], 0)
+
+
+    def test_counts_same_batch_locations_as_one_event(self) -> None:
+        self.write_incidents([
+            {
+                "seq": 1,
+                "ts": stamp(2),
+                "type": "CONGESTION",
+                "matchedLabel": "Trường Chinh",
+                "candidateState": "confirmed",
+                "lat": 10.81359,
+                "lng": 106.63312,
+                "segment": "segment-1.mp3",
+                "segmentId": "truong chinh:10.81359:106.63312",
+            },
+            {
+                "seq": 2,
+                "ts": stamp(2),
+                "type": "CONGESTION",
+                "matchedLabel": "Phạm Văn Bạch",
+                "candidateState": "confirmed",
+                "lat": 10.81359,
+                "lng": 106.63312,
+                "segment": "segment-1.mp3",
+                "segmentId": "pham van bach:10.81359:106.63312",
+            },
+        ])
+        self.write_transcripts([])
+        report = hotspots.build(
+            os.path.join(self.root, "runtime"),
+            days=7,
+            timezone_name="Asia/Ho_Chi_Minh",
+        )
+        self.assertEqual(report["totals"]["incidents"], 1)
+        self.assertEqual(report["totals"]["reports"], 2)
+        roads = {item["road"]: item for item in report["roads"]}
+        self.assertIn("Trường Chinh", roads)
+        self.assertEqual(roads["Trường Chinh"]["incidents"], 1)
+        self.assertIn("Phạm Văn Bạch", roads["Trường Chinh"]["also"])
+
+    def test_same_batch_event_does_not_inflate_blackspot(self) -> None:
+        self.write_incidents([
+            {
+                "seq": 1,
+                "ts": stamp(2),
+                "type": "ACCIDENT",
+                "matchedLabel": "Cầu Sài Gòn",
+                "candidateState": "confirmed",
+                "lat": 10.7997,
+                "lng": 106.7218,
+                "segment": "segment-1.mp3",
+                "segmentId": "cau sai gon:10.7997:106.7218",
+            },
+            {
+                "seq": 2,
+                "ts": stamp(2),
+                "type": "ACCIDENT",
+                "matchedLabel": "Ngã tư Hàng Xanh",
+                "candidateState": "confirmed",
+                "lat": 10.7997,
+                "lng": 106.7218,
+                "segment": "segment-1.mp3",
+                "segmentId": "hang xanh:10.7997:106.7218",
+            },
+        ])
+        self.write_transcripts([])
+        report = hotspots.build(
+            os.path.join(self.root, "runtime"),
+            days=7,
+            timezone_name="Asia/Ho_Chi_Minh",
+        )
+        self.assertEqual(report["totals"]["incidents"], 1)
+        self.assertFalse(report["roads"][0]["blackspot"])
+
+    def test_excludes_watch_from_totals_and_flags(self) -> None:
+        self.write_incidents([
+            {
+                "seq": 1,
+                "ts": stamp(2),
+                "type": "ACCIDENT",
+                "matchedLabel": "Hẻm Phạm Văn Đồng",
+                "candidateState": "confirmed",
+                "lat": 10.8,
+                "lng": 106.7,
+            },
+            {
+                "seq": 2,
+                "ts": stamp(3),
+                "type": "ACCIDENT",
+                "matchedLabel": "Hẻm Phạm Văn Đồng",
+                "candidateState": "watch",
+                "lat": 10.8,
+                "lng": 106.7,
+            },
+        ])
+        self.write_transcripts([])
+        report = hotspots.build(
+            os.path.join(self.root, "runtime"),
+            days=7,
+            timezone_name="Asia/Ho_Chi_Minh",
+        )
+        self.assertEqual(report["totals"]["incidents"], 1)
+        road = report["roads"][0]
+        self.assertEqual(road["incidents"], 1)
+        self.assertEqual(road["accident"], 1)
+        self.assertFalse(road["blackspot"])
+        self.assertEqual(road["watch"], 0)
 
 
 if __name__ == "__main__":

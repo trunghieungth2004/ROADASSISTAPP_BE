@@ -135,6 +135,15 @@ functions cannot reach `localhost`).
 Standalone run: `npm run valhalla:setup` from `functions/` (or
 `bash infra/valhalla/setup.sh` from the root).
 
+Host-side routing monitoring is separate from provisioning:
+
+```bash
+cd infra/valhalla
+sudo tools/install_monitoring.sh --root "$PWD" --user "$USER"
+```
+
+See [ENGINES.md](./ENGINES.md#routing-tui-and-monitoring).
+
 ## Valhalla weekly data refresh (opt-in)
 
 The default engine image bakes the OSM tiles. A weekly data refresh avoids
@@ -173,13 +182,13 @@ for rollback.
 ```bash
 RADIO_DEPLOY_MODE=off     # default; step skips
 RADIO_DEPLOY_MODE=ll      # build on the dev machine; host here or on the Pi
-RADIO_DEPLOY_MODE=lc      # reserved
-RADIO_DEPLOY_MODE=cc      # reserved
+RADIO_DEPLOY_MODE=lc      # local build, cloud VM
+RADIO_DEPLOY_MODE=cc      # Cloud Build, cloud VM
 ```
 
-`--only radio` selects LL; the deploy script still uses the same gcloud auth
-gate as every other step. The interactive deploy menu asks for the radio mode
-when step 6 is selected. `LL` then prompts for the PhoWhisper model
+`--only radio` uses `RADIO_DEPLOY_MODE`; the deploy script still uses the same
+gcloud auth gate as every other step. The interactive deploy menu asks for the
+radio mode when step 6 is selected. `LL` prompts for the PhoWhisper model
 (`small`/`medium`/`large`) and the device (`here` or `pi`). It always builds
 the image on the dev machine, then runs it locally or transfers it over
 Tailscale SSH with `docker save | ssh docker load`. For the Pi, set:
@@ -191,7 +200,9 @@ RADIO_REMOTE_DIR=~/roadassist-radio
 RADIO_MODEL=small
 ```
 
-`LC` and `CC` are not implemented yet. Standalone:
+`LC` builds locally and deploys the GCE VM; `CC` builds with Cloud Build and
+deploys the same VM. Both install the node agent and monitoring timers by
+default. Standalone:
 `npm run radio:setup --prefix functions`, or `bash infra/radio/setup.sh`
 from the root. The Gemini key lives in the git-crypt protected
 `functions/config/gemini.json`; the radio endpoint/secret lives in
@@ -200,6 +211,126 @@ from the root. The Gemini key lives in the git-crypt protected
 `RADIO_EXTRACT_URL` in the radio environment. See
 [PIPELINES.md](./PIPELINES.md#radio-hazard-pipeline) for the pipeline and
 gazetteer, and [RADIO.md](./RADIO.md) for Pi sizing and local test commands.
+
+## Radio cloud provisioning
+
+`LC` and `CC` deploy the same Docker Compose stack to one GCE VM. `LC` builds
+the image locally; `CC` builds it with Cloud Build. Both push to Artifact
+Registry and deploy the VM from that image.
+
+### Prerequisites
+
+```text
+gcloud authenticated
+GCLOUD_PROJECT set or .firebaserc present
+Compute Engine API enabled
+Artifact Registry API enabled
+Cloud Build API enabled for CC
+service account can read Artifact Registry
+```
+
+Optional VM service account:
+
+```bash
+RADIO_CLOUD_SERVICE_ACCOUNT=radio-host@PROJECT.iam.gserviceaccount.com
+```
+
+It needs `roles/artifactregistry.reader`, `roles/logging.logWriter` and
+`roles/monitoring.metricWriter`.
+
+### LC flow
+
+```bash
+cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
+RADIO_MODEL=small bash setup.sh -lc
+```
+
+The setup ensures the Artifact Registry repository, IAP SSH firewall rule,
+data disk and VM. It builds `linux/amd64` locally with buildx, pushes the
+image, copies compose/config/tools to the VM, starts the stack, waits for
+health, installs the node agent and installs the monitoring timers.
+
+### CC flow
+
+```bash
+RADIO_MODEL=small bash setup.sh -cc
+```
+
+`infra/radio/cloudbuild.yaml` builds and pushes the image. The VM deploy path
+is shared with LC.
+
+### VM defaults
+
+| Variable | Default |
+|---|---|
+| `RADIO_CLOUD_ZONE` | `asia-southeast1-b` |
+| `RADIO_CLOUD_MACHINE` | `e2-standard-2` |
+| `RADIO_CLOUD_VM` | `roadassist-radio` |
+| `RADIO_CLOUD_DISK` | `roadassist-radio-data` |
+| `RADIO_CLOUD_DISK_SIZE` | `100GB` |
+| `RADIO_CLOUD_DISK_TYPE` | `pd-balanced` |
+| `RADIO_CLOUD_BOOT_SIZE` | `50GB` |
+| `RADIO_CLOUD_IMAGE_REPO` | `roadassist` |
+| `RADIO_CLOUD_IMAGE_NAME` | `radio` |
+| `RADIO_CLOUD_DIR` | `/opt/radio` |
+| `RADIO_CLOUD_DATA_MOUNT` | `/data` |
+| `RADIO_CLOUD_TAGS` | `roadassist-radio` |
+
+PhoWhisper-medium example:
+
+```bash
+RADIO_MODEL=medium RADIO_CLOUD_MACHINE=e2-standard-4 bash setup.sh -lc
+```
+
+### State and models
+
+The data disk holds:
+
+```text
+/data/runtime
+/data/models
+```
+
+`/opt/radio/runtime` and `/opt/radio/models` are symlinks to the disk.
+Cloud bundles use the transformers backend and download the model into
+`/data/models` on first boot. Override with `RADIO_CLOUD_ASR_BACKEND` and
+`RADIO_CLOUD_ASR_MODEL` when a converted faster-whisper model exists.
+
+### Secrets and access
+
+The bundle copies `.env`, `config/radio.json` and `config/sources.json` with
+mode-600 permissions. For production, use Secret Manager or instance metadata.
+
+Port `8090` stays on the VM loopback interface. Use IAP for the TUI and manual
+checks:
+
+```bash
+gcloud compute ssh roadassist-radio \
+  --zone asia-southeast1-b \
+  --tunnel-through-iap \
+  -- -L 8090:127.0.0.1:8090
+```
+
+### Status and removal
+
+```bash
+bash setup.sh -status-cloud
+bash setup.sh -remove-cloud
+RADIO_PURGE=on bash setup.sh -remove-cloud
+```
+
+The VM is removed by default. The data disk, firewall rule and Artifact
+Registry image are kept unless `RADIO_PURGE=on` is set.
+
+### Validation without provisioning
+
+```bash
+RADIO_CLOUD_DRY_RUN=1 GCLOUD_PROJECT=test-project \
+  RADIO_CLOUD_BUILD=cloud \
+  bash infra/radio/cloud/deploy.sh deploy
+```
+
+The dry-run prints the gcloud and SSH actions without creating resources.
 
 ## Engine registry and node agent
 

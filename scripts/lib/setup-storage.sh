@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# shellcheck source=lib/gcloud-auth.sh
 . "$ROOT/scripts/lib/gcloud-auth.sh"
 require_gcloud_auth "storage" || exit 1
 

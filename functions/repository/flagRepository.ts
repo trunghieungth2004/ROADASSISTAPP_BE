@@ -48,6 +48,23 @@ const findAll = async (limit = 100): Promise<FlagRecord[]> => {
   return results;
 };
 
+const findSince = async (
+  since: string,
+  limit = 5000,
+): Promise<FlagRecord[]> => {
+  const snapshot = await db
+    .collection("flags")
+    .where("createdAt", ">=", since)
+    .orderBy("createdAt", "desc")
+    .limit(limit)
+    .get();
+  const results: FlagRecord[] = [];
+  snapshot.forEach((doc) =>
+    results.push({id: doc.id, ...doc.data()} as FlagRecord),
+  );
+  return results;
+};
+
 const findById = async (flagId: string): Promise<FlagRecord | null> => {
   const doc = await db.collection("flags").doc(flagId).get();
   if (!doc.exists) return null;
@@ -485,6 +502,7 @@ const archiveAndDelete = async (flag: FlagRecord): Promise<void> => {
 
 export {
   findAll,
+  findSince,
   findById,
   findByReporterUid,
   findRadioRecent,

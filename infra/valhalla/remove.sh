@@ -16,7 +16,6 @@ ENGINE_DEREGISTER_URL="${ENGINE_DEREGISTER_URL:-}"
 TILES_BUCKET="${VALHALLA_TILES_BUCKET:-${PROJECT}-valhalla-tiles}"
 TILES_PURGE="${VALHALLA_TILES_PURGE:-off}"
 
-# shellcheck source=../../scripts/lib/gcloud-auth.sh
 . "$ROOT/scripts/lib/gcloud-auth.sh"
 require_gcloud_auth "valhalla" || exit 1
 

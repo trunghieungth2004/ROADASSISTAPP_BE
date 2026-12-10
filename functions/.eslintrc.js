@@ -74,6 +74,10 @@ module.exports = {
       rules: {"complexity": "off"},
     },
     {
+      files: ["service/radio/radioExtractService.ts"],
+      rules: {"max-lines": "off"},
+    },
+    {
       files: ["routes/dispatchRoutes.ts"],
       rules: {"max-lines-per-function": "off"},
     },

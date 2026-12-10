@@ -32,37 +32,22 @@ const FORECAST_TERMS = [
   "trong tuong lai",
   "sap toi",
 ];
-const JUNCTION_PREFIXES = [
-  "nga tu",
-  "nga ba",
-  "nga 3",
-  "nga 4",
-  "nut giao",
-  "giao lo",
-  "vong xoay",
-];
-
-const isJunctionLabel = (label: string): boolean => {
-  const text = normalise(label);
-  return JUNCTION_PREFIXES.some(
-    (prefix) => text === prefix || text.startsWith(`${prefix} `),
-  );
+type AliasCandidate = {
+  name: string;
+  aliases?: string[];
 };
 
-const labelSupported = (
+const aliasSupported = (
   label: string,
-  kind: string | undefined,
+  resolve: (value: string) => AliasCandidate | undefined,
   transcriptText: string,
 ): boolean => {
-  const full = normalise(label);
-  if (isJunctionLabel(label)) {
-    return containsTerm(transcriptText, full);
-  }
-  if (kind === "landmark") {
-    const tokens = full.split(" ").filter(Boolean);
-    if (tokens.length <= 2) return containsTerm(transcriptText, full);
-  }
-  return true;
+  const candidate = resolve(label);
+  if (!candidate) return false;
+  return [candidate.name, ...(candidate.aliases ?? [])].some((value) => {
+    const key = normalise(value);
+    return key.length >= 4 && containsTerm(transcriptText, key);
+  });
 };
 
 const isForecastQuote = (quoteText: string): boolean =>
@@ -92,4 +77,4 @@ const classifyType = (
   return transcriptBreakdown ? "OBSTRUCTION" : declared;
 };
 
-export {classifyType, isForecastQuote, labelSupported};
+export {aliasSupported, classifyType, isForecastQuote};

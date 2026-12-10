@@ -113,21 +113,26 @@ See [Architecture → Firestore Indexes](./documentation/ARCHITECTURE.md#firesto
 
 Relevant functions env vars: `VALHALLA_URL` (deploy-managed), `ROUTING_CACHE_TTL_SECONDS` (route-cache TTL; prod recommendation `7776000` = 90 d for cache warmth). The service tolerates cold boots with a 15 s fetch timeout + one retry. See [Infrastructure](./documentation/INFRASTRUCTURE.md), [Deploy](./documentation/DEPLOY.md), [Architecture](./documentation/ARCHITECTURE.md) (engine-economics decision record) and [Caching](./documentation/CACHE.md).
 
-## Radio Hazard Pipeline (local LL)
+## Radio Hazard Pipeline
 
 `infra/radio/` contains the PhoWhisper-based VOH3 FM 95.6 pipeline.
-It runs as a local Docker Compose stack in `LL` mode, writes dry-run JSON to
-`runtime/outbox`, and does not provision any GCP resource yet.
+`LL` runs as a local Docker Compose stack on a host or Pi. `LC` builds locally
+and deploys a GCE VM; `CC` builds with Cloud Build and deploys the same VM
+stack. Both cloud modes use a persistent data disk, the node agent and the
+radio monitoring timers.
 `setup.sh -ll` chooses the PhoWhisper model and host (here or a Pi over
 Tailscale SSH), builds on the dev machine and transfers the arm64 image.
+The publish path has a SQLite retry queue for 429/5xx/network failures.
 Live flags go through the internal `POST /radio/publish` endpoint. Local rules
 are the default; `RADIO_EXTRACTOR=gemini` uses the backend
 `POST /radio/extract` endpoint, Gemini for location text and MapTiler for
 coordinates, with the OSM-derived HCMC gazetteer as fallback.
 For live capture, use faster-whisper int8 or keep the segment queue ahead of
 the model; sizes and conversion steps are in
-[Radio setup](./documentation/RADIO.md). LL/LC/CC modes, pipeline mechanics,
-the gazetteer and publishing are in
+[Radio setup](./documentation/RADIO.md). Cloud variables, the persistent disk,
+model handling and removal are in
+[Radio cloud provisioning](./documentation/DEPLOY.md#radio-cloud-provisioning).
+LL/LC/CC modes, pipeline mechanics, the gazetteer and publishing are in
 [Pipelines](./documentation/PIPELINES.md#radio-hazard-pipeline). Engine/node
 registration, the node agent, admin commands and log downloads are in
 [Engines](./documentation/ENGINES.md).
@@ -146,6 +151,7 @@ GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:check   # verify only; exit 1 if
 
 - [Architecture](./documentation/ARCHITECTURE.md) — Layered design, collections, key decisions
 - [Infrastructure](./documentation/INFRASTRUCTURE.md) — GCP services, env wiring
+- [Engines](./documentation/ENGINES.md) — Routing behavior, control plane, routetop and routing monitoring
 - [Deploy](./documentation/DEPLOY.md) — Deploy checklist and engine provisioning
 - [API Reference](./documentation/API.md) — All endpoints with request/response schemas
 - [Request Schemas](./documentation/SCHEMA.md) — Per-endpoint validation rules
@@ -154,4 +160,7 @@ GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:check   # verify only; exit 1 if
 - [Pipelines](./documentation/PIPELINES.md) — Hazard push, dispatch push, payments, routing and radio ingestion
 - [Trust, standing, ratings and points](./documentation/TRUST.md) — Reputation signals, rating window, points reconciliation, reporter scope
 - [Cases and appeals](./documentation/APPEALS.md) — Unified Cases queue, report/dispute/rating decisions, appeal intake
+- [Radio setup](./documentation/RADIO.md) — Container, capture, extraction, hotspots and overrides
+- [Radio monitoring](./documentation/MONITORING.md) — Health, coverage, audit, systemd timers and alerts
+- [Radio webhooks](./documentation/WEBHOOKS.md) — Alert payload, delivery and receiver examples
 - [Testing](./documentation/TESTING.md) — Jest unit/integration harness

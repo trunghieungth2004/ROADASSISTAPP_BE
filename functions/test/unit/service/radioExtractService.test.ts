@@ -1,7 +1,7 @@
-import {extractRadio} from "../../../service/radioExtractService";
-import * as mapTilerGeocoder from "../../../service/mapTilerGeocoder";
+import {extractRadio, resolveIncidents} from "../../../service/radio/radioExtractService";
+import * as mapTilerGeocoder from "../../../service/radio/mapTilerGeocoder";
 
-jest.mock("../../../service/mapTilerGeocoder", () => ({
+jest.mock("../../../service/radio/mapTilerGeocoder", () => ({
   geocodeLocation: jest.fn(),
 }));
 
@@ -30,6 +30,7 @@ const candidates = [
 const geminiResponse = (
   incidents: unknown[],
   decision: {isTrafficIncident?: boolean; reason?: string} = {},
+  checks: unknown[] = [],
 ) => ({
   ok: true,
   status: 200,
@@ -41,6 +42,7 @@ const geminiResponse = (
             isTrafficIncident: decision.isTrafficIncident ??
               incidents.length > 0,
             reason: decision.reason ?? "test",
+            checks,
             incidents,
           }),
         }],
@@ -90,6 +92,8 @@ describe("radioExtractService.extractRadio", () => {
         lat: 10.7997,
         lng: 106.7218,
         confidence: 0.94,
+        providerConfidence: 0.94,
+        fallback: false,
         cleared: false,
         quote: "Ngập nặng ở Cầu Sài Gòn",
         matchedLabel: "Cầu Sài Gòn",
@@ -793,6 +797,159 @@ describe("radioExtractService.extractRadio", () => {
     expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
   });
 
+  it("snaps a long highway to the nearest named anchor", async () => {
+    const highwayCandidates = [
+      {
+        name: "Cao tốc Trung Lương",
+        aliases: ["cao toc trung luong"],
+        lat: 10.6,
+        lng: 106.45,
+        kind: "road",
+        points: [
+          [10.6, 106.45],
+          [10.67, 106.55],
+        ],
+      },
+      {
+        name: "Bến Thành",
+        aliases: ["ben thanh"],
+        lat: 10.7725,
+        lng: 106.698,
+        kind: "landmark",
+      },
+      {
+        name: "Chợ Đệm",
+        aliases: ["cho dem"],
+        lat: 10.68399,
+        lng: 106.56557,
+        kind: "junction",
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "OBSTRUCTION",
+        roadText: "Cao tốc Trung Lương",
+        fromText: "Bến Thành",
+        toText: "Chợ Đệm",
+        locationText: "Cao tốc Trung Lương, Chợ Đệm",
+        evidenceQuote: "tấm bạc khá lớn rời giữa đường",
+        confidence: 0.95,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: (
+        "Trên cao tốc Trung Lương đoạn qua trạm thu phí Chợ Đệm " +
+        "hướng từ Bến Thành có tấm bạc khá lớn rời giữa đường."
+      ),
+      candidates: highwayCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      type: "OBSTRUCTION",
+      matchedLabel: "Cao tốc Trung Lương",
+      lat: 10.68399,
+      lng: 106.56557,
+      locationPrecision: "anchor",
+    }));
+  });
+
+  it("chooses the segment-aligned point for a multi-point landmark", async () => {
+    const landmarkCandidates = [
+      {
+        name: "Bình Triệu",
+        aliases: ["binh trieu"],
+        lat: 10.779156,
+        lng: 106.635649,
+        kind: "landmark",
+        points: [
+          [10.779156, 106.635649],
+          [10.827348, 106.715907],
+        ],
+      },
+    ];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        roadText: "Bình Triệu",
+        locationText: "Bình Triệu",
+        evidenceQuote: "giao lộ bình triệu tỉnh lộ bốn mươi ba sài đồng",
+        confidence: 0.95,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: (
+        "Giao lộ Bình Triệu tỉnh lộ bốn mươi ba Sài Đồng " +
+        "di chuyển chậm."
+      ),
+      candidates: landmarkCandidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      type: "CONGESTION",
+      matchedLabel: "Bình Triệu",
+      lat: 10.827348,
+      lng: 106.715907,
+      locationPrecision: "component",
+    }));
+  });
+
+  it("uses a derived anchor to pick the correct same-name road component", async () => {
+    const candidates = [
+      {
+        name: "Nguyễn Hữu Cảnh",
+        aliases: ["nguyen huu canh"],
+        lat: 10.79,
+        lng: 106.71,
+        kind: "road",
+        components: [
+          [
+            [10.788, 106.709],
+            [10.792, 106.712],
+          ],
+          [
+            [10.748, 106.872],
+            [10.751, 106.876],
+          ],
+        ],
+      },
+      {
+        name: "Tôn Đức Thắng",
+        aliases: ["ton duc thang"],
+        lat: 10.7825,
+        lng: 106.7062,
+        kind: "road",
+        points: [
+          [10.7825, 106.7062],
+          [10.783, 106.7065],
+        ],
+      },
+    ];
+    const raw = {
+      isTrafficIncident: true,
+      reason: "test",
+      incidents: [{
+        type: "CONGESTION",
+        roadText: "Nguyễn Hữu Cảnh",
+        locationText: "Nguyễn Hữu Cảnh, Tôn Đức Thắng",
+        evidenceQuote: "Nguyễn Hữu Cảnh nút giao với Tôn Đức Thắng",
+        confidence: 0.95,
+        cleared: false,
+      }],
+    };
+    const result = await resolveIncidents(
+      raw,
+      candidates,
+      "Nguyễn Hữu Cảnh nút giao với Tôn Đức Thắng đang kẹt.",
+    );
+    expect(result.incidents).toHaveLength(1);
+    const incident = result.incidents[0];
+    expect(incident.matchedLabel).toBe("Nguyễn Hữu Cảnh");
+    expect(incident.lat).toBeGreaterThan(10.77);
+    expect(incident.lng).toBeLessThan(106.75);
+  });
+
   it("drops a regional incident outside Ho Chi Minh City", async () => {
     const regionalCandidates = [{
       name: "Cầu vượt Tân Vạn",
@@ -1108,7 +1265,10 @@ describe("radioExtractService.extractRadio", () => {
         candidates,
       });
       expect(result.provider).toBe("cloudflare");
-      expect(result.incidents[0].confidence).toBeLessThanOrEqual(0.85);
+      expect(result.fallbackReason).toBe("provider_error");
+      expect(result.incidents[0].confidence).toBe(0.9);
+      expect(result.incidents[0].providerConfidence).toBe(0.95);
+      expect(result.incidents[0].fallback).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(2);
     } finally {
       delete process.env.RADIO_EXTRACT_FALLBACK;
@@ -1116,6 +1276,279 @@ describe("radioExtractService.extractRadio", () => {
       delete process.env.CLOUDFLARE_API_TOKEN;
       delete process.env.CLOUDFLARE_MODEL;
     }
+  });
+
+  it("returns multiple Cloudflare fallback incidents", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      jest.mocked(global.fetch)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+        } as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "two congested locations",
+                  incidents: [
+                    {
+                      type: "CONGESTION",
+                      roadText: "Cầu Sài Gòn",
+                      locationText: "Cầu Sài Gòn",
+                      evidenceQuote: "kẹt xe ở Cầu Sài Gòn",
+                      confidence: 0.95,
+                      cleared: false,
+                    },
+                    {
+                      type: "CONGESTION",
+                      roadText: "Ngã tư Hàng Xanh",
+                      locationText: "Ngã tư Hàng Xanh",
+                      evidenceQuote: "Ngã tư Hàng Xanh",
+                      confidence: 0.95,
+                      cleared: false,
+                    },
+                  ],
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript: "Kẹt xe ở Cầu Sài Gòn và Ngã tư Hàng Xanh.",
+        candidates,
+      });
+      expect(result.provider).toBe("cloudflare");
+      expect(result.incidents).toHaveLength(2);
+      expect(result.incidents.every(
+        (incident) => incident.confidence === 0.9 &&
+          incident.fallback === true,
+      )).toBe(true);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
+  });
+
+  it("falls back when Gemini checks omit a congested location", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      jest.mocked(global.fetch)
+        .mockResolvedValueOnce(geminiResponse(
+          [{
+            type: "CONGESTION",
+            roadText: "Cầu Sài Gòn",
+            locationText: "Cầu Sài Gòn",
+            evidenceQuote: "Kẹt xe ở Cầu Sài Gòn",
+            confidence: 0.85,
+            cleared: false,
+          }],
+          {},
+          [
+            {roadText: "Cầu Sài Gòn", state: "CONGESTION"},
+            {roadText: "Ngã tư Hàng Xanh", state: "CONGESTION"},
+          ],
+        ) as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "two congested locations",
+                  incidents: [
+                    {
+                      type: "CONGESTION",
+                      roadText: "Cầu Sài Gòn",
+                      locationText: "Cầu Sài Gòn",
+                      evidenceQuote: "Kẹt xe ở Cầu Sài Gòn",
+                      confidence: 0.95,
+                      cleared: false,
+                    },
+                    {
+                      type: "CONGESTION",
+                      roadText: "Ngã tư Hàng Xanh",
+                      locationText: "Ngã tư Hàng Xanh",
+                      evidenceQuote: "Ngã tư Hàng Xanh",
+                      confidence: 0.95,
+                      cleared: false,
+                    },
+                  ],
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript: "Kẹt xe ở Cầu Sài Gòn và Ngã tư Hàng Xanh.",
+        candidates,
+      });
+      expect(result.provider).toBe("cloudflare");
+      expect(result.fallbackReason).toBe("incomplete");
+      expect(result.incidents).toHaveLength(2);
+      expect(result.incidents.every(
+        (incident) => incident.fallback === true,
+      )).toBe(true);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
+  });
+
+  it("keeps Gemini when checks match returned incidents", async () => {
+    const fetchMock = jest.mocked(global.fetch).mockResolvedValue(
+      geminiResponse(
+        [{
+          type: "CONGESTION",
+          roadText: "Cầu Sài Gòn",
+          locationText: "Cầu Sài Gòn",
+          evidenceQuote: "Kẹt xe ở Cầu Sài Gòn",
+          confidence: 0.85,
+          cleared: false,
+        }],
+        {},
+        [{roadText: "Cầu Sài Gòn", state: "CONGESTION"}],
+      ) as never,
+    );
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe ở Cầu Sài Gòn.",
+      candidates,
+    });
+    expect(result.provider).toBe("gemini");
+    expect(result.incidents).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the partial Gemini result when fallback is disabled", async () => {
+    jest.mocked(global.fetch).mockResolvedValue(
+      geminiResponse(
+        [{
+          type: "CONGESTION",
+          roadText: "Cầu Sài Gòn",
+          locationText: "Cầu Sài Gòn",
+          evidenceQuote: "Kẹt xe ở Cầu Sài Gòn",
+          confidence: 0.85,
+          cleared: false,
+        }],
+        {reason: "Một địa điểm đông chậm"},
+        [
+          {roadText: "Cầu Sài Gòn", state: "CONGESTION"},
+          {roadText: "Ngã tư Hàng Xanh", state: "CONGESTION"},
+        ],
+      ) as never,
+    );
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe ở Cầu Sài Gòn và Ngã tư Hàng Xanh.",
+      candidates,
+    });
+    expect(result.provider).toBe("gemini");
+    expect(result.incidents).toHaveLength(1);
+    expect(result.decision.reason).toContain("Thiếu địa điểm");
+    expect(result.decision.reason).toContain("Ngã tư Hàng Xanh");
+  });
+
+  it("falls back when Gemini checks conflict with isTrafficIncident=false", async () => {
+    process.env.RADIO_EXTRACT_FALLBACK = "cloudflare";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_API_TOKEN = "token";
+    process.env.CLOUDFLARE_MODEL =
+      "@cf/mistralai/mistral-small-3.1-24b-instruct";
+    try {
+      jest.mocked(global.fetch)
+        .mockResolvedValueOnce(geminiResponse(
+          [],
+          {isTrafficIncident: false, reason: "multiple locations"},
+          [{roadText: "Cầu Sài Gòn", state: "CONGESTION"}],
+        ) as never)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isTrafficIncident: true,
+                  reason: "fallback",
+                  incidents: [{
+                    type: "CONGESTION",
+                    roadText: "Cầu Sài Gòn",
+                    locationText: "Cầu Sài Gòn",
+                    evidenceQuote: "Kẹt xe ở Cầu Sài Gòn",
+                    confidence: 0.95,
+                    cleared: false,
+                  }],
+                }),
+              },
+            }],
+          }),
+        } as never);
+      const result = await extractRadio({
+        source,
+        transcript: "Kẹt xe ở Cầu Sài Gòn.",
+        candidates,
+      });
+      expect(result.provider).toBe("cloudflare");
+      expect(result.incidents).toHaveLength(1);
+      expect(result.incidents[0].fallback).toBe(true);
+    } finally {
+      delete process.env.RADIO_EXTRACT_FALLBACK;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_MODEL;
+    }
+  });
+
+  it("keeps a hazard when checks also list congestion", async () => {
+    jest.mocked(mapTilerGeocoder.geocodeLocation).mockResolvedValue({
+      lat: 10.8014,
+      lng: 106.7116,
+      label: "Ngã tư Hàng Xanh",
+      kind: "junction",
+    });
+    const result = await resolveIncidents(
+      {
+        isTrafficIncident: true,
+        reason: "hazard",
+        checks: [
+          {roadText: "Cầu Sài Gòn", state: "CONGESTION"},
+          {roadText: "Ngã tư Hàng Xanh", state: "HAZARD"},
+        ],
+        incidents: [{
+          type: "ACCIDENT",
+          roadText: "Ngã tư Hàng Xanh",
+          locationText: "Ngã tư Hàng Xanh",
+          evidenceQuote: "va chạm ở Ngã tư Hàng Xanh",
+          confidence: 0.95,
+          cleared: false,
+        }],
+      },
+      candidates,
+      "va chạm ở Ngã tư Hàng Xanh",
+    );
+    expect(result.incomplete).toEqual([]);
+    expect(result.incidents).toHaveLength(1);
   });
 
   it("drops a Cloudflare forecast that is not a current incident", async () => {
@@ -1470,7 +1903,7 @@ describe("radioExtractService.extractRadio", () => {
         matchedLabel: "Lũy Bán Bích",
         locationPrecision: "segment",
       }));
-      expect(result.incidents[0].confidence).toBeLessThanOrEqual(0.85);
+      expect(result.incidents[0].confidence).toBeLessThanOrEqual(0.9);
       expect(result.incidents[0].lat).toBeCloseTo(10.7831, 2);
     } finally {
       delete process.env.RADIO_EXTRACT_FALLBACK;
@@ -1478,6 +1911,69 @@ describe("radioExtractService.extractRadio", () => {
       delete process.env.CLOUDFLARE_API_TOKEN;
       delete process.env.CLOUDFLARE_MODEL;
     }
+  });
+
+  it("keeps same-label incidents at different points", async () => {
+    const longRoadCandidates = [
+      {
+        name: "Road",
+        aliases: ["road"],
+        lat: 10.8,
+        lng: 106.7,
+        kind: "road",
+        points: [
+          [10.8, 106.7],
+          [10.81, 106.7],
+        ],
+      },
+      {
+        name: "West",
+        aliases: ["west"],
+        lat: 10.8,
+        lng: 106.7,
+        kind: "junction",
+      },
+      {
+        name: "East",
+        aliases: ["east"],
+        lat: 10.81,
+        lng: 106.7,
+        kind: "junction",
+      },
+    ];
+    const raw = {
+      isTrafficIncident: true,
+      reason: "two accidents",
+      incidents: [
+        {
+          type: "ACCIDENT",
+          roadText: "Road",
+          fromText: "West",
+          locationText: "Road, West",
+          evidenceQuote: "va chạm tại Road West",
+          confidence: 0.95,
+          cleared: false,
+        },
+        {
+          type: "ACCIDENT",
+          roadText: "Road",
+          fromText: "East",
+          locationText: "Road, East",
+          evidenceQuote: "va chạm tại Road East",
+          confidence: 0.95,
+          cleared: false,
+        },
+      ],
+    };
+    const result = await resolveIncidents(
+      raw,
+      longRoadCandidates,
+      "va chạm tại Road West và va chạm tại Road East",
+    );
+    expect(result.incidents).toHaveLength(2);
+    expect(result.incidents[0].matchedLabel).toBe("Road");
+    expect(result.incidents[1].matchedLabel).toBe("Road");
+    expect(result.incidents[0].lat).not.toBe(result.incidents[1].lat);
   });
 
   it("does not retry a Gemini 429", async () => {

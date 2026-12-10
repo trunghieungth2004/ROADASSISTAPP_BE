@@ -1,6 +1,6 @@
 services:
   radio:
-    image: roadassist-radio:local
+    image: ${RADIO_IMAGE:-roadassist-radio:local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -10,11 +10,11 @@ services:
       - ${RADIO_DNS_PRIMARY:-192.168.50.1}
       - ${RADIO_DNS_SECONDARY:-1.1.1.1}
     ports:
-      - "127.0.0.1:8090:8090"
+      - "${RADIO_BIND_ADDR:-127.0.0.1}:8090:8090"
     volumes:
-      - ./runtime:/data
-      - ./models:/models
-      - ./config:/config:ro
+      - ${RADIO_RUNTIME_DIR:-./runtime}:/data
+      - ${RADIO_MODELS_DIR:-./models}:/models
+      - ${RADIO_CONFIG_DIR:-./config}:/config:ro
     restart: unless-stopped
     stop_grace_period: 30s
     healthcheck:

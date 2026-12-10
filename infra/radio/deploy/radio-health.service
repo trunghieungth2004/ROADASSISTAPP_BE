@@ -1,0 +1,12 @@
+[Unit]
+Description=RoadAssist radio health probe
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/RADIO.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/radio
+Environment=RADIO_ALERT_WEBHOOK=
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/radio/tools/healthcheck.py --root /home/archlinux/ROADASSISTAPP_BE/infra/radio --url http://127.0.0.1:8090/health

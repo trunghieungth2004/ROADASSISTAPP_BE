@@ -5,18 +5,22 @@
       "name": "VOH3 FM 95.6 - Giao thông đô thị",
       "frequency": "FM 95.6 MHz",
       "url": "",
-      "enabled": false,
+      "enabled": true,
       "priority": 10,
-      "gate": "gate-voh3.json"
+      "gate": "gate-voh3.json",
+      "windows": "05:00-23:00",
+      "off_air": "23:00-05:00"
     },
     {
       "id": "vov91",
       "name": "VOV Giao thông TP.HCM",
       "frequency": "FM 91.0 MHz",
       "url": "https://play.vovgiaothong.vn/live/gthcm3/playlist.m3u8",
-      "enabled": false,
+      "enabled": true,
       "priority": 5,
-      "gate": "gate-vov91.json"
+      "gate": "gate-vov91.json",
+      "windows": "06:00-23:00",
+      "quiet": "02:00-06:00"
     }
   ]
 }

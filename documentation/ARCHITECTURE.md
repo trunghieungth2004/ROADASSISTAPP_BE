@@ -76,6 +76,10 @@ Express.js + TypeScript on a single `onRequest` export (`api`, region `asia-sout
 - Business logic: existence checks, consensus/TTL rules, passability scoring, Valhalla orchestration, data shaping.
 - Throw typed errors: `ValidationError` (400), `NotFoundError` (404), `ForbiddenError` (403), `ServiceError` (500, routing only).
 - No direct Firestore calls (uses repositories). Owns cache `wrap`/`del` decisions.
+- Domain helpers may live in a subfolder. Radio owns
+  `service/radio/`: `radioService`, `radioExtractService`,
+  `cloudflareExtract`, anchors, incident rules, location, text, segment
+  index, boundary, MapTiler geocoder and `data/`.
 
 ### Repositories (`functions/repository/`)
 - All Firestore access lives here. No business logic, no HTTP concerns.
@@ -84,7 +88,7 @@ Express.js + TypeScript on a single `onRequest` export (`api`, region `asia-sout
 ### Middleware (`functions/middleware/`)
 - `requireAuth`: verifies `Authorization: Bearer <idToken>` via `verifyIdToken` (401 if missing/invalid), loads the user by verified uid (404 if unknown), rejects inactive users (403), sets `req.uid` / `req.userRole`.
 - `requireRole(role)`: 401 when no authenticated role, 403 on mismatch. Admin routes use `requireRole("1")`.
-- `validate({body})`: Joi schema validation against `validation/schemas.ts`; strips unknown fields.
+- `validate({body})`: Joi schema validation against `validation/schemas/index.ts`; strips unknown fields.
 
 ### Config (`functions/config/`)
 - `firebase.ts`: Firebase Admin init (cert-based, emulator-aware via `FUNCTIONS_EMULATOR`); exports `db`, `auth`, `storage`, `Timestamp`, `FieldValue`, `Filter`.
@@ -224,6 +228,7 @@ functions/
 ├── routes/                     # Route definitions; mutating routes opt into writeLimited
 ├── controller/                 # Thin HTTP handlers
 ├── service/
+│   ├── radio/                  # extract, cloudflare, anchors, geo, data/
 │   ├── dispatch/               # board, accept, tickets/, shop/, sos, waiting, fare, push
 │   ├── provider/               # schedule, crud, search, admin, location
 │   ├── analyticsService.ts     # admin and provider dashboards
@@ -231,13 +236,11 @@ functions/
 │   └── routing/                # corridor, detour, width gate, errors
 ├── repository/                 # Data access (incl. commissionRepository, payout requests)
 ├── constants/                  # roles, status, dispatch, payments, disputes, media
-├── eslint-rules/
-│   └── no-comments.js          # enforces the no-comment policy
 ├── scripts/                    # db init, queues, push setup
 ├── test/                       # Jest harness (see TESTING.md)
 │   ├── setup/                  # unit.ts (firebase mock), integration.ts (emulator env)
 │   ├── utils/                  # stubs.ts, app.ts, seed.ts
-│   ├── unit/                   # 63 suites
+│   ├── unit/                   # 99 suites
 │   ├── integration/            # 25 suites
 │   └── reporters/
 └── utils/                      # response, geo, cache, cacheManager, sanitize, logger

@@ -18,4 +18,9 @@ export default (
     validate({body: schemas.myAnalyticsDay}),
     analyticsController.myDayDetail,
   );
+  app.get(
+    "/analytics/hotspots",
+    requireAuth,
+    analyticsController.hotspots,
+  );
 };

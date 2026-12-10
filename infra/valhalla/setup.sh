@@ -157,7 +157,6 @@ fetch_pbf() {
 }
 
 if [ "$MODE" != "dev" ]; then
-  # shellcheck source=../../scripts/lib/gcloud-auth.sh
   . "$ROOT/scripts/lib/gcloud-auth.sh"
   require_gcloud_auth "valhalla" || exit 1
 fi

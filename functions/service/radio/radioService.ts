@@ -1,10 +1,10 @@
 import {createHash} from "crypto";
-import * as flagRepository from "../repository/flagRepository";
-import {STATUS_FLAGS} from "../constants/status";
-import {haversineMeters} from "../utils/geo";
-import * as cacheManager from "../utils/cacheManager";
-import {effectiveRadiusMeters} from "./closureService";
-import {enqueueHazardPush} from "./taskQueueService";
+import * as flagRepository from "../../repository/flagRepository";
+import {STATUS_FLAGS} from "../../constants/status";
+import {haversineMeters} from "../../utils/geo";
+import * as cacheManager from "../../utils/cacheManager";
+import {effectiveRadiusMeters} from "../closureService";
+import {enqueueHazardPush} from "../taskQueueService";
 
 const NS = "flag";
 const HCMC_BOUNDS = {

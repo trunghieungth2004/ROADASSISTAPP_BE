@@ -19,7 +19,7 @@ Request-body field schemas (per-endpoint validation rules) are documented separa
 > - Success status codes: `200` (OK), `201` (created).
 > - Error status codes: `400` (validation / business-rule violation), `401` (missing or invalid token), `403` (inactive user / insufficient permissions / non-reporter unflag), `404` (not found), `409` (route impassable for the vehicle width), `500` (unexpected, e.g. Auth create failure, Valhalla outage).
 
-> **Request validation:** Every endpoint except `GET /`, `POST /users/all`, `POST /flags/all`, and `POST /flags/expire` validates its request body at the edge with a shared Joi schema (see `functions/validation/schemas.ts`). On failure the endpoint returns `400` with the canonical error envelope and an `errors` array of human-readable messages, e.g. `"targetUserId is required"`, `"tier must be one of [TIER1, TIER2, TIER3]"`. Unexpected fields are stripped. Validation covers presence, format (email/ranges/enums/booleans), and array non-emptiness; deeper business rules (existence, consensus, status legality) are enforced in the service layer.
+> **Request validation:** Every endpoint except `GET /`, `POST /users/all`, `POST /flags/all`, and `POST /flags/expire` validates its request body at the edge with a shared Joi schema (see `functions/validation/schemas/index.ts`). On failure the endpoint returns `400` with the canonical error envelope and an `errors` array of human-readable messages, e.g. `"targetUserId is required"`, `"tier must be one of [TIER1, TIER2, TIER3]"`. Unexpected fields are stripped. Validation covers presence, format (email/ranges/enums/booleans), and array non-emptiness; deeper business rules (existence, consensus, status legality) are enforced in the service layer.
 
 ---
 
@@ -389,6 +389,12 @@ Daily drill-down behind the mobile activity chart. Pass `date` (`YYYY-MM-DD`) an
 ```json
 { "date": "2026-11-18", "mode": "PROVIDER" }
 ```
+
+### `GET /analytics/hotspots` **(Auth)**
+
+Combined road hotspot report over the `flags` collection, covering radio-published flags (`source=RADIO`) and user reports. Query `days` (1–90, default 30) and `minCount` (1–50, default 1). Each flag is snapped to the nearest HCMC segment within 300 m; flags that do not snap fall back to a geohash cell. Only confirmed and locked flags are counted; suggested, expired and rejected flags are skipped. Returns `totals` (`flags`, `counted`, `hotspots`, `radio`, `user`, `blackspots`, `bottlenecks`) and `hotspots` with `segmentId`, `road`, `lat`, `lng`, `radio`, `user`, `total`, `types`, `statuses`, `confirmedAccidents`, `confirmedCongestion`, `firstSeen`, `lastSeen`, `peakHour`, `peakShare`, `blackspot`, and `bottleneck`. A blackspot requires at least two confirmed accidents; a bottleneck requires at least three confirmed congestion flags with at least half in a two-hour window.
+
+**Query:** `?days=30&minCount=3`
 
 ### `POST /providers/pending` **(Admin)**
 
@@ -1168,7 +1174,7 @@ centroid. Components with no point inside the HCMC boundary are ignored. With
 no anchors, a multi-component road is snapped to the component nearest the
 MapTiler result, within 2 km; otherwise the location is rejected.
 
-**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." } } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring.
+**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." }, "provider": "gemini" } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring. When Gemini returns a `checks` entry for a congested or hazardous candidate but omits it from `incidents`, the backend treats the result as incomplete and returns the Cloudflare fallback with `provider: "cloudflare"`, `fallbackReason: "incomplete"`, and `fallback: true` on each incident. Provider failures use `fallbackReason: "provider_error"`.
 
 ### `POST /radio/geocode` (radio pipeline only)
 

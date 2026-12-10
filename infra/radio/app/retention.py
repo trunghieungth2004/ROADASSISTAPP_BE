@@ -206,3 +206,35 @@ def prune_failed(
                 deleted += 1
                 freed += item.size
     return {"deleted": deleted, "freedBytes": freed}
+
+
+def prune_outbox(
+    directory: str,
+    *,
+    max_files: int = 500,
+    max_age_days: int = 7,
+    now: float | None = None,
+) -> dict[str, int]:
+    current = time.time() if now is None else now
+    files = _files(directory, (".json",))
+    if not files:
+        return {"deleted": 0, "freedBytes": 0}
+    cutoff = current - max(0, max_age_days) * 86400
+    deleted = 0
+    freed = 0
+    remaining: list[FileInfo] = []
+    for item in files:
+        if max_age_days > 0 and item.mtime < cutoff:
+            if _unlink(item.path):
+                deleted += 1
+                freed += item.size
+            continue
+        remaining.append(item)
+    remaining.sort(key=lambda item: (item.mtime, item.path))
+    if max_files > 0:
+        excess = len(remaining) - max_files
+        for item in remaining[:max(0, excess)]:
+            if _unlink(item.path):
+                deleted += 1
+                freed += item.size
+    return {"deleted": deleted, "freedBytes": freed}

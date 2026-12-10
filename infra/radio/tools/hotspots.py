@@ -3,6 +3,8 @@ import argparse
 import glob
 import json
 import os
+import sqlite3
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -12,6 +14,10 @@ except ImportError:
     ZoneInfo = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from app.projection import build_events
 
 EXCLUDED_TERMS = (
     "dau giay",
@@ -107,6 +113,18 @@ def local_zone(name: str):
     return timezone(timedelta(hours=7))
 
 
+def resolve_runtime(root: str) -> str:
+    configured = os.getenv("RADIO_DATA_DIR", "").strip()
+    if configured and os.path.isdir(configured):
+        return configured
+    local = os.path.join(root, "runtime")
+    if os.path.exists(os.path.join(local, "incidents.jsonl")):
+        return local
+    if os.path.isdir("/data"):
+        return "/data"
+    return local
+
+
 def load_incidents(runtime_dir: str) -> list[dict]:
     path = os.path.join(runtime_dir, "incidents.jsonl")
     rows = []
@@ -120,6 +138,81 @@ def load_incidents(runtime_dir: str) -> list[dict]:
     except OSError:
         return []
     return rows
+
+
+def ensure_projection(runtime_dir: str, force: bool = False) -> str:
+    database = os.path.join(runtime_dir, "radio.db")
+    ledger = os.path.join(runtime_dir, "incidents.jsonl")
+    if not force and os.path.exists(database):
+        if not os.path.exists(ledger):
+            return database
+        if os.path.getmtime(database) >= os.path.getmtime(ledger):
+            return database
+    import sys
+    from dataclasses import replace
+
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from app.config import load_settings
+    from app.geocode import HCMC_BOUNDS, Gazetteer, normalise
+    from app.incidents import IncidentStore, load_overrides
+    from app.projection import IncidentProjection
+
+    settings = replace(
+        load_settings(),
+        data_dir=runtime_dir,
+        transcript_dir=os.path.join(runtime_dir, "transcripts"),
+    )
+    if not os.path.exists(settings.gazetteer_path):
+        local = os.path.join(ROOT, "data", "hcmc_gazetteer.json")
+        if os.path.exists(local):
+            settings = replace(settings, gazetteer_path=local)
+    ward_names = set()
+    if os.path.exists(settings.gazetteer_path):
+        gazetteer = Gazetteer(settings.gazetteer_path, HCMC_BOUNDS)
+        ward_names = {
+            normalise(entry.name)
+            for entry in gazetteer.entries
+            if entry.kind == "ward"
+        }
+    overrides = load_overrides(
+        os.path.join(runtime_dir, "location-overrides.json"),
+    )
+    store = IncidentStore(
+        settings,
+        max_records=2000,
+        ward_names=ward_names,
+        overrides=overrides,
+    )
+    projection = IncidentProjection(runtime_dir, database)
+    projection.rebuild(
+        store.since(0, view="raw").get("incidents") or [],
+        overrides,
+    )
+    return database
+
+
+def load_projected_incidents(runtime_dir: str) -> list[dict]:
+    database = ensure_projection(runtime_dir)
+    if not os.path.exists(database):
+        return []
+    connection = sqlite3.connect(database, timeout=30)
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute(
+            "SELECT data FROM reports ORDER BY seq"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+    records = []
+    for row in rows:
+        try:
+            records.append(json.loads(row["data"]))
+        except (TypeError, json.JSONDecodeError):
+            continue
+    return records
 
 
 def load_transcripts(runtime_dir: str, since: datetime | None) -> list[dict]:
@@ -165,6 +258,13 @@ def is_excluded(record: dict) -> bool:
     return any(term in label for term in EXCLUDED_TERMS)
 
 
+def is_fallback(record: dict) -> bool:
+    value = record.get("fallback")
+    if isinstance(value, bool):
+        return value
+    return str(record.get("engine") or "") == "cloudflare"
+
+
 def peak_window(hours: list[int]) -> tuple[int, float]:
     if not hours:
         return -1, 0.0
@@ -193,17 +293,25 @@ def build(
     ).replace(hour=0, minute=0, second=0, microsecond=0)
     since_utc = since.astimezone(timezone.utc)
     source = incidents if incidents is not None else load_incidents(runtime_dir)
-    incidents = [
+    confirmed = [
         record for record in source
         if (moment(record.get("ts")) or since_utc) >= since_utc
         and not is_excluded(record)
-        and record.get("candidateState") in {"confirmed", "watch"}
+        and record.get("candidateState") == "confirmed"
     ]
+    events = build_events(confirmed)
+    by_seq = {
+        int(record.get("seq") or 0): record
+        for record in confirmed
+    }
     transcripts = load_transcripts(runtime_dir, since_utc)
     mentions = exposure_counts(transcripts)
 
     groups: dict[str, dict] = {}
-    for record in incidents:
+    for event in events:
+        record = by_seq.get(int(event.get("rootSeq") or 0))
+        if record is None:
+            continue
         label = str(record.get("matchedLabel") or "").strip()
         key = road_key(label)
         if not key:
@@ -221,16 +329,25 @@ def build(
             "types": Counter(),
             "states": Counter(),
             "precision": Counter(),
+            "engines": Counter(),
+            "fallback": 0,
             "hours": [],
             "lastSeen": None,
+            "also": set(),
         })
         group["incidents"] += 1
-        group["types"][str(record.get("type") or "?")] += 1
-        group["states"][str(record.get("candidateState") or "?")] += 1
+        group["types"][str(event.get("type") or "?")] += 1
+        group["states"][str(event.get("state") or "?")] += 1
         group["precision"][
             str(record.get("locationPrecision") or "none")
         ] += 1
-        stamp = moment(record.get("ts"))
+        group["engines"][str(record.get("engine") or "?")] += 1
+        if is_fallback(record):
+            group["fallback"] += 1
+        for other in event.get("labels") or []:
+            if other and other != label:
+                group["also"].add(other)
+        stamp = moment(event.get("lastTs") or record.get("ts"))
         if stamp is not None:
             group["hours"].append(stamp.astimezone(zone).hour)
             if (
@@ -259,10 +376,13 @@ def build(
             "confirmed": group["states"].get("confirmed", 0),
             "watch": group["states"].get("watch", 0),
             "precision": dict(group["precision"]),
+            "engines": dict(group["engines"]),
+            "fallback": group["fallback"],
             "mentions": mentions.get(group["key"], 0),
             "peakHour": hour,
             "peakShare": share,
             "lastSeen": group["lastSeen"],
+            "also": sorted(group["also"]),
             "blackspot": accidents >= BLACKSPOT_ACCIDENTS,
             "bottleneck": (
                 congestion >= BOTTLENECK_CONGESTION and
@@ -283,7 +403,8 @@ def build(
             "timezone": timezone_name,
         },
         "totals": {
-            "incidents": len(incidents),
+            "incidents": len(events),
+            "reports": len(confirmed),
             "transcripts": len(transcripts),
             "roads": len(roads),
             "segments": sum(1 for item in roads if item["segmentId"]),
@@ -291,8 +412,27 @@ def build(
             "bottlenecks": sum(1 for item in roads if item["bottleneck"]),
             "precision": dict(Counter(
                 str(record.get("locationPrecision") or "none")
-                for record in incidents
+                for record in (
+                    by_seq.get(int(event.get("rootSeq") or 0))
+                    for event in events
+                )
+                if record is not None
             )),
+            "engines": dict(Counter(
+                str(record.get("engine") or "?")
+                for record in (
+                    by_seq.get(int(event.get("rootSeq") or 0))
+                    for event in events
+                )
+                if record is not None
+            )),
+            "fallback": sum(
+                1 for record in (
+                    by_seq.get(int(event.get("rootSeq") or 0))
+                    for event in events
+                )
+                if record is not None and is_fallback(record)
+            ),
         },
         "roads": roads,
     }
@@ -307,12 +447,13 @@ def render(report: dict, limit: int) -> str:
             f"roads {report['totals']['roads']}  "
             f"segments {report['totals']['segments']}  "
             f"blackspots {report['totals']['blackspots']}  "
-            f"bottlenecks {report['totals']['bottlenecks']}"
+            f"bottlenecks {report['totals']['bottlenecks']}  "
+            f"fallback {report['totals'].get('fallback', 0)}"
         ),
         "",
         (
             f"{'road':32} {'inc':>4} {'acc':>4} {'con':>4} "
-            f"{'obs':>4} {'conf':>4} {'ment':>5} {'peak':>5} "
+            f"{'obs':>4} {'conf':>4} {'cf':>3} {'ment':>5} {'peak':>5} "
             f"{'seg':>3} {'flag':>10}"
         ),
     ]
@@ -330,6 +471,7 @@ def render(report: dict, limit: int) -> str:
             f"{item['road'][:32]:32} {item['incidents']:>4} "
             f"{item['accident']:>4} {item['congestion']:>4} "
             f"{item['obstruction']:>4} {item['confirmed']:>4} "
+            f"{item.get('fallback', 0):>3} "
             f"{item['mentions']:>5} {peak:>5} "
             f"{'Y' if item['segmentId'] else '-':>3} {flag:>10}"
         )
@@ -344,8 +486,20 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=25)
     parser.add_argument("--output", default="")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--raw", action="store_true")
     args = parser.parse_args()
-    report = build(os.path.join(args.root, "runtime"), args.days, args.timezone)
+    runtime_dir = resolve_runtime(args.root)
+    incidents = (
+        load_incidents(runtime_dir)
+        if args.raw
+        else load_projected_incidents(runtime_dir)
+    )
+    report = build(
+        runtime_dir,
+        args.days,
+        args.timezone,
+        incidents=incidents,
+    )
     if args.output:
         path = args.output
         if not os.path.isabs(path):

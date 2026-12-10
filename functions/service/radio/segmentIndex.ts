@@ -1,4 +1,4 @@
-import data from "./segment_index.json";
+import data from "./data/segment_index.json";
 
 type CompactIntersection = [number, number, number, number[]];
 type CompactSegment = [number, number, number, number, number];
@@ -6,6 +6,8 @@ type CompactSegment = [number, number, number, number, number];
 type Point = {lat: number; lng: number};
 
 const ROADS: string[] = data.roads;
+const ROAD_NAMES: string[] =
+  (data as unknown as {roadNames?: string[]}).roadNames ?? ROADS;
 const NAMES: string[] = data.names;
 const INTERSECTIONS: CompactIntersection[] =
   data.intersections as CompactIntersection[];
@@ -24,6 +26,71 @@ for (let index = 0; index < INTERSECTIONS.length; index += 1) {
     if (bucket) bucket.push(index);
   }
 }
+
+type NearestSegment = {
+  segmentId: string;
+  road: string;
+  lat: number;
+  lng: number;
+  distance: number;
+};
+
+const GRID_SIZE = 0.005;
+const SEGMENT_GRID = new Map<string, number[]>();
+
+const gridKey = (lat: number, lng: number): string =>
+  `${Math.floor(lat / GRID_SIZE)}:${Math.floor(lng / GRID_SIZE)}`;
+
+for (let road = 0; road < SEGMENTS.length; road += 1) {
+  for (let index = 0; index < SEGMENTS[road].length; index += 1) {
+    const segment = SEGMENTS[road][index];
+    const key = gridKey(segment[2], segment[3]);
+    const bucket = SEGMENT_GRID.get(key);
+    const encoded = road * 1_000_000 + index;
+    if (bucket) bucket.push(encoded);
+    else SEGMENT_GRID.set(key, [encoded]);
+  }
+}
+
+const nearestSegmentAnywhere = (
+  lat: number,
+  lng: number,
+  maxMeters: number,
+): NearestSegment | null => {
+  const cellLat = Math.floor(lat / GRID_SIZE);
+  const cellLng = Math.floor(lng / GRID_SIZE);
+  let best: NearestSegment | null = null;
+  for (let deltaLat = -1; deltaLat <= 1; deltaLat += 1) {
+    for (let deltaLng = -1; deltaLng <= 1; deltaLng += 1) {
+      const bucket = SEGMENT_GRID.get(
+        `${cellLat + deltaLat}:${cellLng + deltaLng}`,
+      );
+      if (!bucket) continue;
+      for (const encoded of bucket) {
+        const road = Math.floor(encoded / 1_000_000);
+        const index = encoded % 1_000_000;
+        const segment = SEGMENTS[road][index];
+        const distance = haversineMeters(
+          lat,
+          lng,
+          segment[2],
+          segment[3],
+        );
+        if (distance > maxMeters) continue;
+        if (!best || distance < best.distance) {
+          best = {
+            segmentId: `${ROADS[road]}#${index}`,
+            road: ROAD_NAMES[road] ?? ROADS[road],
+            lat: segment[2],
+            lng: segment[3],
+            distance,
+          };
+        }
+      }
+    }
+  }
+  return best;
+};
 
 const STRIP_PREFIXES = [
   "duong",
@@ -250,7 +317,8 @@ export {
   nearestIntersection,
   segmentBetween,
   nearestSegment,
+  nearestSegmentAnywhere,
   segmentIndexSize,
   haversineMeters,
 };
-export type {Point};
+export type {Point, NearestSegment};

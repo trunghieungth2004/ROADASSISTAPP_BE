@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=lib/gcloud-auth.sh
 . "$ROOT/scripts/lib/gcloud-auth.sh"
 ENV_FILE="$ROOT/functions/.env"
 
@@ -166,8 +165,8 @@ do_radio() {
     if [ -t 0 ]; then
       echo "[deploy] radio mode:"
       echo "  1) LL - build locally, run here or on the Pi"
-      echo "  2) LC - local build, cloud host (not implemented)"
-      echo "  3) CC - cloud build, cloud host (not implemented)"
+      echo "  2) LC - local build, cloud host"
+      echo "  3) CC - cloud build, cloud host"
       echo "  4) Skip"
       local choice
       read -rp "Radio mode [1/2/3/4, default 1]: " choice || choice=""
@@ -193,8 +192,8 @@ do_radio() {
       bash "$ROOT/infra/radio/setup.sh" -ll
       ;;
     lc|cc)
-      echo "[deploy] radio $mode is not implemented yet" >&2
-      return 1
+      echo "[deploy] radio $mode (cloud host)"
+      bash "$ROOT/infra/radio/setup.sh" "-$mode"
       ;;
     *)
       echo "[deploy] invalid RADIO_DEPLOY_MODE='$mode' (want off|ll|lc|cc)" >&2
@@ -261,7 +260,6 @@ if [ -z "$WANT" ] && [ -t 0 ]; then
     WANT=" engine push storage functions engines radio indexes seeds"
   else
     WANT=""
-    # shellcheck disable=SC2206
     toks=(${choice//,/ })
     for tok in "${toks[@]}"; do
       case "$tok" in

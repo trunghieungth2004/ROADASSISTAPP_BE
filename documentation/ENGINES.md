@@ -215,7 +215,7 @@ the node agent.
 ### Current scope
 
 - Routing: Valhalla on Cloud Run.
-- Radio: Docker Compose on the dev machine.
+- Radio: Docker Compose on the dev machine, Pi, or a GCE VM (LC/CC).
 - Future: a Pi node can host radio and Valhalla; the same agent manages both.
 
 ### Records
@@ -421,12 +421,101 @@ X-Engine-Secret: ENGINE_REGISTRY_SECRET
 - `infra/node-agent/uninstall.sh` stops the service, deregisters the node
   with its stored secret, and removes the unit, environment file and agent
   directory. `REMOVE_USER=on` also removes the service user.
-- `infra/radio/setup.sh -remove` uninstalls the agent first, then stops the
-  Compose stack and removes the radio image. Runtime, models, `.env` and
-  `config/radio.json` are kept unless `RADIO_PURGE=on`.
+- `infra/radio/setup.sh -remove` uninstalls the monitoring timers and node
+  agent, then stops the Compose stack and removes the radio image. Runtime,
+  models, `.env` and `config/radio.json` are kept unless `RADIO_PURGE=on`.
+  `-remove-cloud` deletes the cloud VM and optionally the data disk.
 - Expired `engine_logs` rows are deleted by the `sweepData` scheduled
   function, so the 30-day retention is enforced in storage as well as at
   read time.
+
+## Routing TUI and monitoring
+
+Routing monitoring is host-side and read-only by default. It probes the
+public Valhalla engine and keeps history under `infra/valhalla/runtime/`.
+
+### routetop
+
+```bash
+cd /home/archlinux/ROADASSISTAPP_BE/infra/valhalla
+./tools/routetop/run
+./tools/routetop/run --cloud
+./tools/routetop/run --once
+```
+
+The TUI shows:
+
+```text
+Valhalla status, version and tiles age
+Cloud Run revision, image and instance bounds when --cloud is used
+last smoke status, latency, distance and duration
+recent Cloud Run logs
+```
+
+Keys:
+
+```text
+r   refresh status
+s   run route smoke
+l   load recent Cloud Run logs
+q   quit
+```
+
+### Health probes
+
+`tools/routing_health.py` runs every five minutes:
+
+```text
+GET  VALHALLA_URL/status
+POST VALHALLA_URL/route    fixed HCMC smoke OD
+```
+
+It writes:
+
+```text
+runtime/routing-health/health.jsonl
+runtime/routing-health/latest.json
+```
+
+A status-only failure is `routing health failed`. A reachable engine with a
+failed smoke route is `routing health degraded`. Recovery is sent after a
+failed state. Set `ROUTING_ALERT_WEBHOOK` for transition alerts.
+
+### Audit and coverage
+
+```bash
+python3 tools/routing_audit.py --root "$PWD" --days 2 --cloud
+python3 tools/routing_coverage.py --root "$PWD" --days 2
+```
+
+`routing-audit/latest.json` reports probe availability, degraded/failed
+counts, smoke success, p50/p95/p99 latency, versions, status codes and probe
+gaps. `routing-coverage/latest.json` reports probes by hour and smoke success.
+
+### Timers
+
+```bash
+sudo tools/install_monitoring.sh --root "$PWD" --user "$USER"
+systemctl list-timers 'routing-*'
+```
+
+Installed units:
+
+```text
+routing-health.timer    every 5 minutes
+routing-audit.timer     daily 06:20
+routing-coverage.timer  daily 06:25
+```
+
+Remove them with:
+
+```bash
+sudo tools/install_monitoring.sh --uninstall
+```
+
+Cloud Run is scale-to-zero, so zero idle instances is normal. Use Cloud
+Monitoring uptime checks and alert policies for host-independent alerts,
+5xx rate, cold starts and p95 latency.
 
 ### Admin UI
 

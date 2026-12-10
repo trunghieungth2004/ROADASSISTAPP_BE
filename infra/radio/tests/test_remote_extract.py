@@ -113,11 +113,12 @@ class RemoteExtractorTests(unittest.TestCase):
                         "isTrafficIncident": False,
                         "reason": "not traffic",
                     },
+                    "fallbackReason": "incomplete",
                 }
             }
         )
         extractor = RemoteExtractor(self.settings, PointGazetteer())
-        extractor.extract(
+        result = extractor.extract(
             "Ngập nặng ở Cầu Sài Gòn",
             source={"segment": "one.mp3"},
             timing={
@@ -139,6 +140,8 @@ class RemoteExtractorTests(unittest.TestCase):
         ) as handle:
             record = json.loads(handle.readline())
         self.assertTrue(record["gemini"]["called"])
+        self.assertEqual(record["gemini"]["fallbackReason"], "incomplete")
+        self.assertEqual(result["fallbackReason"], "incomplete")
         self.assertEqual(record["gate"]["mode"], "log_only")
         self.assertEqual(
             record["segmentStart"],

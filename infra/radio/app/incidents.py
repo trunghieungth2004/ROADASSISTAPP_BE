@@ -1,5 +1,6 @@
 import glob
 import json
+import logging
 import os
 import re
 import threading
@@ -11,12 +12,15 @@ from .config import Settings
 from .geocode import HCMC_BOUNDS, haversine_meters, load_hcmc_boundary
 
 
+LOGGER = logging.getLogger("radio.incidents")
+
+
 PUBLISHABLE_TYPES = {"ACCIDENT", "FLOOD", "OBSTRUCTION", "CONGESTION"}
 DEDUPE_MS = {
     "ACCIDENT": 45 * 60 * 1000,
     "FLOOD": 6 * 60 * 60 * 1000,
     "OBSTRUCTION": 90 * 60 * 1000,
-    "CONGESTION": 20 * 60 * 1000,
+    "CONGESTION": 45 * 60 * 1000,
 }
 DEDUPE_METERS = {
     "ACCIDENT": 300,
@@ -24,7 +28,17 @@ DEDUPE_METERS = {
     "OBSTRUCTION": 300,
     "CONGESTION": 300,
 }
-CORRIDOR_METERS = 1500
+CORRIDOR_METERS = {
+    "ACCIDENT": 1500,
+    "FLOOD": 5000,
+    "OBSTRUCTION": 5000,
+    "CONGESTION": 2000,
+}
+QUOTE_SIMILARITY = 0.6
+QUOTE_CLUSTER_METERS = 3000
+CORRIDOR_SIMILARITY = 0.3
+CROSS_TYPE_TYPES = {"ACCIDENT", "OBSTRUCTION", "FLOOD"}
+HAZARD_QUOTE_MS = 5 * 60 * 1000
 WATCH_MIN_CONFIDENCE = 0.8
 WATCH_TTL_HOURS = 24
 WATCH_CLUSTER_MS = 45 * 60 * 1000
@@ -67,6 +81,14 @@ def _normalise(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
+def _quote_similarity(left: str, right: str) -> float:
+    first = set(_normalise(left).split())
+    second = set(_normalise(right).split())
+    if not first or not second:
+        return 0.0
+    return len(first & second) / min(len(first), len(second))
+
+
 def _in_hcmc(lat, lng) -> bool:
     if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
         return False
@@ -86,13 +108,87 @@ def _moment(value) -> datetime | None:
     return moment
 
 
+def load_overrides(path: str) -> dict[int, dict]:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    overrides: dict[int, dict] = {}
+    for key, value in raw.items():
+        try:
+            seq = int(key)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, dict):
+            overrides[seq] = value
+    return overrides
+
+
+def grouped(records: list[dict]) -> list[dict]:
+    return [
+        record
+        for record in records
+        if record.get("duplicateOf") is None
+        and record.get("candidateState") != "stale"
+    ]
+
+
+def summarise(records: list[dict]) -> dict:
+    states = Counter(
+        str(record.get("candidateState") or "unknown")
+        for record in records
+    )
+    return {
+        "raw": len(records),
+        "confirmed": states["confirmed"],
+        "candidates": sum(
+            1 for record in records
+            if not record.get("publishable")
+            and record.get("duplicateOf") is None
+            and record.get("candidateState") != "stale"
+        ),
+        "duplicates": sum(
+            1 for record in records
+            if record.get("duplicateOf") is not None
+        ),
+        "watch": states["watch"],
+        "watchHigh": sum(
+            1 for record in records
+            if record.get("candidateState") == "watch"
+            and record.get("watchPriority") == "high"
+        ),
+        "stale": states["stale"],
+        "supporting": states["supporting"],
+        "cleared": states["cleared"],
+        "outOfScope": states["out_of_scope"],
+        "rejected": states["rejected"],
+    }
+
+
 class IncidentStore:
-    def __init__(self, settings: Settings, max_records: int = 500):
+    def __init__(
+        self,
+        settings: Settings,
+        max_records: int = 2000,
+        ward_names: set[str] | None = None,
+        overrides: dict[int, dict] | None = None,
+    ):
         self.settings = settings
         self.path = os.path.join(settings.data_dir, "incidents.jsonl")
         self._records: deque[dict] = deque(maxlen=max(100, max_records))
         self._lock = threading.Lock()
         self._seq = 0
+        self.ward_names = ward_names or set()
+        self.overrides = overrides or {}
+        self.overrides_path = os.path.join(
+            settings.data_dir,
+            "location-overrides.json",
+        )
+        self._overrides_mtime = self._overrides_file_mtime()
+        self.on_change = None
         self.boundary = load_hcmc_boundary(
             os.path.join(
                 os.path.dirname(settings.gazetteer_path),
@@ -114,16 +210,70 @@ class IncidentStore:
                         continue
                 for row in rows[-self._records.maxlen:]:
                     self._seq = max(self._seq, int(row.get("seq", 0)))
+                    self._apply_override(row)
                     self._enrich(row)
                     self._records.append(row)
         except OSError:
             pass
         self._refresh_states()
 
+    def _apply_override(self, record: dict) -> None:
+        try:
+            seq = int(record.get("seq") or 0)
+        except (TypeError, ValueError):
+            return
+        override = self.overrides.get(seq)
+        if not override:
+            return
+        action = str(override.get("action") or "").strip().lower()
+        if not action:
+            return
+        record["overrideAction"] = action
+        record["overrideReason"] = override.get("reason")
+        if action == "relocate":
+            record["lat"] = override.get("lat")
+            record["lng"] = override.get("lng")
+            if override.get("label"):
+                record["matchedLabel"] = override["label"]
+            if override.get("kind"):
+                record["kind"] = override["kind"]
+            record["locationPrecision"] = (
+                override.get("precision") or "regeocoded"
+            )
+        elif action == "reject":
+            record["overrideReject"] = True
+        elif action == "keep" and override.get("precision"):
+            record["locationPrecision"] = override["precision"]
+
+    def _overrides_file_mtime(self) -> float | None:
+        try:
+            return os.path.getmtime(self.overrides_path)
+        except OSError:
+            return None
+
+    def reload(self) -> None:
+        with self._lock:
+            self._records.clear()
+            self._seq = 0
+            self._load()
+            if not self._records:
+                self._backfill()
+
+    def reload_overrides_if_changed(self) -> bool:
+        stamp = self._overrides_file_mtime()
+        if stamp == self._overrides_mtime:
+            return False
+        self.overrides = load_overrides(self.overrides_path)
+        self.reload()
+        self._overrides_mtime = stamp
+        return True
+
     def _label_quality(self, label: str) -> str:
         normalised = _normalise(label)
         if normalised in {"vong xoay", "vanh dai", "duong dan sinh"}:
             return "generic"
+        if normalised.startswith("xa lo "):
+            return "specific"
         if normalised == "pham van" or re.match(
             r"^(phuong|xa|hem|kiet|duong trung tam|kenh)\b",
             normalised,
@@ -148,22 +298,40 @@ class IncidentStore:
 
     def _cluster_match(self, record: dict, prior: dict) -> bool:
         incident_type = str(record.get("type") or "").upper()
-        if incident_type != str(prior.get("type") or "").upper():
+        prior_type = str(prior.get("type") or "").upper()
+        hazard = {incident_type, prior_type} <= CROSS_TYPE_TYPES
+        if incident_type != prior_type and not hazard:
             return False
         moment = _moment(record.get("ts"))
         previous = _moment(prior.get("ts"))
         if moment is None or previous is None:
             return False
         age = (moment - previous).total_seconds() * 1000
-        if age < 0 or age > DEDUPE_MS.get(incident_type, 0):
+        window = max(
+            DEDUPE_MS.get(incident_type, 0),
+            DEDUPE_MS.get(prior_type, 0),
+        )
+        if age < 0 or age > window:
             return False
+        similarity = _quote_similarity(
+            str(record.get("quote") or ""),
+            str(prior.get("quote") or ""),
+        )
         current = _normalise(str(record.get("matchedLabel") or ""))
         previous_label = _normalise(str(prior.get("matchedLabel") or ""))
         if (
+            record.get("segment") and
+            record.get("segment") == prior.get("segment") and
             current and
-            current == previous_label and
-            age <= 5 * 60 * 1000
+            previous_label and
+            current != previous_label
         ):
+            return False
+        if hazard and age <= HAZARD_QUOTE_MS and similarity >= QUOTE_SIMILARITY:
+            return True
+        segment = str(record.get("segmentId") or "")
+        prior_segment = str(prior.get("segmentId") or "")
+        if segment and segment == prior_segment:
             return True
         try:
             distance = haversine_meters(
@@ -176,14 +344,32 @@ class IncidentStore:
             return False
         if distance <= DEDUPE_METERS.get(incident_type, 0):
             return True
+        if (
+            hazard and
+            distance <= QUOTE_CLUSTER_METERS and
+            similarity >= QUOTE_SIMILARITY
+        ):
+            return True
         if not current or not previous_label:
             return False
-        if (
+        same_label = (
             current == previous_label or
             current in previous_label or
             previous_label in current
+        )
+        if (
+            incident_type == "CONGESTION" and
+            distance <= 1000 and
+            similarity >= QUOTE_SIMILARITY
         ):
-            return distance <= CORRIDOR_METERS
+            return True
+        if same_label:
+            if incident_type != prior_type and similarity < CORRIDOR_SIMILARITY:
+                return False
+            corridor = CORRIDOR_METERS.get(incident_type, CORRIDOR_METERS["ACCIDENT"])
+            if distance > corridor:
+                return False
+            return distance <= 1500 or similarity >= CORRIDOR_SIMILARITY
         return False
 
     def _supporting_match(self, record: dict, confirmed: list[dict]) -> dict | None:
@@ -220,6 +406,9 @@ class IncidentStore:
             return "cleared", "incident marked cleared"
         if record.get("outOfScope"):
             return "out_of_scope", "location outside HCMC scope"
+        if record.get("overrideReject"):
+            reason = str(record.get("overrideReason") or "").strip()
+            return "rejected", reason or "manual location review"
         if record.get("duplicateOf") is not None:
             return "duplicate", f"duplicate of #{record.get('duplicateOf')}"
         if record.get("locationQuality") == "generic":
@@ -328,17 +517,38 @@ class IncidentStore:
             else:
                 root["watchPriority"] = "normal"
 
+    def _promote_root(self, record: dict, root: dict) -> None:
+        cluster_id = (
+            root.get("clusterId") or f"incident-{root.get('seq')}"
+        )
+        seq = record.get("seq")
+        root_seq = root.get("seq")
+        record["duplicateOf"] = None
+        record["clusterId"] = cluster_id
+        root["duplicateOf"] = seq
+        root["clusterId"] = cluster_id
+        for prior in self._records:
+            if prior is root:
+                continue
+            if prior.get("duplicateOf") == root_seq:
+                prior["duplicateOf"] = seq
+                prior["clusterId"] = cluster_id
+
     def _enrich(self, record: dict) -> dict:
         incident_type = str(record.get("type") or "").upper()
+        label = str(record.get("matchedLabel") or "")
+        if not str(record.get("kind") or "").strip():
+            if _normalise(label) in self.ward_names:
+                record["kind"] = "ward"
         confidence = record.get("confidence")
         try:
             confidence_value = float(confidence)
         except (TypeError, ValueError):
             confidence_value = 0.0
         out_of_scope = self._out_of_scope(record)
-        quality = self._label_quality(
-            str(record.get("matchedLabel") or ""),
-        )
+        quality = self._label_quality(label)
+        if str(record.get("kind") or "").lower() == "ward":
+            quality = "generic"
         publishable = (
             incident_type in PUBLISHABLE_TYPES
             and confidence_value >= self.settings.min_confidence
@@ -346,6 +556,7 @@ class IncidentStore:
             and not out_of_scope
             and quality != "generic"
             and not bool(record.get("cleared"))
+            and not bool(record.get("overrideReject"))
         )
         record["publishable"] = publishable
         record["confidenceBand"] = (
@@ -356,6 +567,13 @@ class IncidentStore:
         record["duplicateOf"] = None
         record["clusterId"] = f"incident-{record.get('seq')}"
         for prior in reversed(self._records):
+            if (
+                record.get("segment") and
+                record.get("segment") == prior.get("segment") and
+                _normalise(str(record.get("matchedLabel") or "")) !=
+                _normalise(str(prior.get("matchedLabel") or ""))
+            ):
+                break
             if not self._cluster_match(record, prior):
                 continue
             record["duplicateOf"] = (
@@ -365,6 +583,21 @@ class IncidentStore:
                 prior.get("clusterId") or f"incident-{prior.get('seq')}"
             )
             break
+        if publishable and record.get("duplicateOf") is not None:
+            root = next(
+                (
+                    prior
+                    for prior in self._records
+                    if prior.get("seq") == record.get("duplicateOf")
+                ),
+                None,
+            )
+            if (
+                root is not None
+                and not root.get("publishable")
+                and not root.get("cleared")
+            ):
+                self._promote_root(record, root)
         state, reason = self._state_for(record)
         record["candidateState"] = state
         record["candidateReason"] = reason
@@ -420,9 +653,12 @@ class IncidentStore:
                             "station": row.get("station"),
                             "frequency": row.get("frequency"),
                             "segment": row.get("segment"),
+                            "batchId": row.get("segment") or
+                            row.get("segmentStart"),
                             "type": incident.get("type"),
                             "severity": incident.get("severity"),
                             "matchedLabel": incident.get("matchedLabel"),
+                            "kind": incident.get("kind"),
                             "lat": incident.get("lat"),
                             "lng": incident.get("lng"),
                             "segmentId": incident.get("segmentId"),
@@ -430,6 +666,11 @@ class IncidentStore:
                                 "locationPrecision"
                             ),
                             "confidence": incident.get("confidence"),
+                            "providerConfidence": incident.get(
+                                "providerConfidence"
+                            ),
+                            "fallback": bool(incident.get("fallback")),
+                            "fallbackReason": gemini.get("fallbackReason"),
                             "cleared": bool(incident.get("cleared")),
                             "quote": incident.get("quote"),
                             "transcript": str(row.get("text") or "")[:2000],
@@ -437,6 +678,7 @@ class IncidentStore:
                             "engine": "gemini",
                             "repeat": False,
                         }
+                        self._apply_override(record)
                         self._enrich(record)
                         self._records.append(record)
                         try:
@@ -495,14 +737,21 @@ class IncidentStore:
                     "station": source.get("station"),
                     "frequency": source.get("frequency"),
                     "segment": segment,
+                    "batchId": segment,
                     "type": incident.get("type"),
                     "severity": incident.get("severity"),
                     "matchedLabel": incident.get("matchedLabel"),
+                    "kind": incident.get("kind"),
                     "lat": incident.get("lat"),
                     "lng": incident.get("lng"),
                     "segmentId": incident.get("segmentId"),
                     "locationPrecision": incident.get("locationPrecision"),
                     "confidence": incident.get("confidence"),
+                    "providerConfidence": incident.get(
+                        "providerConfidence"
+                    ),
+                    "fallback": bool(incident.get("fallback")),
+                    "fallbackReason": extraction.get("fallbackReason"),
                     "cleared": bool(incident.get("cleared")),
                     "quote": incident.get("quote"),
                     "transcript": transcript[:2000],
@@ -510,6 +759,7 @@ class IncidentStore:
                     "engine": extraction.get("engine"),
                     "repeat": bool(extraction.get("repeat")),
                 }
+                self._apply_override(record)
                 self._enrich(record)
                 self._records.append(record)
                 try:
@@ -518,6 +768,11 @@ class IncidentStore:
                     pass
                 written.append(record)
             self._refresh_states()
+        if written and callable(self.on_change):
+            try:
+                self.on_change(self)
+            except Exception:
+                LOGGER.warning("projection update failed", exc_info=True)
         return written
 
     def latest_seq(self) -> int:
@@ -536,47 +791,14 @@ class IncidentStore:
                 for record in self._records
                 if source is None or record.get("source") == source
             ]
-            states = Counter(
-                str(record.get("candidateState") or "unknown")
-                for record in source_records
-            )
-            summary = {
-                "raw": len(source_records),
-                "confirmed": states["confirmed"],
-                "candidates": sum(
-                    1 for record in source_records
-                    if not record.get("publishable")
-                    and record.get("duplicateOf") is None
-                    and record.get("candidateState") != "stale"
-                ),
-                "duplicates": sum(
-                    1 for record in source_records
-                    if record.get("duplicateOf") is not None
-                ),
-                "watch": states["watch"],
-                "watchHigh": sum(
-                    1 for record in source_records
-                    if record.get("candidateState") == "watch"
-                    and record.get("watchPriority") == "high"
-                ),
-                "stale": states["stale"],
-                "supporting": states["supporting"],
-                "cleared": states["cleared"],
-                "outOfScope": states["out_of_scope"],
-                "rejected": states["rejected"],
-            }
+            summary = summarise(source_records)
             records = [
                 record
                 for record in source_records
                 if int(record.get("seq", 0)) > after
             ]
             if view != "raw":
-                records = [
-                    record
-                    for record in records
-                    if record.get("duplicateOf") is None
-                    and record.get("candidateState") != "stale"
-                ]
+                records = grouped(records)
             return {
                 "seq": self._seq,
                 "incidents": records,

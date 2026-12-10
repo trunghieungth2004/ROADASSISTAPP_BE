@@ -640,7 +640,7 @@ PYTHON_BIN=.venv-gazetteer/bin/python bash scripts/build_geo.sh
 
 The individual steps are `build_gazetteer.py`, `build_segments.py` and
 `compact_segments.py`; the segment step writes `data/hcmc_segments.json` and
-the compact step writes `functions/service/segment_index.json`.
+the compact step writes `functions/service/radio/data/segment_index.json`.
 
 The builder treats an OSM node shared by two or more named roads as an
 intersection, adds named `motorway_junction` and `junction` nodes, and splits
@@ -648,7 +648,7 @@ each road at those nodes into segments. The current build has about 44,800
 intersections, 19,200 roads and 88,900 segments.
 
 The full artifact (`data/hcmc_segments.json`) keeps dense segment geometry
-for analytics. The compact artifact (`functions/service/segment_index.json`)
+for analytics. The compact artifact (`functions/service/radio/data/segment_index.json`)
 is the backend lookup table: road keys, intersection coordinates and road
 indices, plus segment endpoints, midpoints and lengths. It is about 5 MB.
 
@@ -664,8 +664,14 @@ The backend resolver uses the index before the polyline heuristics:
 
 The Gemini prompt asks for both `fromText` and `toText` on range phrases
 such as `từ A đến B`, `từ A hướng về B` and `giữa A và B`, and for
-`landmarkText` when only one crossing is named. A landmark is only used as
-a crossing anchor when it is a known road or junction in the segment index.
+`landmarkText` when only one crossing is named. It also returns a `checks`
+array covering every named candidate. When a checked `CONGESTION` or `HAZARD`
+candidate is missing from `incidents`, the backend treats the Gemini result as
+incomplete and runs the Cloudflare fallback, which now returns one incident
+per congested location. A landmark is only used as a crossing anchor when it
+is a known road or junction in the segment index. An incident is rejected when
+neither its label nor any candidate alias appears in the transcript, so a
+label the model invented cannot confirm.
 
 If the model still omits every anchor, the resolver can derive up to two
 candidates from the transcript sentence around the quote. A derived anchor
@@ -689,7 +695,11 @@ python3 tools/hotspots.py --days 30 --output runtime/analytics/hotspots.json
 ```
 
 For each road it reports incident count, type split, confirmed/watch counts,
-transcript mentions, the busiest local hour window and its share. A road is
+transcript mentions, the busiest local hour window and its share. Confirmed
+rows from one extraction are first grouped into events when they share a batch
+and are within 300 m with the same type, so a multi-location report counts
+once for the event while its additional labels remain visible under `also`.
+The report also carries `reports` separately from event `incidents`. A road is
 flagged `BLACKSPOT` when it has at least two accidents and `BOTTLENECK` when
 it has at least three congestion incidents with at least half of them in a
 two-hour window.
@@ -891,6 +901,10 @@ The starter defaults to `RADIO_DRY_RUN=true` and
 - `api_not_configured`
 - `api`
 - `api_error`
+- `api_rejected`
+- `queue_api`
+- `queue_api_error`
+- `queue_api_rejected`
 
 To publish through the backend:
 
@@ -899,6 +913,11 @@ RADIO_DRY_RUN=false
 RADIO_PUBLISH_ENABLED=true
 ```
 
+Network, 429 and 5xx failures are persisted in the SQLite `publish_queue` and
+retried with exponential backoff up to 12 attempts, respecting
+`RADIO_MAX_PUBLISH_PER_HOUR`. Other 4xx responses are permanent failures.
+`GET /health` exposes the queue counters.
+
 Set `apiUrl` and `apiSecret` in `config/radio.json`. The endpoint is:
 
 ```text
@@ -906,7 +925,7 @@ POST /radio/publish
 X-Radio-Secret: <RADIO_INGEST_SECRET>
 ```
 
-The backend handling in `functions/service/radioService.ts`:
+The backend handling in `functions/service/radio/radioService.ts`:
 
 - validates the three hazard types, HCMC bounds and confidence;
 - creates a status `2` flag with `source: "RADIO"`, `sourceDetail`,
@@ -975,7 +994,9 @@ The publish endpoint and flag source fields are in place. Remaining work:
   still pending.
 - Gemini extraction is optional; the default local rules remain conservative
   and may choose one nearby candidate when a report names several places.
-- No Cloud Build, Artifact Registry or deployment scripts for LC/CC yet.
+- LC/CC deployment scripts, Artifact Registry image builds and the GCE VM
+  persistent-disk path are in place; see
+  [DEPLOY.md](./DEPLOY.md#radio-cloud-provisioning).
 - Radio stream permission and terms still need to be confirmed.
 - Model licences: PhoWhisper is BSD-3-Clause per its model card; Whisper is
   MIT; faster-whisper and CTranslate2 are MIT; OSM data requires ODbL
@@ -989,7 +1010,7 @@ The publish endpoint and flag source fields are in place. Remaining work:
 3. Label 100–200 clips and tune the keyword gate and confidence threshold.
 4. Add jingle fingerprinting or a small traffic/non-traffic audio classifier
    to cut ASR load.
-5. Add LC/CC build and deploy scripts after LL is stable.
+5. Validate LC/CC on the cloud VM with the same health, capture and audit checks.
 6. Add the backend Gemini extraction proxy and the admin radio monitor.
 
 ## Testing

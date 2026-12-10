@@ -1,0 +1,10 @@
+[Unit]
+Description=RoadAssist routing daily coverage
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/ENGINES.md
+
+[Service]
+TimeoutStartSec=120
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/valhalla
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/valhalla/tools/routing_coverage.py --root /home/archlinux/ROADASSISTAPP_BE/infra/valhalla --days 2 --output runtime/routing-coverage/latest.json

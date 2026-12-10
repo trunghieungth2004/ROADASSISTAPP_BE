@@ -1,4 +1,4 @@
-import boundary from "./hcmc_boundary.json";
+import boundary from "./data/hcmc_boundary.json";
 
 const POLYGONS: number[][][] = boundary.polygons;
 

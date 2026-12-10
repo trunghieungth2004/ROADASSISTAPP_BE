@@ -6,6 +6,7 @@ from app.jobs import JobQueue
 from app.retention import (
     directory_stats,
     prune_failed,
+    prune_outbox,
     prune_recent,
     prune_segments,
 )
@@ -194,6 +195,37 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(queue.active_paths(), {first, second})
         queue.complete(int(claimed["id"]))
         self.assertEqual(queue.active_paths(), {second})
+
+
+    def test_prunes_outbox_by_age_and_file_cap(self):
+        for name, age in (
+            ("old.json", 8 * 86400),
+            ("new1.json", 3600),
+            ("new2.json", 1800),
+            ("new3.json", 600),
+        ):
+            write_file(self.directory.name, name, 10, age)
+        age_result = prune_outbox(
+            self.directory.name,
+            max_files=0,
+            max_age_days=7,
+            now=NOW,
+        )
+        self.assertEqual(age_result["deleted"], 1)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.directory.name, "old.json"))
+        )
+        cap_result = prune_outbox(
+            self.directory.name,
+            max_files=2,
+            max_age_days=0,
+            now=NOW,
+        )
+        self.assertEqual(cap_result["deleted"], 1)
+        self.assertEqual(
+            sorted(os.listdir(self.directory.name)),
+            ["new2.json", "new3.json"],
+        )
 
 
 if __name__ == "__main__":
