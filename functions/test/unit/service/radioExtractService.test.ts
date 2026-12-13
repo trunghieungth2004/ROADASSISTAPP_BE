@@ -55,6 +55,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   process.env.GEMINI_API_KEY = "test-key";
   process.env.GEMINI_MODEL = "gemini-2.5-flash";
+  process.env.RADIO_GEOCODE_POLICY = "enforce";
   global.fetch = jest.fn();
   jest.mocked(mapTilerGeocoder.geocodeLocation).mockResolvedValue({
     lat: 10.7997,
@@ -752,6 +753,476 @@ describe("radioExtractService.extractRadio", () => {
       candidates: ambiguousCandidates,
     });
     expect(result.incidents).toEqual([]);
+  });
+
+  it("uses legacy behavior when the policy is unset", async () => {
+    delete process.env.RADIO_GEOCODE_POLICY;
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.83,
+      lng: 106.66,
+      kind: "road",
+      points: [[10.80, 106.65], [10.85, 106.70]],
+      components: [
+        [[10.80, 106.65], [10.805, 106.655]],
+        [[10.85, 106.70], [10.855, 106.705]],
+      ],
+      ambiguous: true,
+      componentCount: 2,
+      componentSpanMeters: 7000,
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        locationText: "Quang Trung",
+        evidenceQuote: "kẹt xe trên Quang Trung",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung.",
+      candidates,
+    });
+    expect(result.incidents).toHaveLength(1);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
+  });
+
+  it("logs ambiguous no-anchor in components policy without rejecting", async () => {
+    process.env.RADIO_GEOCODE_POLICY = "components";
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.83,
+      lng: 106.66,
+      kind: "road",
+      points: [[10.83, 106.66], [10.835, 106.665]],
+      components: [[[10.83, 106.66], [10.835, 106.665]]],
+      ambiguous: true,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        locationText: "Quang Trung",
+        evidenceQuote: "kẹt xe trên Quang Trung",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung.",
+      candidates,
+    });
+    expect(result.incidents).toHaveLength(1);
+    const rows = info.mock.calls.map((call) => {
+      try {
+        return JSON.parse(String(call[0]));
+      } catch {
+        return null;
+      }
+    });
+    expect(rows.some((row) =>
+      row?.event === "geocode_shadow" &&
+      row?.reason === "ambiguous_no_anchor",
+    )).toBe(true);
+  });
+
+  it("logs a long anchor in components policy and still resolves", async () => {
+    process.env.RADIO_GEOCODE_POLICY = "components";
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.80,
+      lng: 106.70,
+      kind: "road",
+      points: [[10.80, 106.70], [10.805, 106.705]],
+      components: [[[10.80, 106.70], [10.805, 106.705]]],
+      ambiguous: true,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }, {
+      name: "Cầu Sài Gòn",
+      aliases: ["cau sai gon"],
+      lat: 10.85,
+      lng: 106.75,
+      kind: "bridge",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        fromText: "Cầu Sài Gòn",
+        locationText: "Quang Trung, Cầu Sài Gòn",
+        evidenceQuote: "kẹt xe trên Quang Trung gần Cầu Sài Gòn",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung gần Cầu Sài Gòn.",
+      candidates,
+    });
+    expect(result.incidents).toHaveLength(1);
+    const rows = info.mock.calls.map((call) => {
+      try {
+        return JSON.parse(String(call[0]));
+      } catch {
+        return null;
+      }
+    });
+    expect(rows.some((row) =>
+      row?.event === "geocode_shadow" &&
+      row?.reason === "anchor_distance",
+    )).toBe(true);
+  });
+
+  it("rejects an ambiguous road with an anchor beyond five kilometers", async () => {
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.80,
+      lng: 106.70,
+      kind: "road",
+      points: [[10.80, 106.70], [10.805, 106.705]],
+      components: [[[10.80, 106.70], [10.805, 106.705]]],
+      ambiguous: true,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }, {
+      name: "Cầu Sài Gòn",
+      aliases: ["cau sai gon"],
+      lat: 10.85,
+      lng: 106.75,
+      kind: "bridge",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        fromText: "Cầu Sài Gòn",
+        locationText: "Quang Trung, Cầu Sài Gòn",
+        evidenceQuote: "kẹt xe trên Quang Trung gần Cầu Sài Gòn",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung gần Cầu Sài Gòn.",
+      candidates,
+    });
+    expect(result.incidents).toEqual([]);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
+  });
+
+  it("rejects an ambiguous multi-component road without anchors", async () => {
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.83,
+      lng: 106.66,
+      kind: "road",
+      points: [
+        [10.83, 106.66],
+        [10.85, 106.70],
+      ],
+      components: [
+        [[10.83, 106.66], [10.835, 106.665]],
+        [[10.85, 106.70], [10.855, 106.705]],
+      ],
+      ambiguous: true,
+      componentCount: 2,
+      componentSpanMeters: 5000,
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        locationText: "Quang Trung",
+        evidenceQuote: "kẹt xe trên Quang Trung",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung.",
+      candidates,
+    });
+    expect(result.incidents).toEqual([]);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
+  });
+
+  it("uses a strong anchor for an ambiguous road", async () => {
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.83,
+      lng: 106.66,
+      kind: "road",
+      points: [
+        [10.83, 106.66],
+        [10.85, 106.70],
+      ],
+      components: [
+        [[10.83, 106.66], [10.835, 106.665]],
+        [[10.85, 106.70], [10.855, 106.705]],
+      ],
+      ambiguous: true,
+      componentCount: 2,
+      componentSpanMeters: 5000,
+    }, {
+      name: "Ngã tư Bảy Hiền",
+      aliases: ["nga tu bay hien", "bay hien"],
+      lat: 10.831,
+      lng: 106.661,
+      kind: "junction",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        fromText: "Ngã tư Bảy Hiền",
+        locationText: "Quang Trung, Ngã tư Bảy Hiền",
+        evidenceQuote: "kẹt xe trên Quang Trung gần Ngã tư Bảy Hiền",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung gần Ngã tư Bảy Hiền.",
+      candidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Quang Trung",
+    }));
+    expect(result.incidents[0].lat).toBeLessThan(10.84);
+  });
+
+  it("rejects an ambiguous road with only a ward anchor", async () => {
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.83,
+      lng: 106.66,
+      kind: "road",
+      points: [
+        [10.83, 106.66],
+        [10.85, 106.70],
+      ],
+      components: [
+        [[10.83, 106.66], [10.835, 106.665]],
+        [[10.85, 106.70], [10.855, 106.705]],
+      ],
+      ambiguous: true,
+      componentCount: 2,
+      componentSpanMeters: 5000,
+    }, {
+      name: "Phường Bến Thành",
+      aliases: ["phuong ben thanh", "ben thanh"],
+      lat: 10.831,
+      lng: 106.661,
+      kind: "ward",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        fromText: "Phường Bến Thành",
+        locationText: "Quang Trung, Phường Bến Thành",
+        evidenceQuote: "kẹt xe trên Quang Trung khu vực Phường Bến Thành",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung khu vực Phường Bến Thành.",
+      candidates,
+    });
+    expect(result.incidents).toEqual([]);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
+  });
+
+  it("rejects a generic road without a strong anchor", async () => {
+    const candidates = [{
+      name: "Đường số 1",
+      aliases: ["duong so 1"],
+      lat: 10.80,
+      lng: 106.70,
+      kind: "road",
+      points: [[10.80, 106.70], [10.805, 106.705]],
+      components: [[[10.80, 106.70], [10.805, 106.705]]],
+      ambiguous: true,
+      generic: true,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Đường số 1",
+        locationText: "Đường số 1",
+        evidenceQuote: "kẹt xe trên Đường số 1",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Đường số 1.",
+      candidates,
+    });
+    expect(result.incidents).toEqual([]);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
+  });
+
+  it("rejects a generic road with only a landmark anchor", async () => {
+    const candidates = [{
+      name: "Đường số 1",
+      aliases: ["duong so 1"],
+      lat: 10.80,
+      lng: 106.70,
+      kind: "road",
+      points: [[10.80, 106.70], [10.805, 106.705]],
+      components: [[[10.80, 106.70], [10.805, 106.705]]],
+      ambiguous: true,
+      generic: true,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }, {
+      name: "Chợ Bến Thành",
+      aliases: ["cho ben thanh"],
+      lat: 10.801,
+      lng: 106.701,
+      kind: "landmark",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Đường số 1",
+        landmarkText: "Chợ Bến Thành",
+        locationText: "Đường số 1, Chợ Bến Thành",
+        evidenceQuote: "kẹt xe trên Đường số 1 gần Chợ Bến Thành",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Đường số 1 gần Chợ Bến Thành.",
+      candidates,
+    });
+    expect(result.incidents).toEqual([]);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
+  });
+
+  it("uses a strong road anchor for a generic road", async () => {
+    const candidates = [{
+      name: "Đường số 1",
+      aliases: ["duong so 1"],
+      lat: 10.80,
+      lng: 106.70,
+      kind: "road",
+      points: [[10.80, 106.70], [10.805, 106.705]],
+      components: [[[10.80, 106.70], [10.805, 106.705]]],
+      ambiguous: true,
+      generic: true,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }, {
+      name: "Cầu Sài Gòn",
+      aliases: ["cau sai gon"],
+      lat: 10.801,
+      lng: 106.701,
+      kind: "bridge",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Đường số 1",
+        fromText: "Cầu Sài Gòn",
+        locationText: "Đường số 1, Cầu Sài Gòn",
+        evidenceQuote: "kẹt xe trên Đường số 1 gần Cầu Sài Gòn",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Đường số 1 gần Cầu Sài Gòn.",
+      candidates,
+    });
+    expect(result.incidents[0]).toEqual(expect.objectContaining({
+      matchedLabel: "Đường số 1",
+    }));
+  });
+
+  it("rejects an ambiguous road whose anchor is too far away", async () => {
+    const candidates = [{
+      name: "Quang Trung",
+      aliases: ["quang trung"],
+      lat: 10.83,
+      lng: 106.66,
+      kind: "road",
+      points: [
+        [10.83, 106.66],
+        [10.85, 106.70],
+      ],
+      components: [
+        [[10.83, 106.66], [10.835, 106.665]],
+        [[10.85, 106.70], [10.855, 106.705]],
+      ],
+      ambiguous: true,
+      componentCount: 2,
+      componentSpanMeters: 5000,
+    }, {
+      name: "Cầu Sài Gòn",
+      aliases: ["cau sai gon"],
+      lat: 10.95,
+      lng: 106.85,
+      kind: "bridge",
+    }];
+    jest.mocked(global.fetch).mockResolvedValue(geminiResponse([
+      {
+        type: "CONGESTION",
+        severity: "MEDIUM",
+        roadText: "Quang Trung",
+        fromText: "Cầu Sài Gòn",
+        locationText: "Quang Trung, Cầu Sài Gòn",
+        evidenceQuote: "kẹt xe trên Quang Trung hướng về Cầu Sài Gòn",
+        confidence: 0.9,
+        cleared: false,
+      },
+    ]) as never);
+    const result = await extractRadio({
+      source,
+      transcript: "Kẹt xe trên Quang Trung hướng về Cầu Sài Gòn.",
+      candidates,
+    });
+    expect(result.incidents).toEqual([]);
+    expect(mapTilerGeocoder.geocodeLocation).not.toHaveBeenCalled();
   });
 
   it("uses an anchor point when the road has no segment points", async () => {

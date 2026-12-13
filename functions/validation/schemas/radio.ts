@@ -26,6 +26,24 @@ export const radioSchemas = {
             )
             .max(100)
             .optional(),
+          components: Joi.array()
+            .items(
+              Joi.array()
+                .items(
+                  Joi.array()
+                    .items(Joi.number())
+                    .length(2),
+                )
+                .max(100),
+            )
+            .max(60)
+            .optional(),
+          ambiguous: Joi.boolean().optional(),
+          generic: Joi.boolean().optional(),
+          inHcmc: Joi.boolean().optional(),
+          manual: Joi.boolean().optional(),
+          componentCount: Joi.number().integer().min(0).max(1000).optional(),
+          componentSpanMeters: Joi.number().min(0).max(200000).optional(),
         }),
       )
       .max(50)

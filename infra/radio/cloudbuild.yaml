@@ -3,6 +3,8 @@ steps:
     args:
       - build
       - --platform=linux/amd64
+      - --build-arg
+      - INSTALL_TORCH=0
       - -t
       - ${_IMAGE}
       - .

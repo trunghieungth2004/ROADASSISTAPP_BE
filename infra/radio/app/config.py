@@ -101,6 +101,8 @@ class Settings:
     system_reporter_uid: str
     min_confidence: float
     max_publish_per_hour: int
+    publish_max_age_seconds: int
+    job_claim_grace_seconds: int
     ttl_minutes: dict[str, int]
     radius_meters: dict[str, int]
     port: int
@@ -262,6 +264,14 @@ def load_settings() -> Settings:
         ).strip(),
         min_confidence=_float("RADIO_MIN_CONFIDENCE", 0.9),
         max_publish_per_hour=_int("RADIO_MAX_PUBLISH_PER_HOUR", 10),
+        publish_max_age_seconds=_int(
+            "RADIO_PUBLISH_MAX_AGE_SECONDS",
+            1200,
+        ),
+        job_claim_grace_seconds=_int(
+            "RADIO_JOB_CLAIM_GRACE_SECONDS",
+            8,
+        ),
         ttl_minutes={
             "ACCIDENT": _int("RADIO_TTL_ACCIDENT_MINUTES", 60),
             "FLOOD": _int("RADIO_TTL_FLOOD_MINUTES", 360),

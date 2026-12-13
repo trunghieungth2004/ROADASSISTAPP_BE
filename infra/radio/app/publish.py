@@ -1,10 +1,12 @@
 import json
 import os
+import re
 import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -59,6 +61,45 @@ class Publisher:
             and configured
             and not paused
         )
+
+    def _heard_at(self, source: dict[str, Any]) -> datetime | None:
+        value = source.get("heardAt")
+        if isinstance(value, str) and value:
+            try:
+                heard = datetime.fromisoformat(value)
+            except ValueError:
+                heard = None
+            if heard is not None:
+                if heard.tzinfo is None:
+                    heard = heard.replace(tzinfo=timezone.utc)
+                return heard.astimezone(timezone.utc)
+        segment = str(source.get("segment") or "")
+        match = re.match(r"segment-(\d{8})-(\d{6})", segment)
+        if not match:
+            return None
+        try:
+            heard = datetime.strptime(
+                f"{match.group(1)}{match.group(2)}",
+                "%Y%m%d%H%M%S",
+            )
+        except ValueError:
+            return None
+        try:
+            zone = ZoneInfo(self.settings.timezone)
+        except Exception:
+            zone = timezone.utc
+        return heard.replace(tzinfo=zone).astimezone(timezone.utc)
+
+    def _stale(self, source: dict[str, Any]) -> bool:
+        max_age = int(
+            getattr(self.settings, "publish_max_age_seconds", 0) or 0
+        )
+        if max_age <= 0:
+            return False
+        heard = self._heard_at(source)
+        if heard is None:
+            return False
+        return (datetime.now(timezone.utc) - heard).total_seconds() > max_age
 
     def _allow_send(self) -> bool:
         limit = self.settings.max_publish_per_hour
@@ -159,6 +200,24 @@ class Publisher:
             and not paused
         )
         repeat = extraction.get("repeat") is True
+        if live and self._stale(source):
+            for incident in incidents:
+                self._write_outbox(
+                    {
+                        "decision": "stale",
+                        "incident": incident,
+                        "source": source,
+                        "transcript": extraction.get("text", ""),
+                        "engine": extraction.get("engine", ""),
+                        "createdAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+            return {
+                "published": 0,
+                "queued": 0,
+                "cleared": 0,
+                "stale": len(incidents),
+            }
         if repeat and not live:
             return {
                 "published": 0,
@@ -269,6 +328,17 @@ class Publisher:
             }
             try:
                 incident = json.loads(item["incident"])
+                if self._stale(source):
+                    self.queue.complete(int(item["id"]))
+                    self._write_outbox(
+                        {
+                            "decision": "stale_queue",
+                            "incident": incident,
+                            "source": source,
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                    continue
                 result = self._publish_remote(
                     [incident],
                     str(item.get("transcript") or ""),

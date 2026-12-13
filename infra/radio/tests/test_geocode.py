@@ -1,7 +1,12 @@
+import json
+import os
+import tempfile
 import unittest
 
 from app.geocode import (
+    Gazetteer,
     GazetteerEntry,
+    HCMC_BOUNDS,
     base_name,
     merge_prefix_entries,
     split_components,
@@ -92,6 +97,82 @@ class PrefixMergeTests(unittest.TestCase):
         merged = merge_prefix_entries([first, second])
         self.assertEqual(len(merged), 1)
         self.assertEqual(len(merged[0].components), 2)
+        self.assertTrue(merged[0].ambiguous)
+
+    def test_prefix_merge_preserves_generic_and_ambiguous(self):
+        first = GazetteerEntry(
+            name="Đường số 1",
+            aliases=("duong so 1",),
+            lat=10.70,
+            lng=106.60,
+            kind="road",
+            ambiguous=True,
+            generic=True,
+        )
+        second = GazetteerEntry(
+            name="Đường Số 1",
+            aliases=("duong so 1",),
+            lat=10.71,
+            lng=106.61,
+            kind="road",
+            ambiguous=True,
+            generic=True,
+        )
+        merged = merge_prefix_entries([first, second])
+        self.assertTrue(merged[0].ambiguous)
+        self.assertTrue(merged[0].generic)
+
+
+class GazetteerLoadTests(unittest.TestCase):
+    def test_loads_ambiguity_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "gazetteer.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump([
+                    {
+                        "name": "Đường số 1",
+                        "aliases": ["duong so 1"],
+                        "lat": 10.70,
+                        "lng": 106.60,
+                        "kind": "road",
+                        "points": [[10.70, 106.60], [10.90, 106.90]],
+                        "components": [
+                            [[10.70, 106.60]],
+                            [[10.90, 106.90]],
+                        ],
+                        "ambiguous": True,
+                        "generic": True,
+                        "inHcmc": True,
+                        "manual": False,
+                    },
+                ], handle)
+            gazetteer = Gazetteer(path, HCMC_BOUNDS)
+            entry = gazetteer.entries[0]
+            self.assertTrue(entry.ambiguous)
+            self.assertTrue(entry.generic)
+            self.assertTrue(entry.in_hcmc)
+            self.assertFalse(entry.manual)
+
+    def test_derives_ambiguity_for_legacy_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "gazetteer.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump([
+                    {
+                        "name": "Đường tách rời",
+                        "aliases": ["duong tach roi"],
+                        "lat": 10.70,
+                        "lng": 106.60,
+                        "kind": "road",
+                        "points": [[10.70, 106.60], [10.90, 106.90]],
+                        "components": [
+                            [[10.70, 106.60]],
+                            [[10.90, 106.90]],
+                        ],
+                    },
+                ], handle)
+            gazetteer = Gazetteer(path, HCMC_BOUNDS)
+            self.assertTrue(gazetteer.entries[0].ambiguous)
 
 
 if __name__ == "__main__":

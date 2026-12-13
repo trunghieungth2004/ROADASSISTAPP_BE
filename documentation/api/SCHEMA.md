@@ -276,7 +276,7 @@ The backend applies the HCMC bounds, confidence, dedupe, rate-limit, flag creati
 | `stops` | array of {lat, lng} (max 10) | opt |
 | `width` | number (meters) | opt (default bucket MEDIUM) |
 
-Responds `{cached, routes}` — up to 5 options stop-less (`routes[0]` primary), exactly 1 with `stops`; per-option `{distanceMeters, durationSeconds, geometry, source, via?, hazards?, warnings?}`. Full shapes in [API.md](./API.md#routing).
+Responds `{cached, routes}` — up to 5 options stop-less (`routes[0]` primary), exactly 1 with `stops`; per-option `{distanceMeters, durationSeconds, geometry, source, via?, hazards?, warnings?}`. Full shapes in [API.md](./API.md#post-routes-auth-rider-license).
 
 ---
 
@@ -689,7 +689,7 @@ flows:
 
 ## Payments
 
-Full lifecycle in [`PAYMENTS.md`](./PAYMENTS.md). Charges are created
+Full lifecycle in [`PAYMENTS.md`](../domains/PAYMENTS.md). Charges are created
 `PENDING`, SePay IPNs move them to `HELD`, the operator confirms cash to
 `CONFIRMED`, and refunds settle to `REFUNDED`/`PARTIAL`. Commission splits
 come from `platform_config/global`.
@@ -910,7 +910,7 @@ reporting through the payment refund snapshot.
 
 ## Disputes
 
-Model in [`DISPUTES.md`](./DISPUTES.md). Auto-filed on mid-tow tower cancels
+Model in [`DISPUTES.md`](../domains/DISPUTES.md). Auto-filed on mid-tow tower cancels
 and destination declines; late/no-show is manual. Rider service/fare disputes
 at SOS `ARRIVED`/`READY` or WALK_IN/MECHANIC `READY` set `disputeHold` on the
 ticket. Resolution is admin-only.

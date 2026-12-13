@@ -6,7 +6,7 @@
       "frequency": "FM 95.6 MHz",
       "url": "",
       "enabled": true,
-      "priority": 10,
+      "priority": 5,
       "gate": "gate-voh3.json",
       "windows": "05:00-23:00",
       "off_air": "23:00-05:00"

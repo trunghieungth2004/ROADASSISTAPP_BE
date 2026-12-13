@@ -1,0 +1,13 @@
+FROM python:3.12-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir "numpy<2" tensorflow-cpu==2.17.0
+
+WORKDIR /app
+
+COPY music_gate.py /app/music_gate.py
+
+CMD ["python", "/app/music_gate.py"]

@@ -1,6 +1,7 @@
 FROM python:3.12-slim-bookworm
 
 ARG TARGETARCH
+ARG INSTALL_TORCH=1
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -21,10 +22,12 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN if [ "$TARGETARCH" = "amd64" ]; then \
-        pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
-    else \
-        pip install --no-cache-dir "torch>=2.4,<3"; \
+RUN if [ "$INSTALL_TORCH" = "1" ]; then \
+        if [ "$TARGETARCH" = "amd64" ]; then \
+            pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
+        else \
+            pip install --no-cache-dir "torch>=2.4,<3"; \
+        fi; \
     fi
 RUN pip install --no-cache-dir -r /app/requirements.txt
 

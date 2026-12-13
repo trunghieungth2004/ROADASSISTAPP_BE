@@ -35,6 +35,10 @@ class PointGazetteer:
             lng=106.63,
             kind="road",
             points=((10.81, 106.63), (10.82, 106.63)),
+            ambiguous=True,
+            generic=False,
+            in_hcmc=True,
+            manual=False,
         )
 
     def match(self, text: str, limit: int = 8):
@@ -246,6 +250,12 @@ class RemoteExtractorTests(unittest.TestCase):
             candidate["components"],
             [[[10.81, 106.63], [10.82, 106.63]]],
         )
+        self.assertTrue(candidate["ambiguous"])
+        self.assertFalse(candidate["generic"])
+        self.assertTrue(candidate["inHcmc"])
+        self.assertFalse(candidate["manual"])
+        self.assertEqual(candidate["componentCount"], 1)
+        self.assertEqual(candidate["componentSpanMeters"], 0.0)
 
 
 if __name__ == "__main__":

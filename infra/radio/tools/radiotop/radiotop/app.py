@@ -211,6 +211,59 @@ class HeaderBar(Static):
         self.update(Content.assemble(*parts))
 
 
+class ResourceBar(Static):
+    def update_health(self, health: dict, error: str | None = None) -> None:
+        if error:
+            self.update(Content.assemble((" RESOURCES ", "bold reverse"), ("  ", ""), (error, "bold red")))
+            return
+        host = health.get("host") or {}
+        res = host.get("resources") or {}
+        if not res:
+            self.update(Content.assemble((" RESOURCES ", "bold reverse"), ("  waiting for host metrics", "dim")))
+            return
+        cpu = res.get("cpuPercent")
+        load = res.get("load") or {}
+        memory = res.get("memory") or {}
+        data = res.get("dataDisk") or {}
+        temp = res.get("temperatureC")
+        fan = res.get("fan") or {}
+        throttled = str(res.get("throttled") or "")
+        queue = health.get("queue") or {}
+        oldest = segment_age_seconds(queue.get("oldestPending"))
+        cpu_style = "bold red" if isinstance(cpu, (int, float)) and cpu >= 90 else "bold"
+        mem_pct = memory.get("usedPercent")
+        mem_style = "bold red" if isinstance(mem_pct, (int, float)) and mem_pct >= 85 else "bold"
+        disk_pct = data.get("usedPercent")
+        disk_style = "bold red" if isinstance(disk_pct, (int, float)) and disk_pct >= 85 else "bold"
+        temp_style = "bold red" if isinstance(temp, (int, float)) and temp >= 80 else "bold yellow" if isinstance(temp, (int, float)) and temp >= 70 else "bold"
+        queue_style = "bold red" if oldest is not None and oldest >= 900 else "bold yellow" if oldest is not None and oldest >= 300 else "bold"
+        parts: list[tuple[str, str]] = [
+            (" RESOURCES ", "bold reverse"),
+            ("  cpu:", "dim"),
+            (f"{cpu:.1f}%" if isinstance(cpu, (int, float)) else "?", cpu_style),
+            ("  load:", "dim"),
+            (f"{load.get('one', 0):.2f}/{load.get('five', 0):.2f}/{load.get('fifteen', 0):.2f}", "bold"),
+            ("  ram:", "dim"),
+            (f"{mem_pct:.0f}%" if isinstance(mem_pct, (int, float)) else "?", mem_style),
+            ("  disk:", "dim"),
+            (f"{disk_pct:.0f}%" if isinstance(disk_pct, (int, float)) else "?", disk_style),
+        ]
+        if temp is not None:
+            parts.extend([("  temp:", "dim"), (f"{temp:.1f}C", temp_style)])
+        if fan.get("rpm") is not None:
+            parts.extend([("  fan:", "dim"), (f"{fan['rpm']}rpm", "bold")])
+        if throttled:
+            parts.extend([
+                ("  throttle:", "dim"),
+                (throttled, "bold red" if throttled not in ("0x0", "0") else "bold green"),
+            ])
+        parts.extend([
+            ("  queue:", "dim"),
+            (segment_age(queue.get("oldestPending")), queue_style),
+        ])
+        self.update(Content.assemble(*parts))
+
+
 class ProviderBar(Static):
     def update_health(self, health: dict) -> None:
         providers = health.get("providers") or {}
@@ -863,6 +916,24 @@ class RadiotopApp(App[None]):
         padding: 0 1;
         background: $panel;
     }
+    #resources {
+        height: 6;
+        layout: horizontal;
+        margin: 1 1 0 1;
+        border: solid $accent;
+        background: $panel;
+    }
+    #host-resources, #coral-resources {
+        width: 1fr;
+        height: 1fr;
+        padding: 0 1;
+    }
+    #coral-resources {
+        border-left: solid $accent;
+    }
+    #resources.local #coral-resources {
+        display: none;
+    }
     ProviderScreen {
         align: center middle;
     }
@@ -1006,6 +1077,9 @@ class RadiotopApp(App[None]):
         yield HeaderBar(id="header")
         yield ProviderBar(id="providers")
         yield Horizontal(id="sources")
+        with Horizontal(id="resources"):
+            yield Static(id="host-resources")
+            yield Static(id="coral-resources")
         with TabbedContent(initial="incidents", id="bottom"):
             with TabPane("Incidents", id="incidents"):
                 yield Static(id="incidents-header")
@@ -1020,6 +1094,7 @@ class RadiotopApp(App[None]):
             tz_offset=self.tz_offset_hours,
         )
         self.query_one(ProviderBar).update_health({})
+        self.update_resources({})
         table = self.query_one("#incidents-table", DataTable)
         table.cursor_type = "row"
         table.add_columns(
@@ -1035,6 +1110,134 @@ class RadiotopApp(App[None]):
         )
         self.set_interval(self.refresh_seconds, self.refresh_data)
         self.refresh_data()
+
+    def update_resources(self, health: dict) -> None:
+        host = health.get("host") or {}
+        res = host.get("resources") or {}
+        queue = health.get("queue") or {}
+        host_box = self.query_one("#host-resources", Static)
+        coral_box = self.query_one("#coral-resources", Static)
+        container = self.query_one("#resources", Horizontal)
+        coral = health.get("coral")
+        if coral is None:
+            container.add_class("local")
+            coral_box.display = False
+        else:
+            container.remove_class("local")
+            coral_box.display = True
+
+        cpu = res.get("cpuPercent")
+        load = res.get("load") or {}
+        memory = res.get("memory") or {}
+        data = res.get("dataDisk") or {}
+        temp = res.get("temperatureC")
+        fan = res.get("fan") or {}
+        throttled = str(res.get("throttled") or "")
+        platform = str(res.get("platform") or "host").upper()
+        text = Text()
+        text.append(f" {platform} RESOURCES ", "bold reverse")
+        text.append("\n")
+        if not res:
+            text.append(" waiting for host metrics", "dim")
+        else:
+            cpu_style = "bold red" if isinstance(cpu, (int, float)) and cpu >= 90 else "bold"
+            mem_pct = memory.get("usedPercent")
+            disk_pct = data.get("usedPercent")
+            queue_oldest = segment_age(queue.get("oldestPending"))
+            text.append(" cpu ", "dim")
+            text.append(f"{cpu:.1f}%" if isinstance(cpu, (int, float)) else "?", cpu_style)
+            text.append("  load ", "dim")
+            text.append(
+                f"{load.get('one', 0):.2f}/{load.get('five', 0):.2f}/{load.get('fifteen', 0):.2f}",
+                "bold",
+            )
+            text.append("\n ram ", "dim")
+            text.append(
+                f"{human_bytes(memory.get('usedBytes', 0))}/{human_bytes(memory.get('totalBytes', 0))}"
+                f" ({mem_pct:.0f}%)" if isinstance(mem_pct, (int, float)) else "?",
+                "bold red" if isinstance(mem_pct, (int, float)) and mem_pct >= 85 else "bold",
+            )
+            text.append("  disk ", "dim")
+            text.append(
+                f"{disk_pct:.0f}%" if isinstance(disk_pct, (int, float)) else "?",
+                "bold red" if isinstance(disk_pct, (int, float)) and disk_pct >= 85 else "bold",
+            )
+            text.append("\n")
+            if temp is not None:
+                temp_style = "bold red" if temp >= 80 else "bold yellow" if temp >= 70 else "bold"
+                text.append(" temp ", "dim")
+                text.append(f"{temp:.1f}C", temp_style)
+                text.append("  ", "")
+            if fan.get("rpm") is not None and fan.get("rpm", 0) > 0:
+                text.append("fan ", "dim")
+                text.append(f"{fan['rpm']}rpm", "bold")
+                text.append("  ", "")
+            if throttled:
+                text.append("throttle ", "dim")
+                text.append(
+                    throttled,
+                    "bold green" if throttled in ("0x0", "0") else "bold red",
+                )
+                text.append("  ", "")
+            text.append("\n queue ", "dim")
+            text.append(f"{queue.get('pending', 0)} pending", "bold")
+            text.append("  oldest ", "dim")
+            text.append(
+                queue_oldest,
+                "bold red" if (segment_age_seconds(queue.get("oldestPending")) or 0) >= 900 else "bold yellow" if (segment_age_seconds(queue.get("oldestPending")) or 0) >= 300 else "bold",
+            )
+            music = health.get("music") or {}
+            if music:
+                text.append("\n music ", "dim")
+                text.append(str(music.get("mode") or "?"), "bold")
+                text.append("  scored ", "dim")
+                text.append(str(music.get("scored", 0)), "bold")
+                text.append("  music ", "dim")
+                text.append(str(music.get("musicOnly", 0)), "bold")
+                text.append("  skip ", "dim")
+                text.append(str(music.get("skipped", 0)), "bold")
+        host_box.update(text)
+
+        if coral is None:
+            return
+        status = str(coral.get("status") or "?")
+        model = str(coral.get("model") or "?")
+        latency = coral.get("latencyMs")
+        p95 = coral.get("p95LatencyMs")
+        runs = coral.get("runs")
+        device = coral.get("device") or {}
+        ctext = Text()
+        ctext.append(" CORAL TPU ", "bold reverse")
+        ctext.append("\n")
+        ctext.append(" status ", "dim")
+        ctext.append(
+            status,
+            "bold green" if status == "online" else "bold red",
+        )
+        if device.get("present"):
+            ctext.append("  USB ", "dim")
+            ctext.append(
+                f"{device.get('speed', '?')}M bus {device.get('bus', '?')}",
+                "bold",
+            )
+        ctext.append("\n model ", "dim")
+        ctext.append(model, "bold")
+        ctext.append("\n latency ", "dim")
+        ctext.append(
+            f"{latency:.1f}ms" if isinstance(latency, (int, float)) else "?",
+            "bold",
+        )
+        ctext.append("  p95 ", "dim")
+        ctext.append(
+            f"{p95:.1f}ms" if isinstance(p95, (int, float)) else "?",
+            "bold",
+        )
+        ctext.append("  runs ", "dim")
+        ctext.append(str(runs if runs is not None else "?"), "bold")
+        if coral.get("error"):
+            ctext.append("\n error ", "dim")
+            ctext.append(str(coral["error"])[:80], "bold red")
+        coral_box.update(ctext)
 
     @work(thread=True, exclusive=True, group="poll")
     def refresh_data(self) -> None:
@@ -1096,6 +1299,7 @@ class RadiotopApp(App[None]):
             tz_offset=self.tz_offset_hours,
         )
         self.query_one(ProviderBar).update_health(health)
+        self.update_resources(health)
         self._merge_incidents(incidents_payload, full=full)
         counts: dict[str, dict[str, int]] = {}
         for record in self.incident_records:

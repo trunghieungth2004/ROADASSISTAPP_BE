@@ -9,6 +9,8 @@ from difflib import SequenceMatcher
 BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
 HCMC_BOUNDS = (10.3, 106.3, 11.2, 107.2)
 COMPONENT_LINK_METERS = 1500
+AMBIGUOUS_SPAN_METERS = 2000
+COMPONENT_ANCHOR_MAX_METERS = 5000
 MERGE_PREFIXES = (
     "duong",
     "pho",
@@ -168,6 +170,20 @@ def encode_geohash(lat: float, lng: float, precision: int = 7) -> str:
     return "".join(result)
 
 
+def component_span_meters(components) -> float:
+    span = 0.0
+    for index, component in enumerate(components):
+        for other in components[index + 1:]:
+            distance = min(
+                haversine_meters(point[0], point[1], candidate[0], candidate[1])
+                for point in component
+                for candidate in other
+            )
+            if distance > span:
+                span = distance
+    return span
+
+
 @dataclass(frozen=True)
 class GazetteerEntry:
     name: str
@@ -177,6 +193,10 @@ class GazetteerEntry:
     kind: str
     points: tuple[tuple[float, float], ...] = ()
     components: tuple[tuple[tuple[float, float], ...], ...] = ()
+    ambiguous: bool = False
+    generic: bool = False
+    in_hcmc: bool = True
+    manual: bool = False
 
     def __post_init__(self) -> None:
         if not self.points:
@@ -217,6 +237,14 @@ def merge_prefix_entries(
         components = split_components(points)
         largest = components[0] if components else ((previous.lat, previous.lng),)
         aliases = tuple(sorted(set(previous.aliases) | set(entry.aliases)))
+        ambiguous = (
+            previous.ambiguous
+            or entry.ambiguous
+            or (
+                len(components) > 1
+                and component_span_meters(components) > AMBIGUOUS_SPAN_METERS
+            )
+        )
         merged[key] = GazetteerEntry(
             name=(
                 previous.name
@@ -229,6 +257,10 @@ def merge_prefix_entries(
             kind=entry.kind,
             points=points,
             components=components,
+            ambiguous=ambiguous,
+            generic=previous.generic or entry.generic,
+            in_hcmc=previous.in_hcmc and entry.in_hcmc,
+            manual=previous.manual or entry.manual,
         )
     return list(merged.values())
 
@@ -265,6 +297,12 @@ class Gazetteer:
                 for component in item.get("components", [])
                 if component
             )
+            ambiguous = bool(item.get("ambiguous"))
+            if not ambiguous and len(components) > 1:
+                ambiguous = (
+                    component_span_meters(components)
+                    > AMBIGUOUS_SPAN_METERS
+                )
             self.entries.append(
                 GazetteerEntry(
                     name=item["name"],
@@ -274,6 +312,11 @@ class Gazetteer:
                     kind=item.get("kind", "place"),
                     points=points or ((lat, lng),),
                     components=components,
+                    ambiguous=ambiguous,
+                    generic=bool(item.get("generic"))
+                    or item.get("quality") == "generic",
+                    in_hcmc=bool(item.get("inHcmc", True)),
+                    manual=bool(item.get("manual")),
                 )
             )
         self.entries = merge_prefix_entries(self.entries)

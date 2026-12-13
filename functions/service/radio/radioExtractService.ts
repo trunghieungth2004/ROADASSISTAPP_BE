@@ -52,10 +52,44 @@ const GENERIC_ALIASES = new Set([
   "xa lo",
 ]);
 const GEOCODE_MAX_DRIFT_METERS = 3000;
-const MAX_ANCHOR_DISTANCE_METERS = 12000;
+const ENFORCE_ANCHOR_DISTANCE_METERS = 5000;
+const LEGACY_ANCHOR_DISTANCE_METERS = 12000;
 const ANCHOR_FALLBACK_METERS = 3000;
 const COMPONENT_SNAP_METERS = 2000;
+const WEAK_ANCHOR_KINDS = new Set([
+  "district",
+  "hamlet",
+  "neighbourhood",
+  "place",
+  "quarter",
+  "suburb",
+  "village",
+  "ward",
+]);
+const GENERIC_ANCHOR_KINDS = new Set([
+  "bridge",
+  "junction",
+  "road",
+  "tunnel",
+]);
 const MAX_CANDIDATES = 50;
+const GEOCODE_POLICIES = new Set(["legacy", "components", "enforce"]);
+
+type GeocodePolicy = "legacy" | "components" | "enforce";
+
+const geocodePolicy = (): GeocodePolicy => {
+  const value = (process.env.RADIO_GEOCODE_POLICY ?? "legacy")
+    .trim()
+    .toLowerCase();
+  return GEOCODE_POLICIES.has(value) ? value as GeocodePolicy : "legacy";
+};
+
+const usesComponents = (): boolean => geocodePolicy() !== "legacy";
+
+const maxAnchorDistance = (): number =>
+  geocodePolicy() === "enforce" ?
+    ENFORCE_ANCHOR_DISTANCE_METERS : LEGACY_ANCHOR_DISTANCE_METERS;
+
 const EXCLUDED_LOCATION = new RegExp(
   "\\b(?:" +
   [
@@ -89,6 +123,12 @@ type Candidate = {
   kind?: string;
   points?: number[][];
   components?: number[][][];
+  ambiguous?: boolean;
+  generic?: boolean;
+  inHcmc?: boolean;
+  manual?: boolean;
+  componentCount?: number;
+  componentSpanMeters?: number;
 };
 
 type Source = Record<string, unknown>;
@@ -406,6 +446,10 @@ const insidePoints = (points: number[][]): number[][] =>
 const componentCache = new WeakMap<Candidate, number[][][]>();
 
 const candidateComponents = (candidate: Candidate): number[][][] => {
+  if (!usesComponents()) {
+    const points = insidePoints(validPoints(candidate));
+    return points.length >= 2 ? [points] : [];
+  }
   const cached = componentCache.get(candidate);
   if (cached) return cached;
   const components = (candidate.components ?? [])
@@ -418,6 +462,67 @@ const candidateComponents = (candidate: Candidate): number[][][] => {
   }
   componentCache.set(candidate, result);
   return result;
+};
+
+const hasStrongAnchor = (anchors: Candidate[]): boolean =>
+  anchors.some(
+    (anchor) =>
+      !WEAK_ANCHOR_KINDS.has(anchor.kind ?? "") &&
+      anchor.generic !== true,
+  );
+
+const hasGenericAnchor = (anchors: Candidate[]): boolean =>
+  anchors.some(
+    (anchor) =>
+      GENERIC_ANCHOR_KINDS.has(anchor.kind ?? "") &&
+      anchor.generic !== true,
+  );
+
+const contextReason = (
+  road: Candidate,
+  anchors: Candidate[],
+): string | null => {
+  if (road.ambiguous !== true && road.generic !== true) {
+    return null;
+  }
+  if (road.generic === true) {
+    if (hasGenericAnchor(anchors)) return null;
+    return anchors.length === 0 ?
+      "generic_no_anchor" : "generic_weak_anchor";
+  }
+  if (hasStrongAnchor(anchors)) return null;
+  return anchors.length === 0 ?
+    "ambiguous_no_anchor" : "ambiguous_weak_anchor";
+};
+
+const shadowLog = (
+  reason: string,
+  road: Candidate,
+  anchors: Candidate[],
+  extra: Record<string, unknown> = {},
+): void => {
+  if (geocodePolicy() !== "components") return;
+  console.info(JSON.stringify({
+    event: "geocode_shadow",
+    reason,
+    label: road.name,
+    componentCount: candidateComponents(road).length,
+    anchorCount: anchors.length,
+    ...extra,
+  }));
+};
+
+const contextRejected = (
+  road: Candidate,
+  anchors: Candidate[],
+): boolean => {
+  const policy = geocodePolicy();
+  if (policy === "legacy") return false;
+  const reason = contextReason(road, anchors);
+  if (!reason) return false;
+  if (policy === "enforce") return true;
+  shadowLog(reason, road, anchors);
+  return false;
 };
 
 const anchorPoints = (candidate: Candidate): number[][] => {
@@ -568,10 +673,15 @@ const resolveWithAnchors = (
 ): ResolvedLocation | null => {
   if (anchors.length === 0) return null;
   const anchored = anchoredPoint(road, anchors);
-  if (
-    anchored &&
-    anchored.anchorDistance <= MAX_ANCHOR_DISTANCE_METERS
-  ) {
+  if (anchored && anchored.anchorDistance <= maxAnchorDistance()) {
+    if (
+      geocodePolicy() === "components" &&
+      anchored.anchorDistance > ENFORCE_ANCHOR_DISTANCE_METERS
+    ) {
+      shadowLog("anchor_distance", road, anchors, {
+        anchorDistance: Math.round(anchored.anchorDistance),
+      });
+    }
     return {
       lat: anchored.point[0],
       lng: anchored.point[1],
@@ -707,7 +817,15 @@ const snapAnchor = (
 ): {point: number[]; distance: number} | null => {
   const anchored = anchoredPoint(road, [anchor]);
   if (!anchored) return null;
-  if (anchored.anchorDistance > MAX_ANCHOR_DISTANCE_METERS) return null;
+  if (anchored.anchorDistance > maxAnchorDistance()) return null;
+  if (
+    geocodePolicy() === "components" &&
+    anchored.anchorDistance > ENFORCE_ANCHOR_DISTANCE_METERS
+  ) {
+    shadowLog("anchor_distance", road, [anchor], {
+      anchorDistance: Math.round(anchored.anchorDistance),
+    });
+  }
   return {point: anchored.point, distance: anchored.anchorDistance};
 };
 
@@ -792,12 +910,6 @@ const resolveLocation = async (
     transcript,
     quote,
   );
-  const intersected = resolveIntersectionLocation(
-    roadCandidate,
-    intersectionAnchors,
-    snapAnchor,
-  );
-  if (intersected) return intersected;
   const anchorCandidates: Candidate[] = [];
   const anchorNames = new Set<string>();
   for (const anchorText of anchorTexts) {
@@ -824,6 +936,15 @@ const resolveLocation = async (
     specificAnchors : anchorCandidates;
   const components = roadCandidate ?
     candidateComponents(roadCandidate) : [];
+  if (roadCandidate && contextRejected(roadCandidate, anchors)) {
+    return null;
+  }
+  const intersected = resolveIntersectionLocation(
+    roadCandidate,
+    intersectionAnchors,
+    snapAnchor,
+  );
+  if (intersected) return intersected;
   if (roadCandidate && components.length > 1 && anchors.length === 0) {
     return resolveMultiComponent(roadCandidate, components, locationText);
   }
@@ -848,6 +969,7 @@ const resolveLocation = async (
   const candidate = findSpecificCandidate(locationText || roadText, index) ??
     findCandidate(locationText || roadText, index);
   if (!candidate) return null;
+  if (contextRejected(candidate, anchors)) return null;
   if (
     candidate.kind === "road" &&
     candidateComponents(candidate).length > 1

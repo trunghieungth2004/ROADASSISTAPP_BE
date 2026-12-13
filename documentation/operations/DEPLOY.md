@@ -1,7 +1,7 @@
 # Deploy
 
 First-time and routine deploys of the RoadAssist backend. Cloud layout is
-described in [INFRASTRUCTURE.md](./INFRASTRUCTURE.md).
+described in [INFRASTRUCTURE.md](../architecture/INFRASTRUCTURE.md).
 
 ## One command
 
@@ -142,7 +142,7 @@ cd infra/valhalla
 sudo tools/install_monitoring.sh --root "$PWD" --user "$USER"
 ```
 
-See [ENGINES.md](./ENGINES.md#routing-tui-and-monitoring).
+See [routing monitoring](../routing/MONITORING.md).
 
 ## Valhalla weekly data refresh (opt-in)
 
@@ -176,29 +176,41 @@ for rollback.
 
 ## Radio pipeline
 
-`infra/radio/` is a separate PhoWhisper stack with its own Docker image.
+`infra/radio/` is a separate ASR/radio stack with its own Docker image.
 `deploy:all` includes a `radio` step, but it is **off by default**:
 
 ```bash
 RADIO_DEPLOY_MODE=off     # default; step skips
-RADIO_DEPLOY_MODE=ll      # build on the dev machine; host here or on the Pi
+RADIO_DEPLOY_MODE=ll      # run here or prepare the Pi
 RADIO_DEPLOY_MODE=lc      # local build, cloud VM
 RADIO_DEPLOY_MODE=cc      # Cloud Build, cloud VM
 ```
 
 `--only radio` uses `RADIO_DEPLOY_MODE`; the deploy script still uses the same
 gcloud auth gate as every other step. The interactive deploy menu asks for the
-radio mode when step 6 is selected. `LL` prompts for the PhoWhisper model
-(`small`/`medium`/`large`) and the device (`here` or `pi`). It always builds
-the image on the dev machine, then runs it locally or transfers it over
-Tailscale SSH with `docker save | ssh docker load`. For the Pi, set:
+radio mode when step 6 is selected. `LL` asks for the device (`here` or `pi`).
+For `here`, it builds and starts the local node with the 68M Zipformer. For
+`pi`, it installs Docker, Compose and `acl`, configures Docker log rotation,
+applies the 40 °C fan curve, builds natively on the Pi, copies the 30M
+Zipformer model/config/tools, writes a dry-run `.env`, and leaves the stack
+stopped. Run `setup.sh -cutover` to stop local, migrate `radio.db`,
+`queue.db` and state, start the Pi live, and install agent/monitoring.
 
 ```bash
 RADIO_DEVICE=pi
 RADIO_SSH_TARGET=user@host.tailnet
 RADIO_REMOTE_DIR=~/roadassist-radio
 RADIO_MODEL=small
+RADIO_SSH_KEY=~/.ssh/roadassist_pi
 ```
+
+The Pi build does not use buildx/QEMU or `docker save`. `RADIO_INSTALL_TORCH=0`
+is the default and skips PyTorch for faster-whisper. `ASR_CPU_THREADS` defaults
+to 4 and `RADIO_SEGMENT_SECONDS` defaults to 60 on the Pi; override with
+`RADIO_PI_SEGMENT_SECONDS`. Root steps use `ssh -t` and the Pi sudo password;
+`RADIO_SUDO_NOPASSWD=1` is only for hosts with passwordless sudo. Use
+`RADIO_FAN_CURVE=off` to skip the fan change; `setup.sh -fan` and
+`setup.sh -fan-off` apply or revert it alone.
 
 `LC` builds locally and deploys the GCE VM; `CC` builds with Cloud Build and
 deploys the same VM. Both install the node agent and monitoring timers by
@@ -209,8 +221,8 @@ from the root. The Gemini key lives in the git-crypt protected
 `infra/radio/config/radio.json`. Deploy functions first when using Gemini so
 `POST /radio/extract` is live, then set `RADIO_EXTRACTOR=gemini` and
 `RADIO_EXTRACT_URL` in the radio environment. See
-[PIPELINES.md](./PIPELINES.md#radio-hazard-pipeline) for the pipeline and
-gazetteer, and [RADIO.md](./RADIO.md) for Pi sizing and local test commands.
+[PIPELINES.md](../backend/PIPELINES.md#radio-hazard-pipeline) for the pipeline and
+gazetteer, and [RADIO.md](../radio/RADIO.md) for Pi sizing and local test commands.
 
 ## Radio cloud provisioning
 
@@ -226,6 +238,7 @@ GCLOUD_PROJECT set or .firebaserc present
 Compute Engine API enabled
 Artifact Registry API enabled
 Cloud Build API enabled for CC
+Cloud Run, Cloud Scheduler and Cloud Storage APIs enabled for -gazetteer
 service account can read Artifact Registry
 ```
 
@@ -276,10 +289,10 @@ is shared with LC.
 | `RADIO_CLOUD_DATA_MOUNT` | `/data` |
 | `RADIO_CLOUD_TAGS` | `roadassist-radio` |
 
-PhoWhisper-medium example:
+Zipformer cloud example:
 
 ```bash
-RADIO_MODEL=medium RADIO_CLOUD_MACHINE=e2-standard-4 bash setup.sh -lc
+RADIO_CLOUD_MACHINE=e2-standard-4 bash setup.sh -lc
 ```
 
 ### State and models
@@ -292,9 +305,9 @@ The data disk holds:
 ```
 
 `/opt/radio/runtime` and `/opt/radio/models` are symlinks to the disk.
-Cloud bundles use the transformers backend and download the model into
-`/data/models` on first boot. Override with `RADIO_CLOUD_ASR_BACKEND` and
-`RADIO_CLOUD_ASR_MODEL` when a converted faster-whisper model exists.
+Cloud bundles ship the 68M Zipformer model into `/data/models`. Override with
+`RADIO_CLOUD_ASR_BACKEND` and `RADIO_CLOUD_ASR_MODEL` when a different model
+exists.
 
 ### Secrets and access
 
@@ -310,6 +323,35 @@ gcloud compute ssh roadassist-radio \
   --tunnel-through-iap \
   -- -L 8090:127.0.0.1:8090
 ```
+
+### Weekly gazetteer refresh
+
+The radio gazetteer is built by a separate Cloud Run Job, not by the radio
+host or the Valhalla job:
+
+```bash
+cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
+GCLOUD_PROJECT=roadassistapp-c2e37 bash setup.sh -gazetteer
+bash setup.sh -gazetteer-status
+bash setup.sh -gazetteer-build
+bash setup.sh -gazetteer-remove
+```
+
+The job uses 2 vCPU and 4 GiB, runs Sunday at 00:30 Asia/Ho_Chi_Minh, and
+publishes `gazetteer/current/manifest.json` plus a versioned artifact under
+`gs://<project>-radio-gazetteer/gazetteer/`. The bucket is public-read; the job
+writes with the default compute service account. Validation rejects
+out-of-boundary components, unflagged far-apart components and an entry drop
+over 5%.
+
+Set `RADIO_GAZETTEER_SYNC=on` when deploying a radio node to install
+`radio-gazetteer.timer` and point `RADIO_GAZETTEER_PATH` at
+`/data/gazetteer/current/hcmc_gazetteer.json`. The updater runs Sunday at
+01:30 and 04:00 Asia/Ho_Chi_Minh, verifies SHA-256, validates the artifact, swaps it atomically, restarts
+the radio service and rolls back if `/health` fails. It refuses to run outside
+`23:00–04:45` Asia/Ho_Chi_Minh unless forced. See
+[PIPELINES.md](../backend/PIPELINES.md#weekly-gazetteer-artifact) and
+[MONITORING.md](../radio/MONITORING.md).
 
 ### Status and removal
 
@@ -346,7 +388,7 @@ The dev/Pi radio host runs `roadassist-node-agent.service` from
 Admin → Engines. The agent handles start/stop/restart, pause/resume,
 diagnostics, log tails and test transcription through a fixed command
 whitelist. Install with `infra/node-agent/install.sh`; full details in
-[ENGINES.md](./ENGINES.md).
+[control plane](../routing/CONTROL_PLANE.md).
 
 ## Remove (engine only)
 
@@ -379,8 +421,18 @@ skip flag — removal only runs when invoked explicitly, never as part of
 For a local radio host, `infra/radio/setup.sh -remove` stops the stack,
 removes the image and uninstalls the node agent. The agent removes its
 systemd unit, environment file and `/opt` directory, and deregisters the node
-and its engines. `RADIO_PURGE=on` also removes runtime, models, `.env` and
-`config/radio.json`; `REMOVE_USER=on` also removes the service user.
+and its engines. The local cleanup keeps Docker and the data unless the prompt
+is accepted or `RADIO_PURGE=on` is set.
+
+For the Pi, `RADIO_SSH_TARGET=user@host.tailnet bash infra/radio/setup.sh
+-remove` prompts `Remove ALL RoadAssist resources? [y/N]`. The default No
+changes nothing. Yes removes the container/image, app root, runtime, models,
+config, node agent and user, monitoring timers, Docker/Compose/`acl` installed
+by setup when no other containers exist, Docker log rotation, the Compose
+plugin symlink, the Docker group entry and the fan curve override, then
+reboots. SSH access is kept. `RADIO_PURGE=on` skips the prompt and removes all;
+`RADIO_PURGE=off` keeps data, models, config, Docker and the fan curve.
+`RADIO_CLEANUP_DRY_RUN=1` prints the plan without deleting.
 
 ## After functions deploy
 

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import time
+import urllib.request
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from .incidents import IncidentStore, load_overrides
 from .projection import IncidentProjection
 from .remote_extract import build_extractor
 from .geocode import HCMC_BOUNDS, Gazetteer, normalise
+from .hoststats import sample as host_resources
 from .publish import Publisher
 from .sources import load_sources
 from .transcripts import TranscriptStore
@@ -41,7 +43,16 @@ async def lifespan(app: FastAPI):
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    gazetteer = Gazetteer(settings.gazetteer_path, HCMC_BOUNDS)
+    gazetteer_path = settings.gazetteer_path
+    if not os.path.exists(gazetteer_path):
+        gazetteer_path = "/app/data/hcmc_gazetteer.json"
+    if not os.path.exists(gazetteer_path):
+        gazetteer_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "data",
+            "hcmc_gazetteer.json",
+        )
+    gazetteer = Gazetteer(gazetteer_path, HCMC_BOUNDS)
     asr = AsrEngine(settings)
     sources = load_sources(settings)
     store = TranscriptStore(settings)
@@ -246,6 +257,30 @@ def _host_health() -> dict:
     }
 
 
+def _coral_health() -> dict | None:
+    url = os.getenv("RADIO_CORAL_HEALTH_URL", "").strip()
+    if not url:
+        return None
+    try:
+        with urllib.request.urlopen(url, timeout=0.8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        return {"status": "offline", "error": str(error)[:200]}
+    return payload if isinstance(payload, dict) else {"status": "invalid"}
+
+
+def _music_health() -> dict | None:
+    url = os.getenv("RADIO_MUSIC_HEALTH_URL", "").strip()
+    if not url:
+        return None
+    try:
+        with urllib.request.urlopen(url, timeout=0.8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        return {"status": "offline", "error": str(error)[:200]}
+    return payload if isinstance(payload, dict) else {"status": "invalid"}
+
+
 @app.get("/health")
 def health():
     settings = app.state.settings
@@ -286,7 +321,12 @@ def health():
             app.state.incidents,
             settings.timezone,
         ),
-        "host": _host_health(),
+        "host": {
+            **_host_health(),
+            "resources": host_resources(settings.data_dir, "/models"),
+        },
+        "coral": _coral_health(),
+        "music": _music_health(),
         "sources": sources,
         "gazetteer_entries": len(app.state.gazetteer.entries),
         "queue": app.state.worker.queue_stats(),

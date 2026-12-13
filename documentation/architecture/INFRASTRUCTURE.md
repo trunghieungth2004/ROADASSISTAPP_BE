@@ -2,7 +2,7 @@
 
 How the Cloud pieces fit. Application layers are in
 [ARCHITECTURE.md](./ARCHITECTURE.md); deploy steps in
-[DEPLOY.md](./DEPLOY.md).
+[DEPLOY.md](../operations/DEPLOY.md).
 
 ```
                          ┌───────────────────────────────┐
@@ -56,7 +56,7 @@ and pushes it to the same repo before the same `gcloud run deploy`;
 becomes `http://localhost:8002`, emulator-only). The same modes are
 selectable as `setup.sh` flags — `-cb` (cloud), `-cl` (local), `-ll` (dev);
 an explicit flag beats `VALHALLA_MODE`. Full mode matrix:
-[DEPLOY.md](./DEPLOY.md#what-setupsh-does-idempotent-fast-when-unchanged).
+[DEPLOY.md](../operations/DEPLOY.md#what-setupsh-does-idempotent-fast-when-unchanged).
 
 ## Services
 
@@ -90,21 +90,25 @@ Docker Compose stack on a local machine or Pi. `LC` builds locally and deploys
 a GCE VM; `CC` builds with Cloud Build and deploys the same VM stack. The VM
 uses a persistent data disk for runtime state and model cache, the node agent
 for control, and the radio monitoring timers. See
-[DEPLOY.md](./DEPLOY.md#radio-cloud-provisioning). The stack captures VOH3 FM 95.6
-TP.HCM audio, transcribes it, extracts `FLOOD`/`ACCIDENT`/`OBSTRUCTION`
-candidates, geocodes against a local HCMC gazetteer and writes dry-run JSON.
-Live publishing calls the internal `POST /radio/publish` endpoint with
-`RADIO_INGEST_SECRET`. Gemini extraction and MapTiler geocoding are available
-through `/radio/extract`; the local gazetteer remains the offline fallback.
-The admin/mobile source UI is still pending. The Gemini key lives in the
-git-crypt protected `functions/config/gemini.json`; MapTiler uses the same
-public key as FE/MOBILE. `setup.sh -ll` builds on the dev machine and transfers
-the arm64 image to the Pi over Tailscale SSH.
+[DEPLOY.md](../operations/DEPLOY.md#radio-cloud-provisioning). The Pi production
+node captures VOV91 and VOH3 at 60 seconds with the 30M Zipformer, transcribes,
+extracts `FLOOD`/`ACCIDENT`/`OBSTRUCTION` candidates, geocodes against a local
+HCMC gazetteer and publishes through the internal API. The Pi is the sole
+broadcaster; the local x86 is an on-demand offline replay/benchmark lab with
+the 68M Zipformer, not a 24/7 mirror. Gemini
+extraction and MapTiler geocoding are available through `/radio/extract`; the
+local gazetteer remains the offline fallback. A weekly Cloud Run Job builds
+and validates the gazetteer artifact; radio nodes pull the public manifest
+during the common 23:00–05:00 downtime and swap with rollback. The
+admin/mobile source UI is still pending. The Gemini key lives in the git-crypt protected
+`functions/config/gemini.json`; MapTiler uses the same public key as FE/MOBILE.
+`setup.sh -ll` builds the radio image natively on the Pi; there is no arm64
+image transfer.
 
 The same Pi 5 can host the radio stack and Valhalla. The Valhalla image is
 multi-architecture, but use an HCMC-only OSM extract and expect a long tile
 build. Sizing, memory budgets, CPU pinning and tunnel guidance are in
-[RADIO.md](./RADIO.md#raspberry-pi-5).
+[RADIO.md](../radio/RADIO.md#raspberry-pi-5).
 
 ## Engine control plane
 
@@ -117,7 +121,7 @@ a fixed command whitelist. New nodes require one-time admin approval.
 
 Local logs are stored for 30 days in `engine_logs`, with known secret values
 masked; Cloud Run logs are intended to use Cloud Logging. Full flow,
-security and remaining GCP actions are in [ENGINES.md](./ENGINES.md).
+security and remaining GCP actions are in [control plane](../routing/CONTROL_PLANE.md).
 
 ## Env wiring
 

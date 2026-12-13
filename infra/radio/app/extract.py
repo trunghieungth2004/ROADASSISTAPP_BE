@@ -5,6 +5,7 @@ from typing import Any
 
 from .config import Settings
 from .geocode import (
+    COMPONENT_ANCHOR_MAX_METERS,
     Gazetteer,
     GazetteerEntry,
     GazetteerMatch,
@@ -649,20 +650,51 @@ def _anchor_matches(
     return selected
 
 
-def _ambiguous_road(
+WEAK_ANCHOR_KINDS = {
+    "district",
+    "hamlet",
+    "neighbourhood",
+    "place",
+    "quarter",
+    "suburb",
+    "village",
+    "ward",
+}
+GENERIC_ANCHOR_KINDS = {
+    "bridge",
+    "junction",
+    "road",
+    "tunnel",
+}
+
+
+def _strong_anchors(anchors: list[_Anchor]) -> bool:
+    return any(
+        anchor.match.entry.kind not in WEAK_ANCHOR_KINDS
+        and not anchor.match.entry.generic
+        for anchor in anchors
+    )
+
+
+def _generic_anchors(anchors: list[_Anchor]) -> bool:
+    return any(
+        anchor.match.entry.kind in GENERIC_ANCHOR_KINDS
+        and not anchor.match.entry.generic
+        for anchor in anchors
+    )
+
+
+def _needs_context(
     primary: GazetteerMatch,
     anchors: list[_Anchor],
 ) -> bool:
-    components = [
-        component
-        for component in primary.entry.components
-        if len(component) >= 2
-    ]
-    return (
-        primary.entry.kind == "road"
-        and len(components) > 1
-        and not anchors
-    )
+    if not primary.entry.ambiguous and not primary.entry.generic:
+        return False
+    if not anchors:
+        return True
+    if primary.entry.generic:
+        return not _generic_anchors(anchors)
+    return not _strong_anchors(anchors)
 
 
 _SEGMENTS: Segments | None | bool = None
@@ -695,12 +727,14 @@ def _entry_point(
     primary: GazetteerMatch,
     anchors: list[_Anchor],
 ) -> tuple[float, float] | tuple[None, None]:
+    if _needs_context(primary, anchors):
+        return None, None
     resolved = _segment_point(primary, anchors)
     if resolved is not None:
         return resolved
-    if _ambiguous_road(primary, anchors):
-        return None, None
     if len(primary.entry.points) <= 1 or not anchors:
+        if primary.entry.ambiguous or primary.entry.generic:
+            return None, None
         return primary.entry.lat, primary.entry.lng
     anchor_points = [(anchor.lat, anchor.lng) for anchor in anchors]
     components = [
@@ -737,6 +771,16 @@ def _entry_point(
             for anchor in anchor_points
         ),
     )
+    anchor_distance = min(
+        haversine_meters(point[0], point[1], anchor[0], anchor[1])
+        for anchor in anchor_points
+    )
+    if (
+        primary.entry.ambiguous
+        or primary.entry.generic
+        or len(components) > 1
+    ) and anchor_distance > COMPONENT_ANCHOR_MAX_METERS:
+        return None, None
     return point[0], point[1]
 
 
@@ -766,20 +810,28 @@ def _resolve_candidate(
         canonical = 0 if normalise(match.entry.name) == core else 1
         if anchors:
             point = _entry_point(match, anchors)
-            anchor_distance = min(
-                haversine_meters(
-                    point[0],
-                    point[1],
-                    anchor.lat,
-                    anchor.lng,
+            anchor_distance = (
+                min(
+                    haversine_meters(
+                        point[0],
+                        point[1],
+                        anchor.lat,
+                        anchor.lng,
+                    )
+                    for anchor in anchors
                 )
-                for anchor in anchors
+                if point[0] is not None
+                else float("inf")
             )
             key = (
                 0,
                 -len(core),
                 canonical,
-                round(anchor_distance / 250),
+                (
+                    round(anchor_distance / 250)
+                    if point[0] is not None
+                    else float("inf")
+                ),
                 hazard_distance,
             )
         else:

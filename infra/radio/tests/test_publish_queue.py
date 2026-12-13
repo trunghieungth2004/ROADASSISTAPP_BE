@@ -94,6 +94,8 @@ class PublisherQueueTests(unittest.TestCase):
             dry_run=False,
             publish_enabled=True,
             max_publish_per_hour=10,
+            publish_max_age_seconds=1200,
+            timezone="Asia/Ho_Chi_Minh",
         )
         self.publisher = Publisher(self.settings)
         self.source = {
@@ -180,6 +182,34 @@ class PublisherQueueTests(unittest.TestCase):
             result = self.publisher.publish(self.extraction, self.source)
         self.assertEqual(result["published"], 1)
         self.assertEqual(self.publisher.queue_stats()["pending"], 0)
+
+    def test_stale_source_is_not_published(self):
+        source = dict(
+            self.source,
+            segment="segment-20200101-000000.mp3",
+        )
+        with patch("app.publish.httpx.post") as post:
+            result = self.publisher.publish(self.extraction, source)
+        self.assertEqual(result["stale"], 1)
+        self.assertEqual(self.publisher.queue_stats()["pending"], 0)
+        post.assert_not_called()
+
+    def test_stale_queued_item_is_completed(self):
+        source = dict(
+            self.source,
+            segment="segment-20200101-000000.mp3",
+        )
+        self.publisher.queue.enqueue(
+            "voh3",
+            source,
+            "kẹt xe trường chinh",
+            self.extraction["incidents"][0],
+        )
+        with patch("app.publish.httpx.post") as post:
+            result = self.publisher.flush_queue()
+        self.assertEqual(result, {"sent": 0, "failed": 0})
+        self.assertEqual(self.publisher.queue_stats()["done"], 1)
+        post.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ difference between a stream failure and the host being powered off.
 | `radio-health.timer` | every 5 minutes after boot | `runtime/health/health.jsonl`, `runtime/health/latest.json`, `runtime/health/boots.jsonl` |
 | `radio-coverage.timer` | daily at 06:10 | `runtime/audit/coverage-daily.json` |
 | `radio-audit.timer` | daily at 06:15 | `runtime/audit/latest.json`, served by `GET /audit` |
+| `radio-gazetteer.timer` | Sunday at 01:30 and 04:00 Asia/Ho_Chi_Minh | `runtime/gazetteer/state.json`, `runtime/gazetteer/current` |
+| `radio-two-source.service` | continuous, every 5 minutes | `runtime/two-source-monitor.jsonl` |
 
 The health probe calls `http://127.0.0.1:8090/health`. The coverage report
 reads `config/sources.json` and the transcript JSONL files. The audit report
@@ -19,11 +21,12 @@ reads the projection database and the coverage report.
 
 `radio/setup.sh` installs monitoring automatically after the stack is healthy
 and the node agent is installed. Disable it with `RADIO_MONITORING=off`.
+Gazetteer sync is separate; enable it with `RADIO_GAZETTEER_SYNC=on`.
 
 ```bash
-RADIO_MONITORING=on bash setup.sh -ll
-RADIO_MONITORING=on bash setup.sh -lc
-RADIO_MONITORING=on bash setup.sh -cc
+RADIO_MONITORING=on RADIO_GAZETTEER_SYNC=on bash setup.sh -ll
+RADIO_MONITORING=on RADIO_GAZETTEER_SYNC=on bash setup.sh -lc
+RADIO_MONITORING=on RADIO_GAZETTEER_SYNC=on bash setup.sh -cc
 ```
 
 Manual install:
@@ -31,15 +34,20 @@ Manual install:
 ```bash
 cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
 sudo tools/install_monitoring.sh --root "$PWD" --user "$USER" --port 8090
+python3 tools/gazetteer_sync.py --root "$PWD" --seed-only
+sudo tools/install_gazetteer_sync.sh --root "$PWD" --user "$USER" \
+  --manifest-url "$RADIO_GAZETTEER_MANIFEST_URL"
 systemctl list-timers 'radio-*'
 ```
 
-A healthy install lists three timers:
+A healthy install lists four timers and the monitor service:
 
 ```text
-radio-health.timer     every 5 minutes
-radio-coverage.timer   daily 06:10
-radio-audit.timer      daily 06:15
+radio-health.timer          every 5 minutes
+radio-coverage.timer        daily 06:10
+radio-audit.timer           daily 06:15
+radio-gazetteer.timer       Sunday 01:30 and 04:00 Asia/Ho_Chi_Minh
+radio-two-source.service    continuous, 5-minute samples
 ```
 
 The health service should exit with status 0 and print a JSON row containing
@@ -50,9 +58,10 @@ timer.
 The installer templates the units for:
 
 ```text
-repository  --root
-service user --user
-radio port   --port
+repository        --root
+service user      --user
+radio port        --port
+gazetteer manifest --manifest-url
 ```
 
 For the cloud VM the setup passes:
@@ -62,6 +71,26 @@ For the cloud VM the setup passes:
 ```
 
 The timer files themselves live in `deploy/` and need no manual editing.
+
+## Two-source monitor
+
+`radio-two-source.service` is a long-running service, not a timer. It polls
+`http://127.0.0.1:8090/health` every five minutes and appends one JSON row per
+sample. It is installed and started by `tools/install_monitoring.sh` on both
+the Pi and local nodes, and `Restart=always` keeps it alive.
+
+The earlier monitor was a manually started shell loop that exited after 24
+hours; it stopped on 2026-12-13 08:51 Asia/Ho_Chi_Minh and setup did not recreate it. Check
+the replacement with:
+
+```bash
+systemctl status radio-two-source.service
+journalctl -u radio-two-source.service -n 50 --no-pager
+tail -n 5 runtime/two-source-monitor.jsonl
+```
+
+A failed health poll writes a row with an `error` field rather than skipping
+the sample. The service writes only on the host and never changes radio state.
 
 ## Run once without waiting
 
@@ -77,6 +106,42 @@ every enabled source in a live window is capturing. `serviceOk` separately
 tracks only the HTTP response, and `sourceErrors` lists a failed source.
 `coverage.py` and `audit_daily.py` print a text summary unless `--json` is
 used.
+
+## Pi/local incident audit
+
+`tools/compare_nodes.py` compares the Pi and local report/event ledgers
+without changing either database. It clusters reports by source, time, and
+transcript quote, then reports coverage, label agreement, publishable impact,
+coordinate spread, provider mix, and event divergence.
+
+```bash
+cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
+
+python3 tools/compare_nodes.py \
+  --pi-host archlinux@192.168.50.237 \
+  --since 12h
+
+python3 tools/compare_nodes.py \
+  --pi-db /tmp/pi-radio.db \
+  --since today --json \
+  --out runtime/audit/nodes.json
+```
+
+The output separates:
+
+- clusters seen on both nodes, Pi-only, and local-only;
+- exact, partial, and disjoint label sets, plus micro label F1;
+- publishable labels and clusters that exist on only one node;
+- shared-label coordinate p50/p90/p95/max and counts over 100 m, 500 m, 1 km;
+- quote similarity and capture-time offset;
+- Gemini/fallback counts by node and source;
+- matched events, state differences, and unmatched confirmed events.
+
+The comparison is a parity diagnostic, not a ground-truth accuracy score.
+Pi and local capture independently, so a 27–50 second offset and different
+segment boundaries are expected. Quote clustering is approximate. Use a
+12-hour or longer window for a stable reading. Timestamps are UTC; `today`
+means 00:00 UTC.
 
 ## Check status and logs
 
@@ -186,25 +251,28 @@ sudo tools/install_monitoring.sh --root /new/path/infra/radio --user "$USER"
 Disable the timers without deleting the report files:
 
 ```bash
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer
 ```
 
 Remove the units:
 
 ```bash
 sudo tools/install_monitoring.sh --uninstall
+sudo tools/install_gazetteer_sync.sh --uninstall
 ```
 
 Remove the installed units:
 
 ```bash
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer
 sudo rm /etc/systemd/system/radio-health.service
 sudo rm /etc/systemd/system/radio-health.timer
 sudo rm /etc/systemd/system/radio-coverage.service
 sudo rm /etc/systemd/system/radio-coverage.timer
 sudo rm /etc/systemd/system/radio-audit.service
 sudo rm /etc/systemd/system/radio-audit.timer
+sudo rm /etc/systemd/system/radio-gazetteer.service
+sudo rm /etc/systemd/system/radio-gazetteer.timer
 sudo systemctl daemon-reload
 ```
 
@@ -221,3 +289,4 @@ sudo systemctl daemon-reload
 | source alert never arrives | webhook is transition-only; check `latest.json` and configure the webhook before the next failure |
 | audit shows `precisionNone` | inspect `runtime/audit/latest.json` and apply a `--keep --precision` override |
 | no reports after install | `systemctl list-timers 'radio-*'`, then run each service once manually |
+| gazetteer update did not apply | `journalctl -u radio-gazetteer.service`, `runtime/gazetteer/state.json`, then verify the manifest URL and `/health` |

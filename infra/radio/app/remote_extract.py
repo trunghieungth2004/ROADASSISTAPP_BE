@@ -9,7 +9,7 @@ from .config import Settings
 from .dedupe import TranscriptDeduper
 from .extract import Extractor, usable_matches
 from .gate import GateDecision, TrafficGate
-from .geocode import Gazetteer
+from .geocode import Gazetteer, component_span_meters
 from .transcripts import TranscriptStore
 
 
@@ -153,8 +153,18 @@ class RemoteExtractor:
                 ],
                 "components": [
                     [[lat, lng] for lat, lng in component[:100]]
-                    for component in match.entry.components
+                    for component in match.entry.components[:60]
                 ],
+                "ambiguous": match.entry.ambiguous,
+                "generic": match.entry.generic,
+                "inHcmc": match.entry.in_hcmc,
+                "manual": match.entry.manual,
+                "componentCount": len(match.entry.components),
+                "componentSpanMeters": (
+                    round(component_span_meters(match.entry.components), 1)
+                    if len(match.entry.components) > 1
+                    else 0.0
+                ),
             }
             for match in matches
         ]

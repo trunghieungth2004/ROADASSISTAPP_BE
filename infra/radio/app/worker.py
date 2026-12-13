@@ -215,6 +215,13 @@ class RadioWorker:
             "extractor": health,
         }
 
+    def _gap_warn_seconds(self) -> int:
+        segment = int(getattr(self.settings, "segment_seconds", 30))
+        return max(
+            int(self.settings.gap_warn_seconds),
+            int(segment * 1.5),
+        )
+
     def _cadence_status(self, source_id: str) -> dict[str, object]:
         moment = time.time()
         gaps = [
@@ -227,7 +234,7 @@ class RadioWorker:
         source = getattr(self, "sources", {}).get(source_id)
         off_air = off_air_state(self.settings, source)
         alert = None
-        if isinstance(gap, (int, float)) and gap > self.settings.gap_warn_seconds:
+        if isinstance(gap, (int, float)) and gap > self._gap_warn_seconds():
             alert = "gap"
         elif empty_streak >= max(1, self.settings.empty_streak_warn):
             alert = "empty"
@@ -236,7 +243,7 @@ class RadioWorker:
         cadence.update({
             "gapsLastHour": len(gaps),
             "emptyStreak": empty_streak,
-            "gapWarnSeconds": self.settings.gap_warn_seconds,
+            "gapWarnSeconds": self._gap_warn_seconds(),
             "emptyStreakWarn": self.settings.empty_streak_warn,
             "windowState": window_state(self.settings, source),
             "offAirState": off_air,
@@ -297,7 +304,7 @@ class RadioWorker:
                 for source_id, enabled in list(self._enabled.items()):
                     if enabled and self._live.get(source_id, True):
                         self._scan_segments(source_id)
-                job = self.queue.claim()
+                job = self.queue.claim(self.settings.job_claim_grace_seconds)
                 if job is None:
                     for source_id in self.sources:
                         self._expire_previous(source_id)
@@ -564,7 +571,7 @@ class RadioWorker:
                 start = None
         gap_value = timing.get("gapBeforeSeconds")
         gap = float(gap_value) if isinstance(gap_value, (int, float)) else None
-        if gap is not None and gap > self.settings.gap_warn_seconds:
+        if gap is not None and gap > self._gap_warn_seconds():
             self._gap_events[source_id].append(time.time())
             self.events.emit(
                 source_id,

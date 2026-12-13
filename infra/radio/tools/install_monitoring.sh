@@ -60,11 +60,11 @@ case "$PORT" in
   ''|*[!0-9]*) echo "invalid port: $PORT" >&2; exit 1 ;;
 esac
 
-SERVICES="radio-health.service radio-health.timer radio-coverage.service radio-coverage.timer radio-audit.service radio-audit.timer"
+SERVICES="radio-health.service radio-health.timer radio-coverage.service radio-coverage.timer radio-audit.service radio-audit.timer radio-two-source.service"
 TIMERS="radio-health.timer radio-coverage.timer radio-audit.timer"
 
 if [ "$ACTION" = "uninstall" ]; then
-  systemctl disable --now $TIMERS >/dev/null 2>&1 || true
+  systemctl disable --now $TIMERS radio-two-source.service >/dev/null 2>&1 || true
   for unit in $SERVICES; do
     rm -f "/etc/systemd/system/$unit"
   done
@@ -95,5 +95,7 @@ for unit in $SERVICES; do
   esac
 done
 systemctl daemon-reload
-systemctl enable --now $TIMERS
-systemctl --no-pager status $TIMERS
+pkill -f 'tools/two_source_monitor.py' >/dev/null 2>&1 || true
+pkill -f 'runtime/two-source-monitor.sh' >/dev/null 2>&1 || true
+systemctl enable --now $TIMERS radio-two-source.service
+systemctl --no-pager status $TIMERS radio-two-source.service

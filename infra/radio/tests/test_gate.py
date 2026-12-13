@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -218,6 +219,20 @@ class SourceTests(unittest.TestCase):
         claimed = queue.claim()
         self.assertEqual(claimed["path"], second)
         self.assertEqual(queue.active_paths("vov91"), {first})
+
+    def test_queue_claim_grace_waits_for_gate(self):
+        queue = JobQueue(os.path.join(self.directory.name, "queue.db"))
+        path = os.path.join(self.directory.name, "grace.mp3")
+        queue.enqueue(path, "vov91", 5)
+        self.assertIsNone(queue.claim(5))
+        with sqlite3.connect(queue.path) as connection:
+            connection.execute(
+                "UPDATE jobs SET created_at = ? WHERE path = ?",
+                ("2026-01-01T00:00:00Z", path),
+            )
+        claimed = queue.claim(5)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["path"], path)
 
 
 if __name__ == "__main__":

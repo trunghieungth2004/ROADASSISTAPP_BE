@@ -28,11 +28,15 @@ SERVICE_ACCOUNT="${RADIO_CLOUD_SERVICE_ACCOUNT:-}"
 RADIO_AGENT="${RADIO_AGENT:-on}"
 RADIO_MONITORING="${RADIO_MONITORING:-on}"
 RADIO_ALERT_WEBHOOK="${RADIO_ALERT_WEBHOOK:-}"
+RADIO_GAZETTEER_SYNC="${RADIO_GAZETTEER_SYNC:-off}"
+RADIO_GAZETTEER_BUCKET="${RADIO_GAZETTEER_BUCKET:-}"
+RADIO_GAZETTEER_PREFIX="${RADIO_GAZETTEER_PREFIX:-gazetteer}"
+RADIO_GAZETTEER_MANIFEST_URL="${RADIO_GAZETTEER_MANIFEST_URL:-}"
 MONITORING_USER="${RADIO_CLOUD_MONITORING_USER:-root}"
-RADIO_MODEL="${RADIO_MODEL:-vinai/PhoWhisper-small}"
-RADIO_MODEL_SHORT="${RADIO_MODEL_SHORT:-small}"
-CLOUD_ASR_BACKEND="${RADIO_CLOUD_ASR_BACKEND:-transformers}"
-CLOUD_ASR_MODEL="${RADIO_CLOUD_ASR_MODEL:-vinai/PhoWhisper-${RADIO_MODEL_SHORT}}"
+RADIO_MODEL="${RADIO_MODEL:-zipformer-vi-70k-int8}"
+RADIO_MODEL_SHORT="${RADIO_MODEL_SHORT:-zipformer-68m}"
+CLOUD_ASR_BACKEND="${RADIO_CLOUD_ASR_BACKEND:-sherpa}"
+CLOUD_ASR_MODEL="${RADIO_CLOUD_ASR_MODEL:-/models/zipformer-vi-70k-int8}"
 BACKEND_URL="${BACKEND_URL:-}"
 NODE_ID="${NODE_ID:-${RADIO_NODE_ID:-node-radio-cloud}}"
 NODE_LABEL="${NODE_LABEL:-${RADIO_NODE_LABEL:-Radio cloud host}}"
@@ -89,6 +93,12 @@ need_cloud() {
     exit 1
   fi
   IMAGE="${RADIO_CLOUD_IMAGE:-${LOCATION}-docker.pkg.dev/${PROJECT}/${IMAGE_REPO}/${IMAGE_NAME}:${IMAGE_TAG}}"
+  if [ -z "$RADIO_GAZETTEER_BUCKET" ]; then
+    RADIO_GAZETTEER_BUCKET="${PROJECT}-radio-gazetteer"
+  fi
+  if [ -z "$RADIO_GAZETTEER_MANIFEST_URL" ]; then
+    RADIO_GAZETTEER_MANIFEST_URL="https://storage.googleapis.com/${RADIO_GAZETTEER_BUCKET}/${RADIO_GAZETTEER_PREFIX}/current/manifest.json"
+  fi
 }
 
 ensure_repo() {
@@ -177,7 +187,7 @@ ensure_vm() {
 
 build_local() {
   if [ "$DRY_RUN" = "1" ]; then
-    echo "[radio-cloud] docker buildx build --platform linux/amd64 --push -t $IMAGE $ROOT"
+    echo "[radio-cloud] docker buildx build --platform linux/amd64 --build-arg INSTALL_TORCH=0 --push -t $IMAGE $ROOT"
     return 0
   fi
   command -v docker >/dev/null || {
@@ -191,6 +201,7 @@ build_local() {
   run gcloud auth configure-docker "$LOCATION-docker.pkg.dev" --quiet
   run docker buildx build \
     --platform linux/amd64 \
+    --build-arg INSTALL_TORCH=0 \
     --push \
     -t "$IMAGE" \
     "$ROOT"
@@ -210,15 +221,21 @@ make_bundle() {
   cp "$ROOT/docker-compose.yml" "$TMP_DIR/docker-compose.yml"
   cp "$ROOT/.env" "$TMP_DIR/.env"
   cp -R "$ROOT/config" "$TMP_DIR/config"
-  mkdir -p "$TMP_DIR/tools" "$TMP_DIR/deploy"
+  mkdir -p "$TMP_DIR/tools" "$TMP_DIR/deploy" "$TMP_DIR/models" "$TMP_DIR/scripts" "$TMP_DIR/data"
+  cp "$ROOT/scripts/validate_gazetteer.py" "$TMP_DIR/scripts/"
+  cp "$ROOT/data/hcmc_boundary.json" "$TMP_DIR/data/"
+  cp "$ROOT/data/hcmc_gazetteer.json" "$TMP_DIR/data/"
+  cp -R "$ROOT/models/zipformer-vi-70k-int8" "$TMP_DIR/models/"
   cp "$ROOT/tools/healthcheck.py" "$TMP_DIR/tools/"
   cp "$ROOT/tools/coverage.py" "$TMP_DIR/tools/"
   cp "$ROOT/tools/audit_daily.py" "$TMP_DIR/tools/"
   cp "$ROOT/tools/install_monitoring.sh" "$TMP_DIR/tools/"
+  cp "$ROOT/tools/gazetteer_sync.py" "$TMP_DIR/tools/"
+  cp "$ROOT/tools/install_gazetteer_sync.sh" "$TMP_DIR/tools/"
   cp "$ROOT"/deploy/*.service "$TMP_DIR/deploy/"
   cp "$ROOT"/deploy/*.timer "$TMP_DIR/deploy/"
   cp -R "$ROOT/../node-agent" "$TMP_DIR/node-agent"
-  RADIO_IMAGE="$IMAGE" RADIO_RUNTIME_DIR="./runtime" RADIO_MODELS_DIR="./models" RADIO_BIND_ADDR="127.0.0.1" RADIO_DNS_PRIMARY="1.1.1.1" RADIO_DNS_SECONDARY="8.8.8.8" CLOUD_ASR_BACKEND="$CLOUD_ASR_BACKEND" CLOUD_ASR_MODEL="$CLOUD_ASR_MODEL" python3 - "$TMP_DIR/.env" <<'PY'
+  RADIO_IMAGE="$IMAGE" RADIO_RUNTIME_DIR="./runtime" RADIO_MODELS_DIR="./models" RADIO_BIND_ADDR="127.0.0.1" RADIO_DNS_PRIMARY="1.1.1.1" RADIO_DNS_SECONDARY="8.8.8.8" CLOUD_ASR_BACKEND="$CLOUD_ASR_BACKEND" CLOUD_ASR_MODEL="$CLOUD_ASR_MODEL" RADIO_GAZETTEER_SYNC="$RADIO_GAZETTEER_SYNC" RADIO_GAZETTEER_MANIFEST_URL="$RADIO_GAZETTEER_MANIFEST_URL" python3 - "$TMP_DIR/.env" <<'PY'
 import os
 import sys
 from pathlib import Path
@@ -232,6 +249,12 @@ values = {
     "RADIO_DNS_SECONDARY": os.environ["RADIO_DNS_SECONDARY"],
     "ASR_BACKEND": os.environ["CLOUD_ASR_BACKEND"],
     "ASR_MODEL": os.environ["CLOUD_ASR_MODEL"],
+    "RADIO_GAZETTEER_PATH": (
+        "/data/gazetteer/current/hcmc_gazetteer.json"
+        if os.environ["RADIO_GAZETTEER_SYNC"] == "on"
+        else "/app/data/hcmc_gazetteer.json"
+    ),
+    "RADIO_GAZETTEER_MANIFEST_URL": os.environ["RADIO_GAZETTEER_MANIFEST_URL"],
 }
 lines = path.read_text(encoding="utf-8").splitlines()
 index = {line.split("=", 1)[0]: i for i, line in enumerate(lines) if "=" in line}
@@ -244,7 +267,7 @@ for key, value in values.items():
 path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
   tar -C "$TMP_DIR" -czf "$BUNDLE" \
-    docker-compose.yml .env config tools deploy node-agent
+    docker-compose.yml .env config tools deploy node-agent models scripts data
 }
 
 remote_user() {
@@ -289,7 +312,7 @@ deploy_image() {
     --zone="$ZONE" \
     --tunnel-through-iap
   local prepare
-  prepare="sudo rm -rf '$CLOUD_DIR' && sudo mkdir -p '$CLOUD_DIR' '$DATA_MOUNT/runtime' '$DATA_MOUNT/models' && sudo tar xzf /tmp/radio-bundle.tgz -C '$CLOUD_DIR' && sudo chown -R '$user' '$CLOUD_DIR' && sudo ln -sfn '$DATA_MOUNT/runtime' '$CLOUD_DIR/runtime' && sudo ln -sfn '$DATA_MOUNT/models' '$CLOUD_DIR/models' && sudo gcloud auth configure-docker '$LOCATION-docker.pkg.dev' --quiet && cd '$CLOUD_DIR' && sudo docker compose --env-file '$CLOUD_DIR/.env' -f '$CLOUD_DIR/docker-compose.yml' up -d --no-build"
+  prepare="sudo rm -rf '$CLOUD_DIR' && sudo mkdir -p '$CLOUD_DIR' '$DATA_MOUNT/runtime' '$DATA_MOUNT/models' && sudo tar xzf /tmp/radio-bundle.tgz -C '$CLOUD_DIR' && if [ -d '$CLOUD_DIR/models' ]; then sudo cp -a '$CLOUD_DIR/models/.' '$DATA_MOUNT/models/'; sudo rm -rf '$CLOUD_DIR/models'; fi && sudo chown -R '$user' '$CLOUD_DIR' '$DATA_MOUNT/runtime' '$DATA_MOUNT/models' && sudo ln -sfn '$DATA_MOUNT/runtime' '$CLOUD_DIR/runtime' && sudo ln -sfn '$DATA_MOUNT/models' '$CLOUD_DIR/models' && sudo gcloud auth configure-docker '$LOCATION-docker.pkg.dev' --quiet && cd '$CLOUD_DIR' && sudo docker compose --env-file '$CLOUD_DIR/.env' -f '$CLOUD_DIR/docker-compose.yml' up -d --no-build"
   cloud_ssh "$prepare"
   local attempt
   for attempt in $(seq 1 30); do
@@ -325,6 +348,21 @@ install_monitoring() {
   cloud_ssh "sudo bash '$CLOUD_DIR/tools/install_monitoring.sh' --root '$CLOUD_DIR' --user '$MONITORING_USER' --port 8090 --webhook '$RADIO_ALERT_WEBHOOK'"
 }
 
+install_gazetteer_sync() {
+  if [ "$RADIO_GAZETTEER_SYNC" != "on" ]; then
+    cloud_ssh "sudo bash '$CLOUD_DIR/tools/install_gazetteer_sync.sh' --uninstall" >/dev/null 2>&1 || true
+    return 0
+  fi
+  local user
+  user="$(remote_user)"
+  [ -n "$RADIO_GAZETTEER_MANIFEST_URL" ] || {
+    echo "[radio-cloud] gazetteer manifest URL is empty; skipping sync" >&2
+    return 0
+  }
+  cloud_ssh "sudo -u '$user' python3 '$CLOUD_DIR/tools/gazetteer_sync.py' --root '$CLOUD_DIR' --seed-only" || true
+  cloud_ssh "sudo bash '$CLOUD_DIR/tools/install_gazetteer_sync.sh' --root '$CLOUD_DIR' --user '$user' --manifest-url '$RADIO_GAZETTEER_MANIFEST_URL'"
+}
+
 deploy() {
   need_cloud
   ensure_repo
@@ -339,6 +377,7 @@ deploy() {
   deploy_image
   install_agent
   install_monitoring
+  install_gazetteer_sync
 }
 
 remove_cloud() {

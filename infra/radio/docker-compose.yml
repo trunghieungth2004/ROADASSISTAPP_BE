@@ -28,6 +28,139 @@ services:
       retries: 3
       start_period: 40s
 
+  music-gate:
+    profiles:
+      - music-gate
+    image: ${RADIO_KWS_IMAGE:-roadassist-coral-kws:local}
+    build:
+      context: ./coral_kws
+      dockerfile: Dockerfile
+    command:
+      - python
+      - /app/music_gate.py
+    environment:
+      RADIO_MUSIC_BACKEND: coral
+      RADIO_MUSIC_MODE: ${RADIO_MUSIC_MODE:-skip}
+      RADIO_MUSIC_QUEUE_DB: /data/queue.db
+      RADIO_MUSIC_STATE_DB: /data/music-gate/state.db
+      RADIO_MUSIC_MODEL: /models/kws/yamnet_edgetpu.tflite
+      RADIO_MUSIC_LABELS: /models/kws/yamnet_class_map.csv
+      RADIO_MUSIC_INTERVAL: ${RADIO_MUSIC_INTERVAL:-1}
+      RADIO_MUSIC_THRESHOLD: ${RADIO_MUSIC_THRESHOLD:-0.95}
+      RADIO_MUSIC_SPEECH_THRESHOLD: ${RADIO_MUSIC_SPEECH_THRESHOLD:-0.20}
+      RADIO_MUSIC_PORT: 8093
+    volumes:
+      - ${RADIO_RUNTIME_DIR:-./runtime}:/data
+      - ${RADIO_MODELS_DIR:-./models}:/models:ro
+    privileged: true
+    ports:
+      - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8093:8093"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  music-gate-cpu:
+    profiles:
+      - music-gate-cpu
+    image: ${RADIO_MUSIC_CPU_IMAGE:-roadassist-music-gate-cpu:local}
+    build:
+      context: ./coral_kws
+      dockerfile: Dockerfile.cpu
+    command:
+      - python
+      - /app/music_gate.py
+    environment:
+      RADIO_MUSIC_BACKEND: cpu
+      RADIO_MUSIC_MODE: ${RADIO_MUSIC_MODE:-skip}
+      RADIO_MUSIC_QUEUE_DB: /data/queue.db
+      RADIO_MUSIC_STATE_DB: /data/music-gate/state.db
+      RADIO_MUSIC_MODEL: /models/kws/yamnet.tflite
+      RADIO_MUSIC_LABELS: /models/kws/yamnet_class_map.csv
+      RADIO_MUSIC_INTERVAL: ${RADIO_MUSIC_INTERVAL:-1}
+      RADIO_MUSIC_THRESHOLD: ${RADIO_MUSIC_THRESHOLD:-0.95}
+      RADIO_MUSIC_SPEECH_THRESHOLD: ${RADIO_MUSIC_SPEECH_THRESHOLD:-0.20}
+      RADIO_MUSIC_PORT: 8093
+    volumes:
+      - ${RADIO_RUNTIME_DIR:-./runtime}:/data
+      - ${RADIO_MODELS_DIR:-./models}:/models:ro
+    ports:
+      - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8093:8093"
+    restart: unless-stopped
+
+  coral-monitor:
+    profiles:
+      - coral-monitor
+    image: ${RADIO_KWS_IMAGE:-roadassist-coral-kws:local}
+    build:
+      context: ./coral_kws
+      dockerfile: Dockerfile
+    command:
+      - python
+      - /app/coral_monitor.py
+    environment:
+      RADIO_CORAL_MONITOR_MODEL: ${RADIO_CORAL_MONITOR_MODEL:-/models/kws/yamnet_edgetpu.tflite}
+      RADIO_CORAL_MONITOR_INTERVAL: ${RADIO_CORAL_MONITOR_INTERVAL:-5}
+      RADIO_CORAL_MONITOR_PORT: 8092
+    volumes:
+      - ${RADIO_MODELS_DIR:-./models}:/models:ro
+    privileged: true
+    ports:
+      - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8092:8092"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  coral-kws:
+    profiles:
+      - coral
+    image: ${RADIO_KWS_IMAGE:-roadassist-coral-kws:local}
+    build:
+      context: ./coral_kws
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      RADIO_KWS_QUEUE_DB: /data/queue.db
+      RADIO_KWS_MODEL: /models/kws/model_edgetpu.tflite
+      RADIO_KWS_LABELS: /models/kws/labels.json
+      RADIO_KWS_THRESHOLDS: /models/kws/thresholds.json
+      RADIO_KWS_STATE_DB: /data/coral-kws/state.db
+    volumes:
+      - ${RADIO_RUNTIME_DIR:-./runtime}:/data
+      - ${RADIO_MODELS_DIR:-./models}:/models:ro
+    privileged: true
+    ports:
+      - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8092:8092"
+    restart: unless-stopped
+    depends_on:
+      - radio
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
   valhalla:
     profiles:
       - routing

@@ -55,6 +55,23 @@ class WorkerCadenceTests(unittest.TestCase):
             78.0,
         )
 
+    def test_sixty_second_cadence_does_not_alert(self):
+        self.worker.settings.segment_seconds = 60
+        self.worker._note_cadence(
+            "vov91",
+            {
+                "segmentStart": "2026-11-29T04:50:00+00:00",
+                "segmentEnd": "2026-11-29T04:51:00+00:00",
+                "processedAt": "2026-11-29T04:51:10+00:00",
+                "durationSeconds": 60.0,
+                "gapBeforeSeconds": 61.0,
+                "file": "segment-20261129-045000.mp3",
+            },
+            "tin giao thong",
+            {"gate": "keyword_candidate", "decision": {"reason": "ok"}},
+        )
+        self.assertEqual(self.events.events, [])
+
     def test_empty_streak_emits_warning(self):
         for index in range(3):
             self.worker._note_cadence(

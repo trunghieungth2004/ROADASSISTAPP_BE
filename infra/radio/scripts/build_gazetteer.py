@@ -11,9 +11,24 @@ import osmium
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.geocode import haversine_meters, normalise, split_components
+from app.geocode import (
+    haversine_meters,
+    load_hcmc_boundary,
+    normalise,
+    split_components,
+)
 
 DEFAULT_BOUNDS = (10.3, 106.3, 11.2, 107.2)
+DEFAULT_BOUNDARY = ROOT / "data" / "hcmc_boundary.json"
+MAX_COMPONENT_POINTS = 100
+MAX_ENTRY_POINTS = 300
+AMBIGUOUS_SPAN_METERS = 2000
+GENERIC_PATTERNS = (
+    r"^(duong|pho|hem|kiet|ngach|ngo) (so )?\d+[a-z]?$",
+    r"^(duong|pho|hem|kiet|ngach|ngo) so \d+",
+    r"^(quoc lo|tinh lo|huyen lo|dai lo|xa lo|cao toc) \d+[a-z]?$",
+    r"^(cau|ham) so \d+",
+)
 ROAD_CLASSES = {
     "motorway",
     "trunk",
@@ -155,22 +170,6 @@ def display_name(tags: dict[str, str]) -> str:
     return ""
 
 
-def sample_points(
-    coords: list[tuple[float, float]],
-    limit: int = 100,
-) -> list[list[float]]:
-    unique = sorted(
-        {
-            (round(lat, 6), round(lng, 6))
-            for lat, lng in coords
-        }
-    )
-    if len(unique) > limit:
-        step = (len(unique) - 1) / (limit - 1)
-        unique = [unique[round(index * step)] for index in range(limit)]
-    return [[lat, lng] for lat, lng in unique]
-
-
 def sample_way_points(
     coords: list[tuple[float, float]],
     limit: int = 8,
@@ -181,12 +180,60 @@ def sample_way_points(
     return [coords[round(index * step)] for index in range(limit)]
 
 
-def way_span_meters(coords: list[tuple[float, float]]) -> float:
-    lats = [point[0] for point in coords]
-    lngs = [point[1] for point in coords]
-    return haversine_meters(
-        min(lats), min(lngs), max(lats), max(lngs),
-    )
+def generic_name(name: str) -> bool:
+    value = normalise(name)
+    if value in GENERIC_NAMES:
+        return True
+    return any(re.match(pattern, value) for pattern in GENERIC_PATTERNS)
+
+
+def component_span_meters(
+    components: tuple[tuple[tuple[float, float], ...], ...],
+) -> float:
+    span = 0.0
+    for index, component in enumerate(components):
+        for other in components[index + 1:]:
+            distance = min(
+                haversine_meters(point[0], point[1], candidate[0], candidate[1])
+                for point in component
+                for candidate in other
+            )
+            if distance > span:
+                span = distance
+    return span
+
+
+def sample_component(
+    component: tuple[tuple[float, float], ...],
+    limit: int = MAX_COMPONENT_POINTS,
+) -> tuple[tuple[float, float], ...]:
+    if len(component) <= limit:
+        return component
+    if limit <= 1:
+        return (component[0],)
+    step = (len(component) - 1) / (limit - 1)
+    return tuple(component[round(index * step)] for index in range(limit))
+
+
+def sample_components(
+    components: tuple[tuple[tuple[float, float], ...], ...],
+) -> tuple[tuple[tuple[float, float], ...], ...]:
+    total = sum(len(component) for component in components)
+    if total <= MAX_ENTRY_POINTS:
+        return tuple(
+            sample_component(component)
+            for component in components
+        )
+    budget = max(MAX_ENTRY_POINTS, len(components) * 2)
+    sampled = []
+    for component in components:
+        allowance = max(
+            2,
+            round(budget * len(component) / total),
+        )
+        allowance = min(allowance, MAX_COMPONENT_POINTS)
+        sampled.append(sample_component(component, allowance))
+    return tuple(sampled)
 
 
 def aliases_for(tags: dict[str, str], name: str) -> set[str]:
@@ -223,13 +270,24 @@ def aliases_for(tags: dict[str, str], name: str) -> set[str]:
 
 
 class GazetteerBuilder(osmium.SimpleHandler):
-    def __init__(self, bounds: tuple[float, float, float, float], overrides: dict):
+    def __init__(
+        self,
+        bounds: tuple[float, float, float, float],
+        overrides: dict,
+        boundary: object | None = None,
+    ):
         super().__init__()
         self.bounds = bounds
         self.overrides = overrides
+        self.boundary = boundary
         self.nodes: dict[int, tuple[float, float]] = {}
         self.way_centers: dict[int, tuple[float, float]] = {}
         self.features: dict[str, dict] = {}
+
+    def inside(self, lat: float, lng: float) -> bool:
+        if not in_bounds(lat, lng, self.bounds):
+            return False
+        return self.boundary is None or self.boundary.contains(lat, lng)
 
     def add_feature(
         self,
@@ -240,8 +298,6 @@ class GazetteerBuilder(osmium.SimpleHandler):
         osm_id: int,
         points: list[tuple[float, float]] | None = None,
     ) -> None:
-        if not in_bounds(lat, lng, self.bounds):
-            return
         kind = classify(tags)
         if kind is None:
             return
@@ -249,8 +305,18 @@ class GazetteerBuilder(osmium.SimpleHandler):
         if not name:
             return
         key = normalise(name)
-        if len(key) < 4 or key in GENERIC_NAMES or key in EXCLUDED_NAMES:
+        if len(key) < 4 or key in EXCLUDED_NAMES:
             return
+        if points is None:
+            if not self.inside(lat, lng):
+                return
+            points = [(lat, lng)]
+        else:
+            points = [point for point in points if self.inside(*point)]
+            if not points:
+                return
+            lat = sum(point[0] for point in points) / len(points)
+            lng = sum(point[1] for point in points) / len(points)
         aliases = aliases_for(tags, name)
         record = self.features.get(key)
         if record is None:
@@ -262,6 +328,7 @@ class GazetteerBuilder(osmium.SimpleHandler):
                 "kind": kind,
                 "priority": KIND_PRIORITY[kind],
                 "osmIds": [],
+                "manual": False,
             }
             self.features[key] = record
         elif KIND_PRIORITY[kind] > record["priority"]:
@@ -271,7 +338,7 @@ class GazetteerBuilder(osmium.SimpleHandler):
                 record["name"] = name
         record["kinds"][kind] = record["kinds"].get(kind, 0) + 1
         record["aliases"].update(aliases)
-        record["coords"].extend(points or [(lat, lng)])
+        record["coords"].extend(points)
         record["osmIds"].append(f"{osm_type}/{osm_id}")
 
     def node(self, node: osmium.osm.Node) -> None:
@@ -291,18 +358,16 @@ class GazetteerBuilder(osmium.SimpleHandler):
         lat = sum(item[0] for item in coords) / len(coords)
         lng = sum(item[1] for item in coords) / len(coords)
         self.way_centers[way.id] = (lat, lng)
-        points = (
-            sample_way_points(coords)
-            if way_span_meters(coords) > 500
-            else None
-        )
+        inside = [point for point in coords if self.inside(*point)]
+        if not inside:
+            return
         self.add_feature(
             tags_of(way),
             lat,
             lng,
             "way",
             way.id,
-            points,
+            sample_way_points(inside),
         )
 
     def relation(self, relation: osmium.osm.Relation) -> None:
@@ -315,11 +380,12 @@ class GazetteerBuilder(osmium.SimpleHandler):
                 coords.append(self.nodes[member.ref])
             elif member.type == "w" and member.ref in self.way_centers:
                 coords.append(self.way_centers[member.ref])
+        coords = [point for point in coords if self.inside(*point)]
         if not coords:
             return
         lat = sum(item[0] for item in coords) / len(coords)
         lng = sum(item[1] for item in coords) / len(coords)
-        self.add_feature(tags, lat, lng, "relation", relation.id)
+        self.add_feature(tags, lat, lng, "relation", relation.id, coords)
 
     def build(self) -> list[dict]:
         manual_entries = self.overrides.get("entries", [])
@@ -335,36 +401,54 @@ class GazetteerBuilder(osmium.SimpleHandler):
                 "name": name,
                 "aliases": {normalise(alias) for alias in item.get("aliases", []) if alias},
                 "coords": [(float(item["lat"]), float(item["lng"]))],
+                "kinds": {kind: 1},
                 "kind": kind,
                 "priority": KIND_PRIORITY.get(kind, 40),
                 "osmIds": [str(item.get("osmId", "manual"))],
+                "manual": True,
             }
             record["aliases"].add(key)
             self.features[key] = record
         entries = []
         alias_overrides = self.overrides.get("aliases", {})
         for item in self.features.values():
-            lat = sum(coord[0] for coord in item["coords"]) / len(item["coords"])
-            lng = sum(coord[1] for coord in item["coords"]) / len(item["coords"])
+            if not item["coords"]:
+                continue
+            raw_components = split_components(item["coords"])
+            if not raw_components:
+                continue
+            components = sample_components(raw_components)
+            points = tuple(
+                point
+                for component in components
+                for point in component
+            )
+            largest = max(components, key=len)
+            lat = sum(point[0] for point in largest) / len(largest)
+            lng = sum(point[1] for point in largest) / len(largest)
             aliases = set(item["aliases"])
             aliases.update(normalise(alias) for alias in alias_overrides.get(item["name"], []))
             aliases.update(normalise(alias) for alias in alias_overrides.get(normalise(item["name"]), []))
             aliases = {alias for alias in aliases if len(alias) >= 4}
+            if not aliases:
+                continue
             kind = item["kind"]
             kinds = item.get("kinds", {})
             key = normalise(item["name"])
             if kinds.get("road", 0) and not key.startswith(("cau ", "ham ")):
                 kind = "road"
             priority = KIND_PRIORITY.get(kind, item["priority"])
-            points = [
-                (float(point[0]), float(point[1]))
-                for point in sample_points(item["coords"])
-            ]
-            components = split_components(points)
-            if components:
-                largest = components[0]
-                lat = sum(point[0] for point in largest) / len(largest)
-                lng = sum(point[1] for point in largest) / len(largest)
+            generic = generic_name(item["name"])
+            span = component_span_meters(raw_components)
+            ambiguous = generic or (
+                len(raw_components) > 1
+                and span > AMBIGUOUS_SPAN_METERS
+            )
+            in_hcmc = all(
+                self.inside(point[0], point[1])
+                for component in components
+                for point in component
+            )
             entries.append(
                 {
                     "name": item["name"],
@@ -381,6 +465,12 @@ class GazetteerBuilder(osmium.SimpleHandler):
                         [[point[0], point[1]] for point in component]
                         for component in components
                     ],
+                    "ambiguous": bool(ambiguous and not item.get("manual")),
+                    "generic": generic,
+                    "inHcmc": in_hcmc,
+                    "manual": bool(item.get("manual")),
+                    "componentCount": len(components),
+                    "componentSpanMeters": round(span, 1) if span else 0.0,
                 }
             )
         entries.sort(key=lambda entry: (entry["priority"] * -1, entry["name"]))
@@ -392,15 +482,19 @@ def main() -> None:
     parser.add_argument("--pbf", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--overrides", default=str(ROOT / "data" / "gazetteer_overrides.json"))
+    parser.add_argument("--boundary", default=str(DEFAULT_BOUNDARY))
     parser.add_argument("--south", type=float, default=DEFAULT_BOUNDS[0])
     parser.add_argument("--west", type=float, default=DEFAULT_BOUNDS[1])
     parser.add_argument("--north", type=float, default=DEFAULT_BOUNDS[2])
     parser.add_argument("--east", type=float, default=DEFAULT_BOUNDS[3])
     args = parser.parse_args()
+    boundary = load_hcmc_boundary(args.boundary)
+    if boundary is None:
+        raise SystemExit(f"cannot load HCMC boundary: {args.boundary}")
     overrides_path = Path(args.overrides)
     overrides = json.loads(overrides_path.read_text()) if overrides_path.exists() else {}
     bounds = (args.south, args.west, args.north, args.east)
-    builder = GazetteerBuilder(bounds, overrides)
+    builder = GazetteerBuilder(bounds, overrides, boundary)
     builder.apply_file(args.pbf, locations=True)
     entries = builder.build()
     output = Path(args.output)
@@ -411,7 +505,16 @@ def main() -> None:
     kinds = defaultdict(int)
     for entry in entries:
         kinds[entry["kind"]] += 1
-    print(json.dumps({"entries": len(entries), "kinds": dict(sorted(kinds.items()))}, indent=2))
+    print(json.dumps({
+        "entries": len(entries),
+        "kinds": dict(sorted(kinds.items())),
+        "ambiguous": sum(1 for entry in entries if entry["ambiguous"]),
+        "generic": sum(1 for entry in entries if entry["generic"]),
+        "outside": sum(1 for entry in entries if not entry["inHcmc"]),
+        "multiComponent": sum(
+            1 for entry in entries if len(entry["components"]) > 1
+        ),
+    }, indent=2))
 
 
 if __name__ == "__main__":

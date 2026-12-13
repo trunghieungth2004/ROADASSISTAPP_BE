@@ -70,6 +70,24 @@ const valid: Record<string, unknown> = {
   getRoles: {},
   getRoleByUser: {},
   getStatuses: {},
+  radioExtract: {
+    source: {station: "VOH3 FM 95.6"},
+    transcript: "Ngập nặng ở Cầu Sài Gòn",
+    candidates: [{
+      name: "Cầu Sài Gòn",
+      lat: 10.7997,
+      lng: 106.7218,
+      kind: "bridge",
+      points: [[10.7997, 106.7218]],
+      components: [[[10.7997, 106.7218]]],
+      ambiguous: false,
+      generic: false,
+      inHcmc: true,
+      manual: false,
+      componentCount: 1,
+      componentSpanMeters: 0,
+    }],
+  },
 };
 
 describe("schemas accept valid samples", () => {
@@ -79,6 +97,40 @@ describe("schemas accept valid samples", () => {
       expect(error).toBeUndefined();
     });
   }
+});
+
+describe("radio extract schema", () => {
+  it("keeps spatial components", () => {
+    const {error, value} = table.radioExtract.validate({
+      source: {station: "VOH3 FM 95.6"},
+      transcript: "Ngập nặng ở Cầu Sài Gòn",
+      candidates: [{
+        name: "Cầu Sài Gòn",
+        lat: 10.7997,
+        lng: 106.7218,
+        kind: "bridge",
+        points: [[10.7997, 106.7218]],
+        components: [[[10.7997, 106.7218]]],
+        ambiguous: false,
+        generic: false,
+        inHcmc: true,
+        manual: false,
+        componentCount: 1,
+        componentSpanMeters: 0,
+      }],
+    }, {stripUnknown: true});
+    expect(error).toBeUndefined();
+    const candidates = (value as {
+      candidates: Array<{
+        components?: number[][][];
+        ambiguous?: boolean;
+        componentSpanMeters?: number;
+      }>;
+    }).candidates;
+    expect(candidates[0].components).toEqual([[[10.7997, 106.7218]]]);
+    expect(candidates[0].ambiguous).toBe(false);
+    expect(candidates[0].componentSpanMeters).toBe(0);
+  });
 });
 
 describe("schemas reject invalid input", () => {

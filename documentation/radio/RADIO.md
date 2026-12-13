@@ -2,7 +2,7 @@
 
 Setup, sizing and host notes for the radio hazard pipeline. Pipeline
 architecture, deployment modes, extraction, gazetteer and publishing live
-in [PIPELINES.md](./PIPELINES.md#radio-hazard-pipeline).
+in [PIPELINES.md](../backend/PIPELINES.md#radio-hazard-pipeline).
 
 ## Container layout
 
@@ -35,10 +35,17 @@ infra/radio/
   scripts/
     build_gazetteer.py
     build_gazetteer.sh
+    validate_gazetteer.py
     build_segments.py
     compact_segments.py
     build_geo.sh
     convert_model.sh
+  cloud/
+    gazetteer/
+      Dockerfile
+      refresh.py
+      requirements.txt
+      setup.sh
   deploy/
     radio-health.service
     radio-health.timer
@@ -46,16 +53,21 @@ infra/radio/
     radio-coverage.timer
     radio-audit.service
     radio-audit.timer
+    radio-gazetteer.service
+    radio-gazetteer.timer
   tools/
     audit_transcripts.py
     audit_daily.py
+    compare_nodes.py
     coverage.py
     healthcheck.py
     hotspots.py
     location_overrides.py
     rebuild_projection.py
     reprocess.py
+    gazetteer_sync.py
     install_monitoring.sh
+    install_gazetteer_sync.sh
     radiotop/
   config/
     radio.json
@@ -93,22 +105,39 @@ layers: `functions/routes/radioRoutes.ts`,
 `runtime/` holds segments, the recent-audio buffer, `queue.db`, failures,
 transcripts, the dry-run outbox, the `radio.db` incident projection and
 `location-overrides.json`.
-`models/` holds the Hugging Face cache and converted CTranslate2 models. Both
-are mounted from the host and are gitignored. The container runs as UID 1000,
-so `models/` must be writable by that user; `setup.sh` creates both
-directories before Compose starts.
+`models/` holds the Hugging Face cache, converted CTranslate2 models and the
+sherpa-onnx Zipformer model. Both are mounted from the host and are gitignored.
+The container runs as UID 1000, so `models/` must be writable by that user;
+`setup.sh` creates both directories before Compose starts.
 
 The checked-in gazetteer is generated from OSM; the builder and overrides
 live under `scripts/` and `data/`. See
-[PIPELINES.md](./PIPELINES.md#gazetteer) for the build command and coverage.
+[PIPELINES.md](../backend/PIPELINES.md#gazetteer) for the build command and coverage.
+The same pipeline can publish a weekly artifact to GCS and update each node
+during the common downtime:
+
+```bash
+cd infra/radio
+RADIO_GAZETTEER_SYNC=on bash setup.sh -ll
+GCLOUD_PROJECT=roadassistapp-c2e37 bash setup.sh -gazetteer
+```
+
+`RADIO_GAZETTEER_SYNC=on` sets
+`RADIO_GAZETTEER_PATH=/data/gazetteer/current/hcmc_gazetteer.json` and installs
+`radio-gazetteer.timer`. The updater verifies the manifest and SHA-256, runs
+the boundary/schema validation, swaps the artifact atomically, restarts the
+radio service, and rolls back on a failed health check. See
+[PIPELINES.md](../backend/PIPELINES.md#weekly-gazetteer-artifact) and
+[MONITORING.md](MONITORING.md).
 
 ## Local LL quick start
 
 Prerequisites:
 
-- Docker Engine with Compose.
-- 4 CPU cores and 8 GB RAM for PhoWhisper-small; 16 GB recommended for
-  PhoWhisper-medium and for running Valhalla on the same machine.
+- Docker Engine with Compose. On the Pi, `setup.sh -ll` installs Docker,
+  Compose and `acl` automatically.
+- 4 CPU cores and 4 GB RAM for either Zipformer tier; 16 GB recommended for
+  the PhoWhisper-medium fallback and for running Valhalla on the same machine.
 - 50–80 GB free disk.
 - A VOH3 FM 95.6 stream URL.
 - The repo's git-crypt key unlocked, so `config/radio.json` is readable.
@@ -176,33 +205,58 @@ Or use the local wrapper:
 bash setup.sh -ll
 ```
 
-`setup.sh -ll` asks for the model (`small`/`medium`/`large`) and the device
-(`here` or `pi`). The image is always built on the dev machine. For the Pi,
-the script checks SSH/Tailscale reachability, transfers the arm64 image with
-`docker save | ssh docker load`, copies the compose file, `.env` and
-`config/radio.json`, starts Compose and reads `/health` over SSH.
+`setup.sh -ll` asks for the device (`here` or `pi`). For `here`, it builds and
+starts the local node with the 68M Apache Zipformer. For `pi`, it prepares the
+Pi with the 30M small Zipformer and does not start radio:
+
+- installs Docker Engine, Compose, `acl`, `curl` and `rsync`
+- configures Docker log rotation
+- applies the 40 °C fan curve and reboots
+- builds the arm64 image natively on the Pi with `INSTALL_TORCH=0`
+- copies the Zipformer-vi-30M model, config, tools and deploy units
+- writes `.env` from the local `.env` with `ASR_BACKEND=sherpa`,
+  `ASR_CPU_THREADS=4`, `RADIO_SEGMENT_SECONDS=60`, dry-run settings and the Pi
+  model path
+- leaves the radio container stopped
+
+Then run `setup.sh -cutover` to stop the local radio, migrate `radio.db`,
+`queue.db`, location overrides and source state, start the Pi live, and
+install the node agent and monitoring timers.
 
 Non-interactive form:
 
 ```bash
-RADIO_MODEL=small \
 RADIO_DEVICE=pi \
 RADIO_SSH_TARGET=user@host.tailnet \
 RADIO_REMOTE_DIR=~/roadassist-radio \
 bash setup.sh -ll
 ```
 
-Cross-building arm64 requires Docker buildx/QEMU on the dev machine. The
-remote side only needs Docker and the Compose plugin; the script does not
-install them.
+`RADIO_MODEL` is only used by the PhoWhisper fallback; both live nodes use the
+fixed Zipformer tiers.
 
-`RADIO_AGENT=on` (default) installs `roadassist-node-agent.service` after
-the health check, so the host appears in Admin → Engines as a pending node.
-Set `RADIO_AGENT=off` to run the stack without admin control.
+The Pi setup uses native arm64 builds; it does not need buildx/QEMU or
+`docker save`. The default SSH key is `~/.ssh/roadassist_pi`; set
+`RADIO_SSH_KEY` to use another key. Root steps use `ssh -t` and the Pi sudo
+password. Set `RADIO_SUDO_NOPASSWD=1` only when passwordless sudo is already
+configured.
 
-The first build is large because it installs PyTorch and downloads the
-PhoWhisper model on first use. On a Pi, use the official power supply and an
-active cooler for the build and first inference.
+The fan curve is applied by default. Set `RADIO_FAN_CURVE=off` to skip it, or
+use `setup.sh -fan` / `setup.sh -fan-off` to apply or revert it separately.
+`RADIO_INSTALL_TORCH=0` is the default Pi build; the sherpa-onnx and
+faster-whisper backends do not need PyTorch.
+
+On the production deployment, `RADIO_SEGMENT_SECONDS=60` on the Pi. The Pi
+runs VOV91 and VOH3 as the sole live broadcaster. The local x86 is an offline
+replay/benchmark lab, not a required 24/7 mirror; start it on demand for
+same-audio A/B tests. VOV91's configured music/quiet window is 02:00–06:00
+local and VOH3 is off-air 23:00–05:00 local. Override the Pi default with
+`RADIO_PI_SEGMENT_SECONDS`.
+
+`RADIO_AGENT=on` (default) installs `roadassist-node-agent.service` during
+cutover, so the host appears in Admin → Engines as a pending node. Set
+`RADIO_AGENT=off` to run without admin control. `RADIO_MONITORING=on` installs
+the radio health, coverage and audit timers.
 
 Check health:
 
@@ -283,7 +337,7 @@ The worker processes only closed segments, keeps one segment for a 5-second
 overlap with the next window, and retries failed jobs through the SQLite
 queue. The last file is finalized after 15 seconds without a newer segment.
 `GET /health` reports queue depth and the oldest pending job. See
-[PIPELINES.md](./PIPELINES.md#capture-and-queue) for the full flow.
+[PIPELINES.md](../backend/PIPELINES.md#capture-and-queue) for the full flow.
 
 Retention defaults:
 
@@ -305,12 +359,140 @@ by count. Set a cap to `0` to disable it. `GET /health` reports
 ## Multiple sources
 
 `config/sources.json` defines all streams. One container runs one shared ASR
-model and one queue with per-source priorities. VOH3 is primary; VOV Giao
-thông TP.HCM 91.0 is the second source:
+model and one queue with per-source priorities. The current deployment runs
+both sources:
+
+- Pi production: VOV91 + VOH3 at 60 seconds, live publishing.
+- Local lab: optional on-demand VOV91 + VOH3 at 60 seconds, dry-run, no
+  publishing. It is not part of the production path.
+
+The VOV91 stream is:
 
 ```text
 https://play.vovgiaothong.vn/live/gthcm3/playlist.m3u8
 ```
+
+### Node roles
+
+The Pi is the live production node and the sole broadcaster. The local x86 is
+an offline replay/benchmark lab: it can run the 68M Zipformer on demand, keep
+an independent projection and audio features, and never publishes. Local
+capture coverage is not a production requirement.
+
+Older single-source deployments can still use `setup.sh -multi` or
+`-cutover` to give each node one source. The current production layout does
+not use that split.
+
+`setup.sh` keeps the full stream list in `config/sources.full.json` and writes
+only the selected source into each node's `config/sources.json`. It also sets a
+unique `RADIO_NODE_ID` and `RADIO_ENGINE_ID`, for example
+`node-local-voh3` and `node-pi-vov91`.
+
+`-multi` prepares the Pi and starts it live **without** stopping local or
+migrating the local database. `-cutover` remains the single-node migration path.
+Each node keeps its own `runtime/radio.db`; the API is the shared incident view
+and performs cross-station duplicate suppression.
+
+The Pi can also run both sources itself at 60-second segments:
+
+```text
+RADIO_SOURCE=voh3,vov91
+```
+
+Use equal source priority when both run on one node so one stream does not
+starve the other.
+
+### Two-source monitor
+
+`radio-two-source.service` polls `/health` every five minutes and appends
+queue, publish queue, CPU, temperature, throttling and per-source cadence to
+`runtime/two-source-monitor.jsonl`. The monitoring installer creates and
+starts it when `RADIO_MONITORING=on`; `Restart=always` keeps it alive across
+poll failures and reboots.
+
+The first version of this monitor was a manually started shell loop with
+`end=now+86400`. It wrote its last sample after exactly 24 hours, on
+2026-12-13 08:51 Asia/Ho_Chi_Minh, because setup never installed it and nothing restarted
+it. The service replaces that loop and has no fixed lifetime. A failed poll
+now appends an error row instead of silently skipping the sample.
+
+```bash
+systemctl status radio-two-source.service
+journalctl -u radio-two-source.service -n 50 --no-pager
+tail -f runtime/two-source-monitor.jsonl
+```
+
+### Local offline lab
+
+The local x86 host can be started on demand for same-audio replay, 68M ASR
+benchmarks and geocoding comparisons. It is not a 24/7 verification node:
+
+```text
+RADIO_SOURCE=voh3,vov91
+RADIO_SEGMENT_SECONDS=60
+RADIO_DRY_RUN=true
+RADIO_PUBLISH_ENABLED=false
+ASR_MODEL=/models/zipformer-vi-70k-int8
+ASR_CPU_THREADS=8
+RADIO_MUSIC_MODE=shadow
+RADIO_EXTRACTOR=gemini
+```
+
+The local `shadow` music mode transcribes music segments too, so the Pi’s
+skipped segments can be checked against a local transcript. Start the local
+lab only for a replay window; it never publishes to the API and keeps its own
+projection, outbox and audio features.
+
+The lab can be retired without deleting data:
+
+```bash
+cd infra/radio
+docker compose down
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-two-source.service
+systemctl --user disable --now radio-gazetteer.timer
+sudo systemctl disable --now roadassist-node-agent.service
+docker image prune -a -f
+docker builder prune -f
+```
+
+`docker compose down` keeps the bind-mounted `runtime/` and `models/`
+directories. Start the lab again with `docker compose up -d` and re-enable
+only the timers needed for that replay window. The Pi is never stopped by this
+procedure.
+
+Match the two nodes by source and nearest segment start when the local lab is
+running:
+
+```bash
+python tools/verify_audio.py \
+  --pi /path/to/pi/music-gate/state.db \
+  --local runtime/music-gate/state.db \
+  --out runtime/audio-verification.json
+```
+
+The report compares siren, horn, skid, crash, traffic-noise, jingle, theme,
+background-music and singing scores between the Coral and CPU gates.
+
+Incident extraction can be compared separately:
+
+```bash
+python tools/verify_incidents.py \
+  --pi /path/to/pi/radio.db \
+  --local runtime/radio.db \
+  --out runtime/incident-verification.json
+```
+
+It matches reports by source and nearest segment start, then reports type,
+state and location-label agreement. The local lab is a cross-check, not
+ground truth.
+
+The API radio rate limits are global (`RADIO_MAX_PER_HOUR`,
+`RADIO_MAX_CONGESTION_PER_HOUR`). The Pi is the only node publishing, so size
+them for one broadcaster; a temporary local replay must stay in dry-run mode.
+
+If the local host cannot reach VOH3 because the stream is geo/IP-bound, it will
+return 403 even though VOV91 works. That is expected for an offline lab; use a
+Vietnamese relay/proxy only when a VOH3 replay is needed.
 
 Sources can be enabled or disabled without restarting the container:
 
@@ -345,9 +527,11 @@ Each source keeps its own recent-audio buffer under
 }
 ```
 
-`alert` is `gap` when the last segment followed more than
-`RADIO_GAP_WARN_SECONDS` of missing audio, and `empty` when the source has
-`RADIO_EMPTY_STREAK_WARN` consecutive empty or too-short transcripts.
+`alert` is `gap` when the last segment followed more than the effective gap
+threshold, and `empty` when the source has `RADIO_EMPTY_STREAK_WARN`
+consecutive empty or too-short transcripts. The effective threshold is
+`max(RADIO_GAP_WARN_SECONDS, 1.5 × RADIO_SEGMENT_SECONDS)`, so 60-second
+segments use 90 seconds instead of the 45-second default.
 
 ### Broadcast windows and CPU
 
@@ -384,6 +568,11 @@ container from about 177% CPU to about 2.5% outside the windows.
 
 `runtime/outbox` keeps publish decisions for audit. The retention sweep removes
 files older than 7 days and trims to 500 files.
+
+Incidents older than `RADIO_PUBLISH_MAX_AGE_SECONDS` (default 1200) are not sent
+as live flags. They stay in `runtime/radio.db` and `runtime/outbox` with a
+`stale` or `stale_queue` decision, so backlog processing cannot create
+hours-old accident alerts. Set it to `0` to publish without an age check.
 
 ### Publish retry queue
 
@@ -422,12 +611,55 @@ It creates `tools/radiotop/.venv` on first run. Options:
 ./radiotop --url http://127.0.0.1:8090 --env-file .env
 ```
 
+### Remote TUI from another computer
+
+The Pi control API stays bound to `127.0.0.1:8090`. Forward it over SSH
+instead of exposing it:
+
+```bash
+cd infra/radio
+tools/radiotop/pi-tui.sh --tz-offset 7
+```
+
+The helper opens `127.0.0.1:18090` on this computer to the Pi's
+`127.0.0.1:8090`, reads `RADIO_CONTROL_SECRET` from the local `.env` (the Pi
+`.env` was copied from it), starts `radiotop`, and closes the tunnel when the
+TUI exits. It defaults to `archlinux@192.168.50.237` and
+`~/.ssh/roadassist_pi`; override with `RADIO_PI_TARGET` and `RADIO_SSH_KEY`.
+Use `RADIO_TUI_PORT` if `18090` is busy.
+
+For a one-shot snapshot:
+
+```bash
+tools/radiotop/pi-tui.sh --once --tz-offset 7
+```
+
+Manual equivalent:
+
+```bash
+ssh -N -L 18090:127.0.0.1:8090 \
+  -i ~/.ssh/roadassist_pi archlinux@192.168.50.237
+```
+
+In a second terminal:
+
+```bash
+cd infra/radio
+./radiotop --url http://127.0.0.1:18090 --env-file .env --tz-offset 7
+```
+
+Use `18090`, not `8090`, so the tunnel does not collide with a local radio
+rollback stack. The tunnel is encrypted and the Pi API is not exposed beyond
+the Pi's loopback interface. Pressing `p` pauses publishing on the live Pi;
+use it deliberately.
+
 The bottom pane defaults to all active states; the header shows confirmed,
 watch, supporting, cleared, rejected, out-of-scope, duplicate and stale
 counters. Press `c` to filter confirmed/watch/etc. The full decision stream is
 under the Events tab. The incident table `Aired` column is the segment start
 time, not the processing time. `Gap` shows a warning when the segment followed
-more than 45 seconds of missing audio. The incident table appends `+N` to a
+more than the effective gap threshold: 45 seconds by default, 90 seconds for
+60-second segments. The incident table appends `+N` to a
 location when the same event carries additional labels, and the detail view
 lists them under `also`. Grouped view shows one representative per event; raw
 view shows every label. Rejected incidents show a short reason in the table
@@ -581,17 +813,18 @@ counts, gate actions and reasons, plus per-source cadence:
 ```
 
 The gap count compares consecutive `segmentStart` values, so processing delay
-does not look like missing audio. The default threshold is 45 seconds and can
-be changed with `--gap-threshold`.
+does not look like missing audio. The default threshold is 45 seconds, scaled
+to at least 1.5× the segment length (90 seconds for 60-second segments), and
+can be changed with `--gap-threshold`.
 
 ## Transcripts and gate
 
 Every captured segment is written to
 `runtime/transcripts/<source>/YYYY-MM-DD.jsonl`, including empty transcripts.
-One record is normally produced per 30-second segment, but the cadence is not
+One record is normally produced per captured segment, but the cadence is not
 a guaranteed heartbeat:
 
-- ffmpeg segment boundaries are usually 29–31 seconds;
+- ffmpeg segment boundaries are usually 59–61 seconds for 60-second segments;
 - a stream reconnect can skip or truncate a segment;
 - a stopped container or disabled source produces no segments;
 - a source returning 403 or 404 produces no segments;
@@ -609,8 +842,8 @@ Each transcript record now carries:
 
 `segmentStart` comes from the segment filename, `segmentEnd` from the file
 mtime, and `processedAt` is set after ASR. A missing segment shows up as a
-`gapBeforeSeconds` value above `RADIO_GAP_WARN_SECONDS`; the worker also emits
-a `gap` event and an `empty_streak` event after three empty or too-short
+`gapBeforeSeconds` value above the effective gap threshold; the worker also
+emits a `gap` event and an `empty_streak` event after three empty or too-short
 segments.
 
 Audio is still deleted unless `RADIO_KEEP_AUDIO=true`, but the worker keeps a
@@ -839,13 +1072,42 @@ moved to `flags_archive` and deleted from the live `flags` collection by the
 |---|---:|---:|---:|---:|---|
 | PhoWhisper-tiny | 39M | 2–4 GB | 1–2 vCPU | <0.5 GB | Experiments only |
 | PhoWhisper-base | 74M | 2–4 GB | 2 vCPU | <0.5 GB | Quick tests |
-| PhoWhisper-small | 244M | 4–8 GB | 2 vCPU | ~0.5–1 GB | Recommended starter |
-| PhoWhisper-medium | 769M | 8–16 GB | 4 vCPU | ~1–2 GB | Better street names |
+| PhoWhisper-small | 244M | 4–8 GB | 2 vCPU | ~0.5–1 GB | Fallback baseline |
+| PhoWhisper-medium | 769M | 8–16 GB | 4 vCPU | ~1–2 GB | Offline cross-check |
 | PhoWhisper-large | 1.55B | 16–32 GB | 8 vCPU or GPU | ~2–4 GB | Not needed for one station |
+| **Zipformer-30M int8** | **30M** | **~1 GB** | **4 vCPU** | **~35 MB** | **Pi small tier; NC-ND** |
+| **Zipformer-68M 70k int8** | **68M** | **~1 GB** | **4–8 vCPU** | **~74 MB** | **Local/backlog medium tier; Apache-2.0** |
+
+The Pi uses the sherpa-onnx Zipformer-30M int8 model. It measured 9.64×
+realtime on the Pi 5 with four threads, compared with about 0.5× for
+PhoWhisper-small, and matched PhoWhisper-small location recall on the benchmark
+set. The selected local/backlog tier is the Apache-2.0 68M model, which runs at
+about 65× locally and is a near-tie with the 30M model. See
+[ASR_BENCHMARKS.md](./ASR_BENCHMARKS.md) for the full comparison.
+
+Pi:
+
+```text
+ASR_BACKEND=sherpa
+ASR_MODEL=/models/zipformer-vi-30m-int8
+ASR_CPU_THREADS=4
+```
+
+Local/backlog:
+
+```text
+ASR_BACKEND=sherpa
+ASR_MODEL=/models/zipformer-vi-70k-int8
+ASR_CPU_THREADS=8
+```
+
+The optional sherpa file overrides are `ASR_SHERPA_ENCODER`,
+`ASR_SHERPA_DECODER`, `ASR_SHERPA_JOINER`, `ASR_SHERPA_TOKENS` and
+`ASR_SHERPA_DECODING`.
 
 The `transformers` backend loads PhoWhisper directly and works on ARM64
-with PyTorch CPU wheels. For live capture use `faster-whisper` with a
-CTranslate2 int8 model:
+with PyTorch CPU wheels. For local capture or offline work, use
+`faster-whisper` with a CTranslate2 int8 model:
 
 ```bash
 bash scripts/convert_model.sh small
@@ -868,20 +1130,30 @@ faster-whisper decodes silence-aligned windows of at most 24 seconds instead
 of the whole segment. This keeps every decode inside the model's 30-second
 window and avoids dropped tails at long-form boundaries.
 
-Measured on the current 24-thread CPU host for the 38-second test clip:
+Measured on the 24-thread x86 host and the Pi 5:
 
-| Runtime | Model | Time |
-|---|---|---:|
-| Transformers | PhoWhisper-medium | ~3–5 min |
-| faster-whisper int8 | PhoWhisper-medium | ~25 s |
-| faster-whisper int8 | PhoWhisper-small | ~9–18 s |
+| Runtime | Model | Device | RTF |
+|---|---|---|---:|
+| Transformers | PhoWhisper-medium | x86 | much slower than realtime |
+| faster-whisper int8 | PhoWhisper-medium | x86 | 3.56× |
+| faster-whisper int8 | PhoWhisper-small | x86 | 5.68× |
+| faster-whisper int8 | PhoWhisper-small | Pi 5 | ~0.5× |
+| faster-whisper int8 | PhoWhisper-base | x86 | 30.03× |
+| sherpa-onnx int8 | Zipformer-30M | x86 | 70.86× |
+| sherpa-onnx int8 | Zipformer-30M | Pi 5 | 9.64× |
+| sherpa-onnx int8 | Zipformer-68M 70k | x86 | 65.01× |
+| sherpa-onnx fp32 | Zipformer-68M 70k | x86 | 57.27× |
 
-Use small for live capture and medium for offline re-transcription. The
-image pins `av<19` because faster-whisper 1.2.1 does not support PyAV 19.
+Use the 30M Zipformer for live Pi capture and the 68M int8 Zipformer for
+local/backlog work. PhoWhisper-medium is only useful as an offline cross-check;
+on the real-radio benchmark it tied PhoWhisper-small and did not approach
+Zipformer accuracy. The image pins `av<19` because faster-whisper 1.2.1 does not
+support PyAV 19.
 
 The first model download goes into `models/huggingface`; converted models
-go under `models/phowhisper-*-ct2`. Mount the directory so rebuilds and
-restarts do not download or convert again.
+go under `models/phowhisper-*-ct2`. The Zipformer files live in
+`models/zipformer-vi-30m-int8`. Mount the directory so rebuilds and restarts
+do not download or convert again.
 
 ## Disk sizing
 
@@ -889,6 +1161,8 @@ restarts do not download or convert again.
 |---|---:|
 | OS and runtime | 10–15 GB |
 | Docker images and build cache | 5–15 GB |
+| Zipformer-vi-30M int8 | ~35 MB |
+| Zipformer-68M 70k int8 | ~74 MB |
 | PhoWhisper-medium int8 | 1–2 GB |
 | Audio buffer, 7 days | ~5 GB |
 | Logs, temp, transcode | 3–8 GB |
@@ -900,93 +1174,271 @@ tight.
 
 ## Raspberry Pi 5
 
-The Pi 5 can run the radio pipeline and Valhalla, but memory and thermals are
-the constraints.
+This deployment uses the Pi 5 as the radio host only. Routing stays in Cloud
+Run.
 
-| Pi 5 | Radio pipeline | Valhalla | Verdict |
-|---|---|---|---|
-| 4 GB | PhoWhisper-tiny/base | Not recommended | Too tight |
-| 8 GB | PhoWhisper-small | Tight | Radio only, or Valhalla only |
-| 16 GB | PhoWhisper-small/medium | HCMC extract | Recommended combined host |
+| Pi 5 | Radio pipeline | Verdict |
+|---|---|---|
+| 4 GB | Zipformer-vi-30M | Workable, tight with Valhalla |
+| 8 GB | Zipformer-vi-30M | Recommended |
+| 16 GB | Zipformer-vi-30M + Valhalla | Headroom |
 
 ### Memory budget
 
 | Component | Approx RAM |
 |---|---:|
 | Raspberry Pi OS + Docker | 1–2 GB |
-| Valhalla, HCMC tiles | 1–3 GB |
-| PhoWhisper-small | 2–3 GB |
-| PhoWhisper-medium | 4–6 GB |
+| Zipformer-vi-30M int8 | ~0.5–1 GB |
 | Python worker + ffmpeg | 1 GB |
 | Headroom | 2 GB |
 
-16 GB is the comfortable configuration. On 8 GB, use PhoWhisper-small and
-avoid running Valhalla alongside it.
+### Coral USB KWS sidecar
 
-### Valhalla on the Pi
+The Coral USB Accelerator is wired as a priority-triage path, not as a second
+ASR engine. The current model is **not accurate enough for production**; the
+sidecar is disabled by default and must run in shadow mode
+(`RADIO_KWS_PRIORITY=0`) until a held-out real-radio test passes. It never
+filters or deletes audio.
 
-The `ghcr.io/valhalla/valhalla:latest` image is multi-architecture and has an
-`arm64` manifest, so the Pi can run the same engine image. The cost is tile
-build time and memory.
+Hardware and runtime:
 
-- Do not build the full Vietnam extract on the Pi unless you have time and
-  patience. Use an HCMC-only `.osm.pbf`.
-- Put the HCMC extract at `infra/valhalla/region.osm.pbf` before building.
-- Building tiles on a Pi can take hours and several GB of RAM; monitor
-  temperature and free memory.
-- The existing `infra/valhalla/setup.sh` fetches the Vietnam extract by
-  default. For the Pi, build the image directly with Docker Compose or set
-  `VALHALLA_OSM_URL` to the HCMC extract and run the local mode.
-- The Valhalla container uses two threads by default. On a 4-core Pi, leave
-  two cores for ASR or pin the containers with `cpuset`.
+- The Coral enumerates as `18d1:9302 Google Inc.` on USB 3.0 at 5000M.
+- The compiled keyword models map all operators to the Edge TPU. The runtime
+  image uses `libedgetpu1-std` 16.0 and `tflite_runtime` 2.17.1 on Python 3.12
+  arm64.
+- Measured Coral latency is about 19–21 ms per 2-second window, 22–25 ms p95.
+  A 30-second segment is about 1.1 seconds of Coral time; a 60-second segment is
+  about 2.3 seconds at a 0.5-second hop.
 
-The radio Compose file includes an optional `valhalla` profile:
+Measured accuracy on the 2026-12-11 held-out set:
+
+- 69 real radio segments, 3 with keyword ground truth: `un_tac` + `tai_nan`,
+  `cao_toc`, and `chay`.
+- The 9-class DS-CNN trained on TTS, VIVOS and real radio still collapsed to
+  `negative`; every keyword score was at or below 0.125.
+- The best binary model at 0.85 threshold detected 2 of 3 keyword segments, with
+  8.7% precision and 31.8% false-positive rate. At 0.5 it detected 3 of 3 but
+  flagged 57 of 66 negative segments.
+- A radio-only binary model had no separation: max keyword 0.254 versus max
+  negative 0.281. A 1-second radio-only model also had identical positive and
+  negative means.
+- In live shadow mode, 12 of 22 scored segments would have been promoted at
+  0.85, and Pi load rose from ~5.2 to ~7.1. The sidecar was stopped to protect
+  ASR throughput.
+- The earlier “`un_tac` hit” was a 0.2266 low-confidence argmax, not a
+  detection. The 0.9765 mean top score was dominated by negative windows.
+
+The sidecar mounts the radio runtime read-write because it can update
+`jobs.priority` in `runtime/queue.db`. It starts only with the `coral` Compose
+profile. `RADIO_KWS_ENABLED=off` is the default; `setup.sh -ll` only prepares it
+when the model exists and the flag is explicitly `on`.
+
+Build and inspect:
 
 ```bash
-docker compose --profile routing up -d
+cd infra/radio
+RADIO_KWS_ENABLED=on RADIO_KWS_PRIORITY=0 bash setup.sh -ll
+ssh -i ~/.ssh/roadassist_pi archlinux@192.168.50.237 \
+  'curl -fsS http://127.0.0.1:8092/health | python3 -m json.tool'
 ```
+
+From this computer, forward the sidecar port:
+
+```bash
+ssh -N -L 18092:127.0.0.1:8092 \
+  -i ~/.ssh/roadassist_pi archlinux@192.168.50.237
+curl -fsS http://127.0.0.1:18092/health | python3 -m json.tool
+```
+
+Keep `RADIO_KWS_PRIORITY=0` for shadow data collection. Do not set it to 100
+until a new held-out test shows high recall with acceptable precision. Filter
+mode stays disabled regardless.
+
+The Pi is the live ASR host. With the Zipformer-30M int8 backend it measured
+9.64× realtime on four threads for one VOV91 60-second source. The local x86
+host measured 70.86× on the same model and 65.01× on the Apache-2.0 68M model,
+which is the local/backlog tier. The previous PhoWhisper-small Pi baseline
+measured about 0.5× and could not keep up with one live source.
+
+A compact QuartzNet-style character CTC was also built and compiled for the
+Edge TPU (2.61 MiB, all operators mapped). On the held-out radio set it scored
+50.6% CER, 87.0% WER, and 6.5% exact keyword recall. It is not deployed; the
+audio and transcripts are not sufficient for a 2.4M-parameter CTC model.
+
+### Coral monitor and TUI resources
+
+The Pi runs a lightweight `coral-monitor` service that exercises the Edge TPU
+and reports latency, model shape, USB bus/speed and online status. It does not
+touch the ASR queue and uses negligible CPU.
+
+```bash
+docker compose --profile coral-monitor up -d coral-monitor
+curl -fsS http://127.0.0.1:8092/health | python3 -m json.tool
+```
+
+`RADIO_CORAL_HEALTH_URL` points the radio `/health` payload at that service.
+`setup.sh -multi` enables the monitor when
+`models/kws/model_edgetpu.tflite` exists and starts it with the radio.
+
+The TUI resource area sits directly above the Incidents/Events table:
+
+- Local/x86: one wide **HOST RESOURCES** box with CPU, load, RAM, disk,
+  temperature and queue age.
+- Pi: 50:50 **PI RESOURCES** and **CORAL TPU** boxes. The Coral box shows
+  online/offline, USB speed, model, mean/p95 latency and run count.
+
+### YAMNet music gate
+
+The music gate is a separate sidecar so the Edge TPU consumer and the ASR
+worker stay isolated.
+
+- Pi: `music-gate` profile, Coral YAMNet.
+- Local/cloud: `music-gate-cpu` profile, CPU YAMNet.
+- Modes: `shadow` records scores without changing the queue; `skip` marks
+  pure-music pending jobs as `SKIPPED` so they never reach ASR or the extractor.
+- Conservative rule: music fraction ≥ 0.95 and max Speech < 0.20.
+- Scores are stored in `runtime/music-gate/state.db`.
+- Shadow features are stored in the `features` table: `source_id`, maximum
+  siren/horn/skid/crash/traffic-noise/jingle/theme/background-music/singing
+  scores, and the top YAMNet classes per segment. These do not change the
+  queue, priority or publish path.
+- Live jobs wait `RADIO_JOB_CLAIM_GRACE_SECONDS` (default 8) before the ASR
+  worker claims them, so the gate can score new segments first. The gate polls
+  every second by default. Backlog jobs are already older than the grace and
+  are unaffected.
+- `/health` reports `skipped` only for queue rows the gate actually changed,
+  and `missed` for music-only jobs that the ASR worker had already claimed.
+
+The audit runner `coral_kws/music_audit.py` captures a stream, cuts 60-second
+segments, scores them with the same YAMNet model, retains the audio and writes
+`scores.jsonl`. The Coral can only be opened by one process, so stop the
+production gate before a Coral audit and restart it afterwards:
+
+```bash
+docker stop roadassist-radio-music-gate-1
+docker run --rm --privileged \
+  -v "$PWD/runtime:/data" \
+  -v "$PWD/models:/models:ro" \
+  -v "$PWD/coral_kws/music_audit.py:/app/music_audit.py:ro" \
+  roadassist-coral-kws:local python /app/music_audit.py \
+  --url https://ice1.somafm.com/dronezone-128-mp3 \
+  --label music-positive --minutes 10
+docker start roadassist-radio-music-gate-1
+```
+
+Use the CPU image with `RADIO_MUSIC_BACKEND=cpu` and
+`RADIO_MUSIC_MODEL=/models/kws/yamnet.tflite` for a model-only audit without
+the Coral.
+
+The live Pi filter was audited on 2026-12-13 over 3,378 scored segments:
+
+- 679 segments were music-only; 653 were actually skipped (96.17%).
+- 26 music-only segments reached ASR because the old 3-second claim grace let
+  the worker win the race. The 8-second grace and 1-second poll close that gap.
+- Across skipped segments, 71,636 YAMNet windows were Music and 61 were
+  Speech (0.085%); no skipped segment crossed the 0.20 Speech keep threshold.
+- No skipped segment had traffic-noise evidence. Sparse siren/horn/crash
+  scores were sound effects inside music.
+
+Initial 2026-12-12 checks also found no speech skipped: an instrumental stream
+lost 8 of 11 segments, a VOV91 control lost only 3 pure-music segments, and
+all speech or mixed segments were kept. See
+[YAMNET_AUDIT.md](YAMNET_AUDIT.md) for the full report and reproduction.
+
+The gate is conservative: it misses some music rather than risk skipping
+speech. Lower `RADIO_MUSIC_THRESHOLD` only if the extra ASR load matters more
+than that safety margin.
+
+```bash
+# Pi Coral filter
+docker compose --profile music-gate up -d music-gate
+
+# local CPU lab filter
+docker compose --profile music-gate-cpu up -d music-gate-cpu
+
+curl -fsS http://127.0.0.1:8093/health | python3 -m json.tool
+```
+
+The TUI resource box shows `music <mode> scored <n> music <n> skip <n>`.
+The audit report is read-only:
+
+```bash
+python3 tools/yamnet_filter_audit.py \
+  --state runtime/music-gate/state.db \
+  --queue runtime/queue.db \
+  --transcripts runtime/transcripts \
+  --output runtime/audit/yamnet-filter.json
+```
+`RADIO_MUSIC_HEALTH_URL` connects the radio `/health` payload to the gate.
+
+### Fan curve
+
+`setup.sh -ll` applies a steep fan curve on the Pi 5 and reboots:
+
+- 50% minimum, never off
+- 75% at 35 °C
+- 88% at 38 °C
+- 100% at 40 °C
+- 3 °C hysteresis prevents rapid toggling
+
+The Pi runs in the mid-40s to mid-50s °C depending on ASR load, so the fan
+reaches 100% and is noticeably louder. It steps down only after the SoC cools
+below the hysteresis bands. Watch `vcgencmd measure_temp` and keep
+`vcgencmd get_throttled` at `0x0`.
+
+Use `setup.sh -fan` to apply and reboot, or `setup.sh -fan-off` to restore the
+default curve. The config is written under `[pi5]` in
+`/boot/firmware/config.txt`; cleanup restores the default.
 
 ### Storage and cooling
 
-- Use NVMe over USB or a PCIe HAT; SD cards are not suitable for 24/7
-  writes.
-- Use the official 27 W USB-C power supply.
-- Use an active cooler; sustained ASR and Valhalla will heat the SoC.
-- Use Ethernet rather than Wi-Fi for stream stability.
-- Add a UPS if the Pi is the routing engine; power loss otherwise takes
-  routing down.
-- Watch `vcgencmd measure_temp`, `free -h` and `docker stats` during the
-  first week; throttling shows up as a sudden real-time-factor drop.
+- This deployment starts on the 64 GB SD card. Configure Docker log rotation
+  (`max-size=10m`, `max-file=3`), keep the radio retention caps, and back up
+  `runtime/radio.db`, `runtime/queue.db`, location overrides, `.env` and
+  `config/` daily.
+- Move Docker's data-root and the app root to an NVMe or USB SSD when one is
+  available. The app root is `/home/archlinux/roadassist-radio`; do not hardcode
+  SD-only paths.
+- Use the official 27 W USB-C power supply, an active cooler and Ethernet.
+- Monitor `df -h`, `docker system df` and `dmesg` for SD I/O errors.
 
-### Networking
+### Networking and routing
 
-- The radio pipeline only needs outbound HTTPS to the stream, Hugging Face
-  and the backend publish endpoint. No inbound port is required.
-- If the Pi becomes the production Valhalla engine, expose it through a
-  Cloudflare Tunnel or Tailscale Funnel, not a raw port forward.
-- Put authentication in front of the tunnel if possible.
-- Keep the Cloud Run Valhalla service as a fallback and switch
-  `VALHALLA_URL` when needed.
+- The radio pipeline needs outbound HTTPS to the streams, Hugging Face and the
+  backend publish endpoint. No inbound port is required.
+- Valhalla stays on Cloud Run in this setup. The Pi does not run routing or a
+  routing tunnel.
+- If routing moves to the Pi later, build tiles off-Pi where possible and expose
+  the engine through Tailscale or a Cloudflare Tunnel with authentication.
 
 ### Recommended Pi sequence
 
-1. Run the radio pipeline in `LL` with PhoWhisper-small on peak windows.
-2. Measure temperature, real-time factor and memory for a week.
-3. Move to PhoWhisper-medium only if street names are weak and the Pi has
-   headroom.
-4. Add Valhalla using an HCMC extract, with CPU pinning and a tunnel.
-5. Keep the cloud engine as fallback until the Pi has proven reliable.
+1. Apply the fan curve with `setup.sh -fan`, or let `-ll` apply it.
+2. Run `setup.sh -ll` to install prerequisites, build natively and prepare the
+   Pi. During a fresh cutover the local radio stays live until cutover.
+3. Confirm the Pi Zipformer benchmark on a 60-second dense sample. The measured
+   Pi 5 result is 9.64× realtime on four threads, enough for one live VOV91
+   source at 60-second segments. The local x86 host measured 70.86× on the 30M
+   model and 65.01× on the 68M local/backlog model.
+4. Run `setup.sh -cutover` to stop local, migrate the databases and queue,
+   start the Pi live, and install agent/monitoring.
+5. Confirm `/health` reports `dry_run=false`, `publish_enabled=true`, worker and
+   capture running, and `publishQueue` draining.
+6. Monitor temperature, fan speed, memory and the queue for 24–48 hours. If the
+   queue age keeps rising, re-activate the local x86 as a temporary primary
+   and keep the Pi for capture plus Coral priority triage. The local stack
+   stays stopped as a rollback target until that decision is made.
 
 ## LC and CC
 
 `LC` builds locally, pushes to Artifact Registry and runs the stack on a GCE
 VM. `CC` builds with Cloud Build and deploys the same VM. Full provisioning
 details, prerequisites, VM defaults, secrets and access live in
-[DEPLOY.md](./DEPLOY.md#radio-cloud-provisioning).
+[DEPLOY.md](../operations/DEPLOY.md#radio-cloud-provisioning).
 
 ```bash
-RADIO_MODEL=small bash setup.sh -lc
-RADIO_MODEL=small bash setup.sh -cc
+bash setup.sh -lc
+bash setup.sh -cc
 ```
 
 The cloud VM uses a persistent disk:
@@ -996,9 +1448,9 @@ The cloud VM uses a persistent disk:
 /data/models
 ```
 
-Cloud bundles default to the transformers backend and download the model into
-the persistent cache on first boot. The node agent and monitoring timers are
-installed by default (`RADIO_AGENT=on`, `RADIO_MONITORING=on`).
+Cloud bundles ship the 68M Zipformer and set `ASR_BACKEND=sherpa` and
+`ASR_MODEL=/models/zipformer-vi-70k-int8`. The node agent and monitoring timers
+are installed by default (`RADIO_AGENT=on`, `RADIO_MONITORING=on`).
 
 Status and removal:
 
@@ -1020,9 +1472,32 @@ bash setup.sh -remove
 ```
 
 `-remove` uninstalls the node agent and monitoring timers, stops the Compose
-stack and removes the radio image. Runtime, models, `.env` and
-`config/radio.json` are kept unless `RADIO_PURGE=on` is set. For the Pi, also
-set `RADIO_DEVICE=pi` and `RADIO_SSH_TARGET=user@host.tailnet`.
+stack and removes the radio image. It keeps Docker, runtime, models, `.env` and
+`config/radio.json` unless the prompt is accepted or `RADIO_PURGE=on` is set.
+
+Pi:
+
+```bash
+RADIO_SSH_TARGET=user@host.tailnet bash setup.sh -remove
+```
+
+The Pi cleanup prints the full scope and asks `Remove ALL RoadAssist resources?
+[y/N]`. The default is No, which exits without changing anything. Yes removes:
+
+- radio container, Compose project and image
+- runtime data, models, `.env`, config and the whole app root
+- node agent, its systemd unit, environment file, user and backend registration
+- radio monitoring timers
+- Docker, Compose and `acl` when setup installed them and no other Docker
+  containers exist
+- Docker log-rotation config, the Compose plugin symlink and the Docker group
+  membership added by setup
+- the fan curve override, followed by a reboot
+
+SSH access is kept. `RADIO_PURGE=on` skips the prompt and removes all;
+`RADIO_PURGE=off` performs a partial cleanup that keeps data, models, config,
+Docker and the fan curve. `RADIO_CLEANUP_DRY_RUN=1` prints the plan without
+deleting anything.
 
 Cloud:
 

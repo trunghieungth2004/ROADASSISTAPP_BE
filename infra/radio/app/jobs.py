@@ -81,17 +81,22 @@ class JobQueue:
             )
             return result.rowcount > 0
 
-    def claim(self) -> dict | None:
+    def claim(self, min_age_seconds: float = 0) -> dict | None:
+        cutoff = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime(time.time() - max(0, min_age_seconds)),
+        )
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT id, path, attempts, source_id, priority
                 FROM jobs
-                WHERE status = 'PENDING'
+                WHERE status = 'PENDING' AND created_at <= ?
                 ORDER BY priority DESC, id
                 LIMIT 1
-                """
+                """,
+                (cutoff,),
             ).fetchone()
             if row is None:
                 conn.commit()
@@ -208,6 +213,7 @@ class JobQueue:
             "running": counts.get("RUNNING", 0),
             "done": counts.get("DONE", 0),
             "failed": counts.get("FAILED", 0),
+            "skipped": counts.get("SKIPPED", 0),
             "oldestPending": oldest["created_at"] if oldest else None,
             "oldestPath": oldest["path"] if oldest else None,
         }

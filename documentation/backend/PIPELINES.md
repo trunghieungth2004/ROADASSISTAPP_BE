@@ -11,7 +11,7 @@ notifications and engine work.
 
 ## Hazard push pipeline
 
-Push notifications (FCM) for riders whose live route is crossed by a newly reported or newly blocking hazard. Direct-to-token delivery — no topics. Full mechanics below; endpoint shapes live in [API → Push](./API.md#push); the mobile implementation contract lives in the app's `documentation/PUSH.md`.
+Push notifications (FCM) for riders whose live route is crossed by a newly reported or newly blocking hazard. Direct-to-token delivery — no topics. Full mechanics below; endpoint shapes live in [API → Push](../api/API.md#push); the mobile implementation contract lives in the app's `documentation/PUSH.md`.
 
 ```
 flagService: fresh report ("1" Suggested) or flag newly blocks ("2" Confirmed / "3" Locked, blocking type)
@@ -419,24 +419,24 @@ record active_routes (30-minute TTL) for hazard push
 - Every 200 response rewrites `active_routes`, which the hazard push pipeline
   uses to find riders whose route still crosses a newly blocking flag.
 - Engine behavior, image settings and limits are in
-  [ENGINES.md](./ENGINES.md#routing-engine). Cache keys, TTLs and sweeps are
+  [routing engine](../routing/ENGINE.md). Cache keys, TTLs and sweeps are
   in [CACHE.md](./CACHE.md).
 
 ## Radio hazard pipeline
 
 Server-side listener for VOH3 FM 95.6 - Giao thông đô thị, the HCMC-only
-traffic channel. It transcribes traffic audio with PhoWhisper, extracts
+traffic channel. It transcribes traffic audio with the Zipformer tier, extracts
 `FLOOD`, `ACCIDENT`, `OBSTRUCTION` and `CONGESTION` candidates, geocodes
 them against a local HCMC gazetteer, and publishes through the backend. Setup, hardware and
-model sizing are in [RADIO.md](./RADIO.md).
+model sizing are in [RADIO.md](../radio/RADIO.md).
 
 ### Capture and queue
 
-The segmenter writes 30-second MP3 files. The worker never processes the
-newest file, because that is the file ffmpeg may still be writing. It
-enqueues only closed segments, and finalizes the last file after
-`RADIO_SEGMENT_FINALIZE_SECONDS` when the stream stops producing a newer
-file.
+The segmenter writes configurable MP3 segments (60 seconds in the current
+deployment). The worker never processes the newest file, because that is the
+file ffmpeg may still be writing. It enqueues only closed segments, and
+finalizes the last file after `RADIO_SEGMENT_FINALIZE_SECONDS` when the stream
+stops producing a newer file.
 
 Jobs are persisted in `/data/queue.db` with `PENDING`, `RUNNING`, `DONE`
 and `FAILED` states. A `RUNNING` job is returned to `PENDING` on startup,
@@ -451,20 +451,19 @@ capped by `RADIO_RECENT_AUDIO_MAX_BYTES`. This buffer is separate from
 `RADIO_KEEP_AUDIO`; it exists so an empty or suspicious window can be
 reprocessed. Transcript records carry `segmentStart`, `segmentEnd`,
 `processedAt`, `durationSeconds` and `gapBeforeSeconds`. A
-`gapBeforeSeconds` above `RADIO_GAP_WARN_SECONDS` (45) emits a `gap` event,
-and `RADIO_EMPTY_STREAK_WARN` (3) consecutive empty or too-short segments
-emit an `empty_streak` event. Both alerts appear in `/health` and
-`radiotop`.
+`gapBeforeSeconds` above the effective gap threshold emits a `gap` event.
+The threshold is `max(RADIO_GAP_WARN_SECONDS, 1.5 × segment length)`, so
+60-second segments use 90 seconds. `RADIO_EMPTY_STREAK_WARN` (3) consecutive
+empty or too-short segments emit an `empty_streak` event. Both alerts appear
+in `/health` and `radiotop`.
 
 A missing segment really is missing audio: the 5-second overlap only covers
-the boundary between adjacent segments and cannot recover a whole 30-second
-segment. The recent-audio buffer covers at most its configured retention
-window.
+the boundary between adjacent segments and cannot recover a whole segment.
+The recent-audio buffer covers at most its configured retention window.
 
-The ASR stage re-chunks each segment into silence-aligned windows of at most
-24 seconds before decoding. This keeps every decode inside the model's
-30-second window and avoids the tail audio that faster-whisper otherwise
-drops at long-form boundaries.
+The Zipformer tier decodes the whole closed segment. The PhoWhisper fallback
+re-chunks each segment into silence-aligned windows of at most 24 seconds so
+every decode stays inside Whisper's 30-second window.
 
 The queue and capture health are exposed by `GET /health` under `queue`;
 `capture_last_segment_at` reports the newest segment timestamp. ffmpeg is
@@ -486,8 +485,8 @@ The model size is a separate choice:
 
 | Variable | Values |
 |---|---|
-| `ASR_BACKEND` | `transformers`, `faster-whisper` |
-| `ASR_MODEL` | `vinai/PhoWhisper-tiny`, `vinai/PhoWhisper-base`, `vinai/PhoWhisper-small`, `vinai/PhoWhisper-medium`, `vinai/PhoWhisper-large` |
+| `ASR_BACKEND` | `transformers`, `faster-whisper`, `sherpa` |
+| `ASR_MODEL` | PhoWhisper names for `transformers`; `/models/phowhisper-*-ct2` for `faster-whisper`; `/models/zipformer-vi-30m-int8` for the Pi; `/models/zipformer-vi-70k-int8` for local/cloud |
 | `ASR_COMPUTE_TYPE` | `int8`, `float16`, `float32` for faster-whisper |
 | `ASR_DEVICE` | `cpu`, `cuda` |
 
@@ -497,11 +496,11 @@ selection change.
 ### Architecture
 
 ```text
-VOH3 FM 95.6 stream
+VOV91 / VOH3 streams
         │
         ▼
 ffmpeg segmenter
-  30-second MP3 segments
+  60-second MP3 segments
   reconnect + stall watchdog
         │
         ▼
@@ -514,9 +513,8 @@ active-window gate
   RADIO_ACTIVE_WINDOWS
         │
         ▼
-PhoWhisper ASR
-  silence-aligned <24 s windows
-  faster-whisper int8 or transformers
+Zipformer ASR
+  sherpa-onnx int8, 30M on Pi / 68M on local
         │
         ▼
 keyword gate
@@ -549,11 +547,12 @@ Vietnam OSM extract (`infra/valhalla/region.osm.pbf`) with `osmium`:
 ```bash
 cd infra/radio
 python3 -m venv .venv-gazetteer
-.venv-gazetteer/bin/pip install osmium
+.venv-gazetteer/bin/pip install -r scripts/requirements-gazetteer.txt
 PYTHON_BIN=.venv-gazetteer/bin/python bash scripts/build_gazetteer.sh
+python3 scripts/validate_gazetteer.py --input data/hcmc_gazetteer.json
 ```
 
-The current build has about 39,000 named features:
+The clipped build has about 33,000 named features:
 
 - roads, including residential and service roads
 - bridges, tunnels and motorway junctions
@@ -561,23 +560,35 @@ The current build has about 39,000 named features:
 - named landmarks such as hospitals, schools, markets, parks and stations
 
 Each entry keeps the canonical name, normalized aliases, coordinates, kind,
-priority, OSM IDs, up to 100 sampled way centres, and spatial components.
-A component is a group of points no more than 1.5 km apart; disconnected
-same-name roads are stored separately instead of being merged into one
-city-wide point cloud. The builder emits the same components for newly
-generated artifacts, and the runtime derives them for older flat entries.
-Prefix variants such as `Nguyễn Văn Linh` and `Đường Nguyễn Văn Linh` are
-merged at load time. When two entries share an alias, the entry whose
-canonical name equals the alias wins; this prevents a small alley named after
-a major road from shadowing the road itself.
+priority, OSM IDs, up to 300 sampled points, spatial components, and
+`ambiguous`/`generic`/`inHcmc`/`manual` metadata plus component count and span. A component is a group of
+points no more than 1.5 km apart; disconnected same-name roads are stored
+separately instead of being merged into one city-wide point cloud. The
+builder clips every way to the HCMC polygon and drops any component with no
+point inside it. Prefix variants such as `Nguyễn Văn Linh` and
+`Đường Nguyễn Văn Linh` are merged at load time. When two entries share an
+alias, the entry whose canonical name equals the alias wins; this prevents a
+small alley named after a major road from shadowing the road itself.
 
 `infra/radio/data/hcmc_boundary.json` is the city scope used for clipping and
 validation. It contains the 21 pre-merger district polygons from OSM relation
 `1973756` version 200 plus a Thủ Đức fallback box; the old Thủ Đức relation was
 deleted before its boundary ways were rebuilt. The polygons are simplified to
-about 2,500 points. The backend drops candidate components with no point
-inside this boundary, so a same-name road in Bình Dương, Đồng Nai, Long An or
-Bà Rịa-Vũng Tàu cannot pull an incident out of the city.
+about 2,500 points. The builder clips OSM ways to this boundary and drops
+components with no point inside it, so a same-name road in Bình Dương, Đồng
+Nai, Long An or Bà Rịa-Vũng Tàu cannot pull an incident out of the city.
+Manual overrides can still pin a known out-of-city reference such as
+`Dầu Giây`; those entries are marked `manual` and are not used as local
+component matches.
+
+An entry is marked `ambiguous` when its components span more than 2 km, or
+when its name is generic such as `Đường số 1`, `Hẻm 2`, `Quốc lộ 1` or
+`Tỉnh lộ 10`. A generic entry is also marked `generic`. The runtime rejects a
+coordinate for an ambiguous entry without an anchor, for a generic entry
+without a road, bridge, tunnel or junction anchor, and for a component more
+than 5 km from the nearest anchor. This replaces the old fallback to the
+largest same-name component, which is what produced the 10–60 km location
+drift in VOH3 reports.
 
 Aliases come from `name`, `name:en`, `alt_name`, `old_name`, `official_name`
 and `ref`, plus `infra/radio/data/gazetteer_overrides.json` for ASR-specific
@@ -602,30 +613,101 @@ Usage in the pipeline:
    `Trường Chinh`. This avoids the road-wide centroid and the alternate
    routes in the advisory sentence.
 4. Gemini receives the transcript and optional candidates, including their
-   component arrays; it returns a specific `locationText`, not a coordinate.
+   component arrays and `ambiguous`/`generic` flags; it returns a specific
+   `locationText`, not a coordinate.
 5. The backend selects the road component nearest `fromText`, `toText` or
    `landmarkText`, then picks the point in that component closest to the
-   anchors. A point more than 12 km from its nearest anchor is rejected.
+   anchors. A point more than **5 km** from its nearest anchor is rejected.
    Ward anchors are ignored when a specific landmark, bridge or junction is
    present; a ward alone cannot pull a long road into another district.
-6. If a name has multiple disconnected components and no anchors, MapTiler
+6. An ambiguous entry without a strong anchor is rejected. A strong anchor
+   is a road, bridge, tunnel, junction or named landmark; wards, districts,
+   neighbourhoods and other broad place labels do not count. A generic entry
+   needs a road, bridge, tunnel or junction anchor. These rules apply to the
+   whole gazetteer, not a hand-maintained label list.
+7. For a non-ambiguous multi-component name with no anchors, MapTiler
    disambiguates it. The geocoded point is snapped to the nearest component
    within 2 km; if MapTiler is unavailable or no component is that close, the
    location is rejected rather than falling back to the largest component.
-7. When anchors exist but no local point is available, MapTiler is the
-   fallback; the result must still pass the HCMC/exclusion and drift checks.
-   A road candidate never falls back to its city-wide centroid.
-8. Candidate geometry is clipped to `hcmc_boundary.json`, and the final point
+8. When no road candidate can be resolved from local geometry, MapTiler is
+   the fallback for the location text; the result must still pass the
+   HCMC/exclusion and drift checks. A road candidate with anchors never falls
+   back to a geocoded centroid.
+9. Candidate geometry is clipped to `hcmc_boundary.json`, and the final point
    must fall inside one of its polygons. The broad bounding box is only a
    fast pre-check.
-9. No resolved location means `needs_location`; it is not auto-published.
+10. No resolved location means `needs_location`; it is not auto-published.
+
+The candidate flags and metadata are optional, so the backend and radio image
+can deploy independently. For rollout, replay archived or same-audio dry-run
+windows and compare matched labels and coordinates (see
+`infra/radio/tools/compare_nodes.py`) before relying on the stricter policy in
+production. A rejection is visible as `needs_location`, not a bad coordinate.
+
+`RADIO_GEOCODE_POLICY` controls the backend rollout:
+
+- `legacy`: ignore candidate components and flags; exact pre-hardening
+  behavior, including the 12 km anchor limit.
+- `components`: use candidate components, keep the old resolution behavior,
+  and log `geocode_shadow` entries for ambiguous/generic entries or anchors
+  over 5 km. Nothing is rejected by the new policy.
+- `enforce`: use components and flags, reject ambiguous/generic entries
+  without the required anchor, and enforce the 5 km limit.
+
+Deploy the API in `legacy`, switch to `components` for the observation window,
+then `enforce` with the radio image that sends flags. The default is `legacy`
+when the variable is unset or invalid.
 
 The safety boundary is unchanged: a vague phrase such as “gần cầu Sài Gòn”
 must resolve to a known bridge, street or junction before a flag can be
 created. The OSM component geometry is the primary local source; MapTiler is
-the cross-check for ambiguous long roads and the fallback when no component
-is available. The OSM data is ODbL and the gazetteer should be rebuilt when
-the extract is refreshed.
+the cross-check for non-ambiguous long roads and the fallback when no component
+is available. The OSM data is ODbL.
+
+### Weekly gazetteer artifact
+
+The gazetteer is also built weekly in a small Cloud Run Job,
+`radio-gazetteer-refresh`, separate from the Valhalla tile refresh. Setup:
+
+```bash
+cd infra/radio
+GCLOUD_PROJECT=roadassistapp-c2e37 bash setup.sh -gazetteer
+bash setup.sh -gazetteer-status
+bash setup.sh -gazetteer-build
+```
+
+The job runs at `30 0 * * 0` Asia/Ho_Chi_Minh with 2 vCPU and 4 GiB. It
+downloads the Geofabrik Vietnam extract, verifies its MD5, clips and splits
+the gazetteer, runs `scripts/validate_gazetteer.py`, and uploads:
+
+```text
+gs://<project>-radio-gazetteer/gazetteer/
+  versions/<timestamp>/
+    hcmc_gazetteer.json
+    validation.json
+    manifest.json
+  current/manifest.json
+```
+
+`current/manifest.json` is written last. If validation fails or the entry
+count drops by more than 5%, the job leaves `current` unchanged. The bucket
+is public-read because it contains OSM-derived data; the job writes with the
+default compute service account. Radio nodes use plain HTTPS and need no
+`gcloud` or service-account key.
+
+Enable the node updater with `RADIO_GAZETTEER_SYNC=on` (and optionally
+`RADIO_GAZETTEER_MANIFEST_URL`). The updater seeds a local copy from the
+checked-in artifact, checks `current/manifest.json` weekly at Sunday 01:30 and 04:00 Asia/Ho_Chi_Minh,
+verifies SHA-256, runs the same boundary validation, atomically swaps
+`runtime/gazetteer/current`, restarts the radio container, and rolls back if
+`/health` does not return. It keeps the previous four versions. The radio
+uses `RADIO_GAZETTEER_PATH=/data/gazetteer/current/hcmc_gazetteer.json` when
+sync is enabled; otherwise it keeps using the baked image path.
+
+The updater only runs inside the common source downtime window
+`23:00–04:45` Asia/Ho_Chi_Minh unless `--force` is passed. Logs and last
+state are in `journalctl -u radio-gazetteer.service` and
+`runtime/gazetteer/state.json`.
 
 ### Segment index
 
@@ -793,8 +875,11 @@ Cleared flags are expired, not hard-deleted; the expiry sweep sends a
 (default 90) are moved to `flags_archive` by the data sweep.
 
 The radio container sends `source`, `transcript` and optional gazetteer
-candidates, including up to 100 sampled way centres and their spatial
-components per candidate. The backend endpoint:
+candidates, including up to 100 sampled way centres and up to 60 spatial
+components per candidate. The local rules use the gazetteer
+`ambiguous`/`generic` flags to decide whether a candidate needs an anchor;
+the Gemini candidate payload carries the points and components that the
+backend resolver uses. The backend endpoint:
 
 - owns `GEMINI_API_KEY`, `MAPTILER_KEY` and the optional Cloudflare token;
   none of these keys reach the radio container;
@@ -883,8 +968,14 @@ Measured on the current 24-thread CPU host with the 38-second test clip:
 | Runtime | Model | Time | Notes |
 |---|---|---:|---|
 | Transformers | PhoWhisper-medium | ~3–5 min | CPU float32, not live |
-| faster-whisper int8 | PhoWhisper-medium | ~25 s | Better accuracy, batch use |
-| faster-whisper int8 | PhoWhisper-small | ~9–18 s | Live default |
+| faster-whisper int8 | PhoWhisper-medium | ~11 s | Offline cross-check; no gain vs small |
+| faster-whisper int8 | PhoWhisper-small | ~9–18 s | PhoWhisper fallback |
+| sherpa-onnx int8 | Zipformer-30M | ~1 s | Pi small tier; 9.64× on Pi |
+| sherpa-onnx int8 | Zipformer-68M 70k | ~1 s | Local/backlog tier; 65× local |
+
+The Pi uses `ASR_BACKEND=sherpa` with `ASR_MODEL=/models/zipformer-vi-30m-int8`.
+The full Vietnamese model comparison is in
+[ASR_BENCHMARKS.md](../radio/ASR_BENCHMARKS.md).
 
 The image pins `av<19` because faster-whisper 1.2.1 is incompatible with
 PyAV 19. Bump that pin only after faster-whisper releases the
@@ -916,6 +1007,8 @@ RADIO_PUBLISH_ENABLED=true
 Network, 429 and 5xx failures are persisted in the SQLite `publish_queue` and
 retried with exponential backoff up to 12 attempts, respecting
 `RADIO_MAX_PUBLISH_PER_HOUR`. Other 4xx responses are permanent failures.
+Incidents older than `RADIO_PUBLISH_MAX_AGE_SECONDS` (default 1200) are closed
+with a `stale_queue` audit entry instead of being published as live flags.
 `GET /health` exposes the queue counters.
 
 Set `apiUrl` and `apiSecret` in `config/radio.json`. The endpoint is:
@@ -984,8 +1077,11 @@ The publish endpoint and flag source fields are in place. Remaining work:
 
 - The audio gate is schedule-based; jingle fingerprinting and an audio
   classifier are not implemented yet.
-- The gazetteer is OSM-derived but still needs periodic rebuilds; name
-  collisions across districts remain ambiguous without district context.
+- The gazetteer is OSM-derived and rebuilt weekly. Out-of-boundary components
+  are clipped and same-name components are flagged `ambiguous`; generic names
+  need a road, bridge, tunnel or junction anchor before a coordinate is
+  returned. District/ward context is still not attached to every component,
+  so a very local report with only a generic name may produce no point.
 - A long road without any named cross-street or landmark still falls back to
   the road component, so the result is approximate. A named anchor now snaps
   to the exact intersection, and two anchors resolve to the segment midpoint.
@@ -996,17 +1092,20 @@ The publish endpoint and flag source fields are in place. Remaining work:
   and may choose one nearby candidate when a report names several places.
 - LC/CC deployment scripts, Artifact Registry image builds and the GCE VM
   persistent-disk path are in place; see
-  [DEPLOY.md](./DEPLOY.md#radio-cloud-provisioning).
+  [DEPLOY.md](../operations/DEPLOY.md#radio-cloud-provisioning).
 - Radio stream permission and terms still need to be confirmed.
-- Model licences: PhoWhisper is BSD-3-Clause per its model card; Whisper is
-  MIT; faster-whisper and CTranslate2 are MIT; OSM data requires ODbL
-  attribution.
+- Model licences: the 30M Zipformer is CC-BY-NC-ND-4.0 for private
+  non-commercial use; the 68M Zipformer is Apache-2.0; PhoWhisper is
+  BSD-3-Clause; Whisper is MIT; faster-whisper and CTranslate2 are MIT; OSM
+  data requires ODbL attribution.
 
 ### Next steps
 
 1. Run the LL stack on the Pi with 30–60 minutes of recorded VOH3 FM 95.6
    audio and inspect transcripts.
-2. Measure real-time factor and temperature for PhoWhisper-small and medium.
+2. Measure real-time factor and temperature for the Pi 30M Zipformer and the
+   local 68M Zipformer. The Pi measured 9.64× and local 65.01×; see
+   [ASR_BENCHMARKS.md](../radio/ASR_BENCHMARKS.md).
 3. Label 100–200 clips and tune the keyword gate and confidence threshold.
 4. Add jingle fingerprinting or a small traffic/non-traffic audio classifier
    to cut ASR load.

@@ -27,7 +27,16 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level="INFO")
     settings = load_settings()
-    gazetteer = Gazetteer(settings.gazetteer_path, HCMC_BOUNDS)
+    gazetteer_path = settings.gazetteer_path
+    if not os.path.exists(gazetteer_path):
+        gazetteer_path = "/app/data/hcmc_gazetteer.json"
+    if not os.path.exists(gazetteer_path):
+        gazetteer_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "data",
+            "hcmc_gazetteer.json",
+        )
+    gazetteer = Gazetteer(gazetteer_path, HCMC_BOUNDS)
     asr = AsrEngine(settings)
     if args.command == "transcribe":
         print(json.dumps(asr.transcribe(args.file), ensure_ascii=False, indent=2))

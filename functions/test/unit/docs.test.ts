@@ -4,9 +4,21 @@ import {SERVICE_ROLE} from "../../constants/status";
 
 const DOCS_DIR = path.resolve(__dirname, "../../../documentation");
 const ROUTES_DIR = path.resolve(__dirname, "../../routes");
+const DOC_PATHS: Record<string, string> = {
+  "API.md": "api/API.md",
+  "SCHEMA.md": "api/SCHEMA.md",
+  "ARCHITECTURE.md": "architecture/ARCHITECTURE.md",
+  "INFRASTRUCTURE.md": "architecture/INFRASTRUCTURE.md",
+  "TESTING.md": "operations/TESTING.md",
+  "DEPLOY.md": "operations/DEPLOY.md",
+  "PAYMENTS.md": "domains/PAYMENTS.md",
+};
 
 const readDoc = (name: string): string =>
-  fs.readFileSync(path.join(DOCS_DIR, name), "utf8");
+  fs.readFileSync(
+    path.join(DOCS_DIR, DOC_PATHS[name] ?? name),
+    "utf8",
+  );
 
 const readRoot = (name: string): string =>
   fs.readFileSync(path.join(DOCS_DIR, "..", name), "utf8");

@@ -154,6 +154,69 @@ class SpecificRoadGazetteer:
         ][:limit]
 
 
+class AmbiguousGazetteer:
+    def __init__(self):
+        self.entries = [
+            GazetteerEntry(
+                name="Hoàng Văn Thụ",
+                aliases=("hoang van thu",),
+                lat=10.7990,
+                lng=106.6730,
+                kind="road",
+                points=(
+                    (10.7990, 106.6730),
+                    (10.3600, 107.0850),
+                ),
+                components=(
+                    ((10.7990, 106.6730),),
+                    ((10.3600, 107.0850),),
+                ),
+                ambiguous=True,
+            ),
+            GazetteerEntry(
+                name="Đường số 1",
+                aliases=("duong so 1",),
+                lat=10.7995,
+                lng=106.6735,
+                kind="road",
+                points=(
+                    (10.7995, 106.6735),
+                    (10.3600, 107.0850),
+                ),
+                components=(
+                    ((10.7995, 106.6735),),
+                    ((10.3600, 107.0850),),
+                ),
+                ambiguous=True,
+                generic=True,
+            ),
+            GazetteerEntry(
+                name="Cầu Sài Gòn",
+                aliases=("cau sai gon",),
+                lat=10.7995,
+                lng=106.6740,
+                kind="bridge",
+            ),
+            GazetteerEntry(
+                name="Phường Bến Thành",
+                aliases=("phuong ben thanh", "ben thanh"),
+                lat=10.7991,
+                lng=106.6741,
+                kind="ward",
+            ),
+        ]
+
+    def match(self, text: str, limit: int = 8):
+        normalised = normalise(text)
+        matches = []
+        for entry in self.entries:
+            for alias in entry.aliases:
+                if f" {alias} " in f" {normalised} ":
+                    matches.append(GazetteerMatch(entry, alias, 20.0))
+                    break
+        return matches[:limit]
+
+
 class ExtractorTests(unittest.TestCase):
     def setUp(self):
         self.extractor = Extractor(load_settings(), FakeGazetteer())
@@ -278,6 +341,49 @@ class ExtractorTests(unittest.TestCase):
             incident["location_text"],
             "Cách Mạng Tháng Tám",
         )
+
+    def test_ambiguous_road_without_anchor_has_no_coordinate(self):
+        extractor = Extractor(load_settings(), AmbiguousGazetteer())
+        incident = extractor.extract(
+            "Ngập nặng ở Hoàng Văn Thụ.",
+        )["incidents"][0]
+        self.assertIsNone(incident["lat"])
+        self.assertIsNone(incident["lng"])
+
+    def test_ambiguous_road_uses_strong_anchor_component(self):
+        extractor = Extractor(load_settings(), AmbiguousGazetteer())
+        incident = extractor.extract(
+            "Ngập nặng trên đường Hoàng Văn Thụ, đoạn gần Cầu Sài Gòn.",
+        )["incidents"][0]
+        self.assertIsNotNone(incident["lat"])
+        self.assertGreater(incident["lat"], 10.79)
+        self.assertLess(incident["lat"], 10.82)
+        self.assertLess(incident["lng"], 106.69)
+
+    def test_ambiguous_road_rejects_ward_only_anchor(self):
+        extractor = Extractor(load_settings(), AmbiguousGazetteer())
+        incident = extractor.extract(
+            "Ngập nặng trên đường Hoàng Văn Thụ, khu vực Phường Bến Thành.",
+        )["incidents"][0]
+        self.assertIsNone(incident["lat"])
+        self.assertIsNone(incident["lng"])
+
+    def test_generic_road_without_anchor_has_no_coordinate(self):
+        extractor = Extractor(load_settings(), AmbiguousGazetteer())
+        incident = extractor.extract(
+            "Ngập nặng ở Đường số 1.",
+        )["incidents"][0]
+        self.assertIsNone(incident["lat"])
+        self.assertIsNone(incident["lng"])
+
+    def test_generic_road_uses_strong_anchor_component(self):
+        extractor = Extractor(load_settings(), AmbiguousGazetteer())
+        incident = extractor.extract(
+            "Ngập nặng trên Đường số 1, đoạn gần Cầu Sài Gòn.",
+        )["incidents"][0]
+        self.assertIsNotNone(incident["lat"])
+        self.assertGreater(incident["lat"], 10.79)
+        self.assertLess(incident["lng"], 106.69)
 
     def test_congestion_only(self):
         result = self.extractor.extract(

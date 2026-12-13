@@ -1,0 +1,16 @@
+[Unit]
+Description=RoadAssist radio two-source acceptance monitor
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/RADIO.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=archlinux
+WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/radio
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/radio/tools/two_source_monitor.py --url http://127.0.0.1:8090/health --out runtime/two-source-monitor.jsonl --interval 300
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

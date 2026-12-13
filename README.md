@@ -20,7 +20,7 @@ npm run lint                # eslint, must report 0 errors
 npm run build               # tsc
 ```
 
-`firebase.json` predeploy runs `lint` + `build` + `test:all`, so `firebase deploy --only functions` aborts if any test is red. See [Testing](./documentation/TESTING.md) for the harness layout.
+`firebase.json` predeploy runs `lint` + `build` + `test:all`, so `firebase deploy --only functions` aborts if any test is red. See [Testing](./documentation/operations/TESTING.md) for the harness layout.
 
 Local emulators: Firestore `localhost:8080`, Auth `localhost:9099`, Storage `localhost:9199` (see `firebase.json`).
 
@@ -105,37 +105,40 @@ Multi-field queries need composite indexes — declared in `firestore.indexes.js
 firebase deploy --only firestore:indexes
 ```
 
-See [Architecture → Firestore Indexes](./documentation/ARCHITECTURE.md#firestore-indexes).
+See [Architecture → Firestore Indexes](./documentation/architecture/ARCHITECTURE.md#firestore-indexes).
 
 ## Routing Engine Ops
 
 `POST /routes` solves via a self-hosted Valhalla instance (`motor_scooter` costing, hazard/width closures passed per request as `exclude_polygons`) and is designed for a **scale-to-zero** engine — cost-per-request (~$0.5–1.5/mo at trial scale, storage included) instead of an always-on instance (~$190/mo at 8Gi/2vCPU). The engine is **provisioned by deploy, not by hand**: `infra/valhalla/` holds the `Dockerfile` (Vietnam tiles baked in as `tiles.tar`); `bash infra/valhalla/setup.sh` — run via `deploy:all` or standalone, not as a functions predeploy hook (predeploy runs only `env:check`, `lint`, `build`, `test:all`) — builds the image via Cloud Build only when the Dockerfile changes, deploys Cloud Run `valhalla` (`--min-instances=0 --max-instances=2`), writes `VALHALLA_URL` into `functions/.env`, and smoke-tests the live engine (route + polygons). Standalone: `npm run valhalla:setup` from `functions/`. `VALHALLA_DATA_REFRESH=on` switches to a data-less engine with a GCS tile volume and a weekly Cloud Run Job/Scheduler refresh (`infra/valhalla/refresh.sh`); default is off. Engine mode is picked by `VALHALLA_MODE`: `cloud` (default, non-interactive safe), `local` (local docker build + push, skips the Cloud Build bill), or `dev` (local build + local `valhalla_service` container at `http://localhost:8002`, emulator-only) — unset + TTY prompts for a choice. `npm run valhalla:remove` tears the engine down (service + images + local container + `VALHALLA_URL`).
 
-Relevant functions env vars: `VALHALLA_URL` (deploy-managed), `ROUTING_CACHE_TTL_SECONDS` (route-cache TTL; prod recommendation `7776000` = 90 d for cache warmth). The service tolerates cold boots with a 15 s fetch timeout + one retry. See [Infrastructure](./documentation/INFRASTRUCTURE.md), [Deploy](./documentation/DEPLOY.md), [Architecture](./documentation/ARCHITECTURE.md) (engine-economics decision record) and [Caching](./documentation/CACHE.md).
+Relevant functions env vars: `VALHALLA_URL` (deploy-managed), `ROUTING_CACHE_TTL_SECONDS` (route-cache TTL; prod recommendation `7776000` = 90 d for cache warmth). The service tolerates cold boots with a 15 s fetch timeout + one retry. See [Infrastructure](./documentation/architecture/INFRASTRUCTURE.md), [Deploy](./documentation/operations/DEPLOY.md), [Architecture](./documentation/architecture/ARCHITECTURE.md) (engine-economics decision record) and [Caching](./documentation/backend/CACHE.md).
 
 ## Radio Hazard Pipeline
 
-`infra/radio/` contains the PhoWhisper-based VOH3 FM 95.6 pipeline.
+`infra/radio/` contains the Zipformer-based radio pipeline. The Pi runs
+VOV91 + VOH3 live with the 30M model; the local x86 node runs the same sources
+dry-run with the 68M model as an independent verification node.
 `LL` runs as a local Docker Compose stack on a host or Pi. `LC` builds locally
 and deploys a GCE VM; `CC` builds with Cloud Build and deploys the same VM
 stack. Both cloud modes use a persistent data disk, the node agent and the
 radio monitoring timers.
-`setup.sh -ll` chooses the PhoWhisper model and host (here or a Pi over
-Tailscale SSH), builds on the dev machine and transfers the arm64 image.
+`setup.sh -ll` chooses the host (here or a Pi over Tailscale SSH). Local builds
+here; the Pi builds natively on the Pi. The model tiers are fixed: 30M on the
+Pi, 68M on local/cloud.
 The publish path has a SQLite retry queue for 429/5xx/network failures.
 Live flags go through the internal `POST /radio/publish` endpoint. Local rules
 are the default; `RADIO_EXTRACTOR=gemini` uses the backend
 `POST /radio/extract` endpoint, Gemini for location text and MapTiler for
 coordinates, with the OSM-derived HCMC gazetteer as fallback.
-For live capture, use faster-whisper int8 or keep the segment queue ahead of
-the model; sizes and conversion steps are in
-[Radio setup](./documentation/RADIO.md). Cloud variables, the persistent disk,
+For live capture, the Pi uses the 30M Zipformer at 60 s; local/cloud use the
+68M tier. Model sizes, tiers and conversion steps are in
+[Radio setup](./documentation/radio/RADIO.md). Cloud variables, the persistent disk,
 model handling and removal are in
-[Radio cloud provisioning](./documentation/DEPLOY.md#radio-cloud-provisioning).
+[Radio cloud provisioning](./documentation/operations/DEPLOY.md#radio-cloud-provisioning).
 LL/LC/CC modes, pipeline mechanics, the gazetteer and publishing are in
-[Pipelines](./documentation/PIPELINES.md#radio-hazard-pipeline). Engine/node
+[Pipelines](./documentation/backend/PIPELINES.md#radio-hazard-pipeline). Engine/node
 registration, the node agent, admin commands and log downloads are in
-[Engines](./documentation/ENGINES.md).
+[Routing](./documentation/routing/README.md).
 
 Hazard push (FCM + Cloud Tasks) is env-gated and idle unless enabled. One-time setup creates the queue and grants the two IAM bindings (queue-enqueue + function-invoke, single service account by default):
 
@@ -145,22 +148,16 @@ GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:setup
 GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:check   # verify only; exit 1 if anything is missing
 ```
 
-`TASK_INVOKER_EMAIL` defaults to the `api` function's runtime service account — set it explicitly only if you ever want a separate invoker identity. Then set `FCM_ENABLED=true`, `CLOUD_TASKS_ENABLED=true`, `PUSH_DELIVER_URL` (the deployed `/push/deliver` URL), and optionally `TASK_QUEUE_LOCATION` / `FUNCTION_REGION` (both default `asia-southeast1`). Whoever runs setup needs IAM-grant rights on the project. Full pipeline mechanics, config reference, and tests: [Pipelines](./documentation/PIPELINES.md). Endpoint shapes: [API → Push](./documentation/API.md#push).
+`TASK_INVOKER_EMAIL` defaults to the `api` function's runtime service account — set it explicitly only if you ever want a separate invoker identity. Then set `FCM_ENABLED=true`, `CLOUD_TASKS_ENABLED=true`, `PUSH_DELIVER_URL` (the deployed `/push/deliver` URL), and optionally `TASK_QUEUE_LOCATION` / `FUNCTION_REGION` (both default `asia-southeast1`). Whoever runs setup needs IAM-grant rights on the project. Full pipeline mechanics, config reference, and tests: [Pipelines](./documentation/backend/PIPELINES.md). Endpoint shapes: [API → Push](./documentation/api/API.md#push).
 
 ## Full Documentation
 
-- [Architecture](./documentation/ARCHITECTURE.md) — Layered design, collections, key decisions
-- [Infrastructure](./documentation/INFRASTRUCTURE.md) — GCP services, env wiring
-- [Engines](./documentation/ENGINES.md) — Routing behavior, control plane, routetop and routing monitoring
-- [Deploy](./documentation/DEPLOY.md) — Deploy checklist and engine provisioning
-- [API Reference](./documentation/API.md) — All endpoints with request/response schemas
-- [Request Schemas](./documentation/SCHEMA.md) — Per-endpoint validation rules
-- [Status Codes](./documentation/STATUS.md) — Numeric status codes, the statuses collection, POST /statuses
-- [Caching](./documentation/CACHE.md) — In-process LRU namespaces + Firestore route cache
-- [Pipelines](./documentation/PIPELINES.md) — Hazard push, dispatch push, payments, routing and radio ingestion
-- [Trust, standing, ratings and points](./documentation/TRUST.md) — Reputation signals, rating window, points reconciliation, reporter scope
-- [Cases and appeals](./documentation/APPEALS.md) — Unified Cases queue, report/dispute/rating decisions, appeal intake
-- [Radio setup](./documentation/RADIO.md) — Container, capture, extraction, hotspots and overrides
-- [Radio monitoring](./documentation/MONITORING.md) — Health, coverage, audit, systemd timers and alerts
-- [Radio webhooks](./documentation/WEBHOOKS.md) — Alert payload, delivery and receiver examples
-- [Testing](./documentation/TESTING.md) — Jest unit/integration harness
+The full index is [Documentation](./documentation/README.md).
+
+- **Architecture:** [Architecture](./documentation/architecture/ARCHITECTURE.md) · [Infrastructure](./documentation/architecture/INFRASTRUCTURE.md)
+- **API:** [API Reference](./documentation/api/API.md) · [Schemas](./documentation/api/SCHEMA.md) · [Status Codes](./documentation/api/STATUS.md)
+- **Backend:** [Pipelines](./documentation/backend/PIPELINES.md) · [Caching](./documentation/backend/CACHE.md)
+- **Domains:** [Payments](./documentation/domains/PAYMENTS.md) · [Trust](./documentation/domains/TRUST.md) · [Appeals](./documentation/domains/APPEALS.md) · [Disputes](./documentation/domains/DISPUTES.md)
+- **Operations:** [Deploy](./documentation/operations/DEPLOY.md) · [Testing](./documentation/operations/TESTING.md)
+- **Routing:** [Overview](./documentation/routing/README.md) · [Engine](./documentation/routing/ENGINE.md) · [Control Plane](./documentation/routing/CONTROL_PLANE.md) · [Monitoring](./documentation/routing/MONITORING.md) · [Deploy](./documentation/routing/DEPLOY.md)
+- **Radio:** [Setup](./documentation/radio/RADIO.md) · [ASR Benchmarks](./documentation/radio/ASR_BENCHMARKS.md) · [Monitoring](./documentation/radio/MONITORING.md) · [Webhooks](./documentation/radio/WEBHOOKS.md)

@@ -32,7 +32,7 @@ Request-body field schemas (per-endpoint validation rules) are documented separa
 - [Vehicle Profiles](#vehicle-profiles)
 - [Flags](#flags)
 - [Landmarks](#landmarks)
-- [Routing](#routing)
+- [Routing](#post-routes-auth-rider-license)
 - [Providers](#providers)
 - [Places](#places)
 - [Dispatch](#dispatch)
@@ -865,7 +865,7 @@ Create a landmark.
 
 ### `POST /routes` **(Auth + `RIDER` license)**
 
-Route between two points for the caller's vehicle width and type (`vehicleType`, optional: `SCOOTER`, `CUB`, `MANUAL`, `CAR`, `VAN`, `TRUCK`). Returns up to 5 route options (`routes[0]` is the primary). Served from the `routing_cache` collection on key hit (`cached: true`, per-option `source: "cache"`); the key is `origin:dest:bucket:costing` (stops-joined form when stops are present), so car and scooter requests never share cache entries. Otherwise computed by self-hosted Valhalla (`source: "valhalla"`, `motor_scooter` costing, or `auto` for `CAR`/`VAN`/`TRUCK`) and persisted (geometries stored JSON-stringified). `VALHALLA_AUTO_MAX_DISTANCE` optionally caps `auto` requests by straight-line OD distance (`400` beyond it; unset by default). Stop-less requests ask Valhalla for `alternates: 4` in the same single HTTP call; requests with `stops` solve one route (Valhalla `alternates` is stop-less only). The Valhalla fetch times out after 15 s with one retry (cold-boot tolerance for a scale-to-zero engine). Engine differences and limits vs the previous OSRM setup are tabulated in [ENGINES.md](./ENGINES.md).
+Route between two points for the caller's vehicle width and type (`vehicleType`, optional: `SCOOTER`, `CUB`, `MANUAL`, `CAR`, `VAN`, `TRUCK`). Returns up to 5 route options (`routes[0]` is the primary). Served from the `routing_cache` collection on key hit (`cached: true`, per-option `source: "cache"`); the key is `origin:dest:bucket:costing` (stops-joined form when stops are present), so car and scooter requests never share cache entries. Otherwise computed by self-hosted Valhalla (`source: "valhalla"`, `motor_scooter` costing, or `auto` for `CAR`/`VAN`/`TRUCK`) and persisted (geometries stored JSON-stringified). `VALHALLA_AUTO_MAX_DISTANCE` optionally caps `auto` requests by straight-line OD distance (`400` beyond it; unset by default). Stop-less requests ask Valhalla for `alternates: 4` in the same single HTTP call; requests with `stops` solve one route (Valhalla `alternates` is stop-less only). The Valhalla fetch times out after 15 s with one retry (cold-boot tolerance for a scale-to-zero engine). Engine differences and limits vs the previous OSRM setup are tabulated in [routing engine](../routing/ENGINE.md).
 
 **Request:**
 ```json
@@ -1064,7 +1064,7 @@ Read the standing score, restriction state, conduct flag and recent `standing_ev
 
 ## Push
 
-Hazard push notifications (FCM, direct-to-token — no topics). Clients register device tokens; every `POST /routes` 200 records the live route geometry for 30 min (`active_routes`); fresh reports (`"1"`) and transitions that newly block (consensus flip to `"2"`, admin moderate to `"2"`/`"3"`, blocking types only) enqueue one Cloud Tasks job per status that fans out to riders whose active route still crosses the flag, excluding the reporter. All push paths are env-gated (`FCM_ENABLED`, `CLOUD_TASKS_ENABLED`) and idle when the gates are off. Full pipeline in [`PIPELINES.md`](./PIPELINES.md).
+Hazard push notifications (FCM, direct-to-token — no topics). Clients register device tokens; every `POST /routes` 200 records the live route geometry for 30 min (`active_routes`); fresh reports (`"1"`) and transitions that newly block (consensus flip to `"2"`, admin moderate to `"2"`/`"3"`, blocking types only) enqueue one Cloud Tasks job per status that fans out to riders whose active route still crosses the flag, excluding the reporter. All push paths are env-gated (`FCM_ENABLED`, `CLOUD_TASKS_ENABLED`) and idle when the gates are off. Full pipeline in [`PIPELINES.md`](../backend/PIPELINES.md).
 
 ### `POST /push/register` **(Auth)**
 
@@ -1161,18 +1161,32 @@ accepted by `POST /radio/publish`.
           [10.8234, 106.6299],
           [10.8422, 106.6158]
         ]
-      ]
+      ],
+      "ambiguous": true,
+      "generic": false,
+      "inHcmc": true,
+      "manual": false,
+      "componentCount": 1,
+      "componentSpanMeters": 0
     }
   ]
 }
 ```
 
 `candidates` is optional and is only a hint. `points` carries up to 100
-sampled OSM points; `components` splits disconnected same-name roads so a
-long road can be resolved between anchors instead of using its city-wide
-centroid. Components with no point inside the HCMC boundary are ignored. With
-no anchors, a multi-component road is snapped to the component nearest the
-MapTiler result, within 2 km; otherwise the location is rejected.
+sampled OSM points; `components` carries the same points split into
+disconnected same-name components (up to 60 components, 100 points each).
+Components with no point inside the HCMC boundary are ignored.
+
+The backend now uses the gazetteer flags universally:
+
+- ambiguous or generic without anchors → no coordinate
+- generic requires a road, bridge, tunnel or junction anchor
+- ward/place/neighbourhood anchors do not satisfy ambiguity
+- multiple components are selected only when a strong anchor exists
+- a point more than 5 km from the nearest anchor is rejected
+- non-ambiguous multi-component names may still use MapTiler, snapped within
+  2 km; otherwise the location is rejected
 
 **Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." }, "provider": "gemini" } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring. When Gemini returns a `checks` entry for a congested or hazardous candidate but omits it from `incidents`, the backend treats the result as incomplete and returns the Cloudflare fallback with `provider: "cloudflare"`, `fallbackReason: "incomplete"`, and `fallback: true` on each incident. Provider failures use `fallbackReason: "provider_error"`.
 
@@ -2152,7 +2166,7 @@ When a `SERVICE_QUALITY` dispute resolves `SHOP` (provider wins), the rider's lo
 
 ## Payments
 
-Two rails (full lifecycle in [`PAYMENTS.md`](./PAYMENTS.md)). Charges are created `PENDING`, SePay IPNs move them to `HELD`, the payee confirms cash to `CONFIRMED`, and refunds settle to `REFUNDED`/`PARTIAL`. An unfixable close cancels pending charges (`CANCELLED`). Commission splits and the refund policy come from `platform_config/global`. Rider charges are itemized per bill: a TOW journey is one bill whose tow item (fare + waiting fee) sits beside the repair quote on its linked drop-off walk-in; an SOS that continues into a TOW keeps the SOS call-out and the continuation TOW on the same bill. Each item is paid by its own charge to its own payee.
+Two rails (full lifecycle in [`PAYMENTS.md`](../domains/PAYMENTS.md)). Charges are created `PENDING`, SePay IPNs move them to `HELD`, the payee confirms cash to `CONFIRMED`, and refunds settle to `REFUNDED`/`PARTIAL`. An unfixable close cancels pending charges (`CANCELLED`). Commission splits and the refund policy come from `platform_config/global`. Rider charges are itemized per bill: a TOW journey is one bill whose tow item (fare + waiting fee) sits beside the repair quote on its linked drop-off walk-in; an SOS that continues into a TOW keeps the SOS call-out and the continuation TOW on the same bill. Each item is paid by its own charge to its own payee.
 
 One active charge per ticket is enforced by `payment_guards/{ticketId}` inside a Firestore transaction. `POST /payments/create` and `POST /payments/confirm-cash` are additionally throttled per `uid + ticketId` (20 attempts/minute by default, `PAYMENT_WRITE_LIMIT_PER_MIN`); `429` carries a stable payment error message. The write limiter is separate from the per-IP limiter mounted in `index.ts`.
 
@@ -2325,7 +2339,7 @@ One bill by `billId` or `ticketId` (they are the same value). Visible to the tic
 
 ## Disputes
 
-Disputes carry `accusedKind` (`TOWER`/`SHOP`/`RIDER`) and a `reasonCode` validated against the codes in `functions/constants/disputes.ts`. Mid-tow tower cancellations (`TOWER_CANCEL_MID`) and destination declines (`SHOP_DECLINE_DROPOFF`) auto-file system disputes; breakdown cancellations are excluded. The rider is stored as `filedBy` (beneficiary) but `filedByRole: "SYSTEM"` marks the creator, while manual filings use `filedByRole` `RIDER`/`PROVIDER`/`ADMIN`. Structured cancel/decline reasons are preserved (`TOWER_CANCEL_UNREACHABLE`, `SHOP_FULL`, `SHOP_PART_DELAY`, …). A manual rider service/fare dispute at SOS `ARRIVED`/`READY` or WALK_IN/MECHANIC `READY` puts the ticket on `disputeHold`, blocking resolve/payment/provider actions until an admin resolves it. Mobile clients may send a money-only `reason` alias (`OVERCHARGE`, `FIX_NOT_DONE`, `POOR_QUALITY`, `UNFIXABLE_DISAGREE`, `RIDER_REFUSED_PAYMENT`, `OTHER`) instead of `accusedKind`/`type`/`reasonCode`; behavior aliases are rejected with `400 Behavior issues are handled as reports`. Full model in [`DISPUTES.md`](./DISPUTES.md).
+Disputes carry `accusedKind` (`TOWER`/`SHOP`/`RIDER`) and a `reasonCode` validated against the codes in `functions/constants/disputes.ts`. Mid-tow tower cancellations (`TOWER_CANCEL_MID`) and destination declines (`SHOP_DECLINE_DROPOFF`) auto-file system disputes; breakdown cancellations are excluded. The rider is stored as `filedBy` (beneficiary) but `filedByRole: "SYSTEM"` marks the creator, while manual filings use `filedByRole` `RIDER`/`PROVIDER`/`ADMIN`. Structured cancel/decline reasons are preserved (`TOWER_CANCEL_UNREACHABLE`, `SHOP_FULL`, `SHOP_PART_DELAY`, …). A manual rider service/fare dispute at SOS `ARRIVED`/`READY` or WALK_IN/MECHANIC `READY` puts the ticket on `disputeHold`, blocking resolve/payment/provider actions until an admin resolves it. Mobile clients may send a money-only `reason` alias (`OVERCHARGE`, `FIX_NOT_DONE`, `POOR_QUALITY`, `UNFIXABLE_DISAGREE`, `RIDER_REFUSED_PAYMENT`, `OTHER`) instead of `accusedKind`/`type`/`reasonCode`; behavior aliases are rejected with `400 Behavior issues are handled as reports`. Full model in [`DISPUTES.md`](../domains/DISPUTES.md).
 
 ### `POST /disputes` **(Auth, participant)**
 

@@ -189,12 +189,17 @@ class IncidentStore:
         )
         self._overrides_mtime = self._overrides_file_mtime()
         self.on_change = None
-        self.boundary = load_hcmc_boundary(
-            os.path.join(
-                os.path.dirname(settings.gazetteer_path),
+        boundary_path = os.path.join(
+            os.path.dirname(settings.gazetteer_path),
+            "hcmc_boundary.json",
+        )
+        if not os.path.exists(boundary_path):
+            boundary_path = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)),
+                "data",
                 "hcmc_boundary.json",
             )
-        )
+        self.boundary = load_hcmc_boundary(boundary_path)
         self._load()
         if not self._records:
             self._backfill()

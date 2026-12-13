@@ -133,8 +133,37 @@ class AsrEngine:
         self._lock = threading.Lock()
         self._transformers_pipe = None
         self._faster_model = None
+        self._sherpa = None
 
     def _load(self) -> None:
+        if self.settings.asr_backend == "sherpa":
+            import sherpa_onnx
+
+            model = self.settings.asr_model
+            self._sherpa = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=os.getenv(
+                    "ASR_SHERPA_ENCODER",
+                    os.path.join(model, "encoder.int8.onnx"),
+                ),
+                decoder=os.getenv(
+                    "ASR_SHERPA_DECODER",
+                    os.path.join(model, "decoder.onnx"),
+                ),
+                joiner=os.getenv(
+                    "ASR_SHERPA_JOINER",
+                    os.path.join(model, "joiner.int8.onnx"),
+                ),
+                tokens=os.getenv(
+                    "ASR_SHERPA_TOKENS",
+                    os.path.join(model, "tokens.txt"),
+                ),
+                num_threads=self.settings.asr_cpu_threads,
+                decoding_method=os.getenv(
+                    "ASR_SHERPA_DECODING",
+                    "greedy_search",
+                ),
+            )
+            return
         if self.settings.asr_backend == "faster-whisper":
             from faster_whisper import WhisperModel
 
@@ -163,8 +192,31 @@ class AsrEngine:
         wav_path = prepare_audio(audio_path)
         try:
             with self._lock:
-                if self._transformers_pipe is None and self._faster_model is None:
+                if (
+                    self._transformers_pipe is None
+                    and self._faster_model is None
+                    and self._sherpa is None
+                ):
                     self._load()
+                if self._sherpa is not None:
+                    samples, sample_rate = _read_wav(wav_path)
+                    stream = self._sherpa.create_stream()
+                    stream.accept_waveform(sample_rate, samples)
+                    self._sherpa.decode_stream(stream)
+                    text = stream.result.text.strip().lower()
+                    duration = len(samples) / sample_rate
+                    return {
+                        "text": text,
+                        "chunks": (
+                            [{"text": text, "timestamp": [0, duration]}]
+                            if text
+                            else []
+                        ),
+                        "backend": "sherpa",
+                        "model": self.settings.asr_model,
+                        "language": self.settings.asr_language,
+                        "duration": duration,
+                    }
                 if self._faster_model is not None:
                     samples, sample_rate = _read_wav(wav_path)
                     parts: list[str] = []
@@ -231,5 +283,6 @@ class AsrEngine:
             "device": self.settings.asr_device,
             "compute_type": self.settings.asr_compute_type,
             "loaded": self._transformers_pipe is not None
-            or self._faster_model is not None,
+            or self._faster_model is not None
+            or self._sherpa is not None,
         }
