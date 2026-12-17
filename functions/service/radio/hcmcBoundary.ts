@@ -41,9 +41,6 @@ const pointInRing = (
 };
 
 const insideHcmc = (lat: number, lng: number): boolean => {
-  if (lat < 10.3 || lat > 11.2 || lng < 106.3 || lng > 107.2) {
-    return false;
-  }
   for (let index = 0; index < POLYGONS.length; index += 1) {
     if (pointInRing(lat, lng, index)) return true;
   }

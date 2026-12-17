@@ -16,13 +16,16 @@ OSM_URL = os.getenv(
     "https://download.geofabrik.de/asia/vietnam-latest.osm.pbf",
 )
 BUCKET = os.getenv("VALHALLA_TILES_BUCKET", "")
+PUBLIC_BUCKET = os.getenv("VALHALLA_PUBLIC_BUCKET", "")
 PREFIX = os.getenv("VALHALLA_TILES_PREFIX", "tiles").strip("/")
+PUBLIC_PREFIX = os.getenv("VALHALLA_PUBLIC_PREFIX", "current").strip("/")
 WORK = os.getenv("VALHALLA_WORK_DIR", "/tmp/valhalla")
 PBF = os.path.join(WORK, "region.osm.pbf")
 CONFIG = os.path.join(WORK, "valhalla.json")
 TILES = os.path.join(WORK, "tiles")
 TAR = os.path.join(WORK, "tiles.tar")
 ADMINS = os.path.join(WORK, "admins.sqlite")
+TIMEZONES = os.path.join(WORK, "timezones.sqlite")
 
 
 def download() -> str:
@@ -47,7 +50,7 @@ def download() -> str:
 def build() -> None:
     if os.path.exists(TILES):
         shutil.rmtree(TILES)
-    for path in (TAR, ADMINS, CONFIG):
+    for path in (TAR, ADMINS, TIMEZONES, CONFIG):
         if os.path.exists(path):
             os.unlink(path)
     with open(CONFIG, "w", encoding="utf-8") as handle:
@@ -84,6 +87,12 @@ def build() -> None:
         ["valhalla_build_tiles", "-c", CONFIG, PBF],
         check=True,
     )
+    with open(TIMEZONES, "wb") as handle:
+        subprocess.run(
+            ["valhalla_build_timezones"],
+            check=True,
+            stdout=handle,
+        )
     subprocess.run(
         ["valhalla_build_admins", "-c", CONFIG, PBF],
         check=True,
@@ -96,30 +105,59 @@ def build() -> None:
         raise RuntimeError("tiles.tar was not created")
 
 
+def sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def upload(pbf_md5: str) -> None:
     if not BUCKET:
         raise RuntimeError("VALHALLA_TILES_BUCKET is required")
+    if not PUBLIC_BUCKET:
+        raise RuntimeError("VALHALLA_PUBLIC_BUCKET is required")
     version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     client = storage.Client()
-    bucket = client.bucket(BUCKET)
-    for source, name in ((TAR, "tiles.tar"), (ADMINS, "admins.sqlite")):
-        bucket.blob(f"{PREFIX}/versions/{version}/{name}").upload_from_filename(
-            source
-        )
-        bucket.blob(f"{PREFIX}/current/{name}").upload_from_filename(source)
+    private = client.bucket(BUCKET)
+    public = client.bucket(PUBLIC_BUCKET)
+    artifacts = {}
+    for source, name in (
+        (TAR, "tiles.tar"),
+        (ADMINS, "admins.sqlite"),
+        (TIMEZONES, "timezones.sqlite"),
+    ):
+        artifacts[name] = {
+            "sha256": sha256(source),
+            "size": os.path.getsize(source),
+        }
+        private.blob(
+            f"{PREFIX}/versions/{version}/{name}"
+        ).upload_from_filename(source)
+        private.blob(f"{PREFIX}/current/{name}").upload_from_filename(source)
+        public.blob(
+            f"{PUBLIC_PREFIX}/{name}"
+        ).upload_from_filename(source)
     manifest = {
         "version": version,
         "builtAt": datetime.now(timezone.utc).isoformat(),
         "source": OSM_URL,
         "pbfMd5": pbf_md5,
         "tilesBytes": os.path.getsize(TAR),
+        "artifacts": artifacts,
     }
-    bucket.blob(f"{PREFIX}/versions/{version}/manifest.json").upload_from_string(
-        json.dumps(manifest, indent=2),
-        content_type="application/json",
-    )
-    bucket.blob(f"{PREFIX}/current/manifest.json").upload_from_string(
-        json.dumps(manifest, indent=2),
+    body = json.dumps(manifest, indent=2)
+    private.blob(
+        f"{PREFIX}/versions/{version}/manifest.json"
+    ).upload_from_string(body, content_type="application/json")
+    private.blob(
+        f"{PREFIX}/current/manifest.json"
+    ).upload_from_string(body, content_type="application/json")
+    manifest_blob = public.blob(f"{PUBLIC_PREFIX}/manifest.json")
+    manifest_blob.cache_control = "no-cache"
+    manifest_blob.upload_from_string(
+        body,
         content_type="application/json",
     )
     print(json.dumps(manifest, indent=2))

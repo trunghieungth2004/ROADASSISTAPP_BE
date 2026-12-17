@@ -8,9 +8,31 @@ from app.geocode import (
     GazetteerEntry,
     HCMC_BOUNDS,
     base_name,
+    boundary_path_for,
+    load_hcmc_boundary,
     merge_prefix_entries,
     split_components,
 )
+
+
+class BoundaryScopeTests(unittest.TestCase):
+    def test_merged_hcmc_boundary_scope(self):
+        boundary = load_hcmc_boundary(boundary_path_for())
+        self.assertIsNotNone(boundary)
+        for point in (
+            (10.776, 106.700),
+            (11.0, 106.65),
+            (10.35, 107.08),
+            (8.68, 106.60),
+        ):
+            self.assertTrue(boundary.contains(*point), point)
+        for point in (
+            (10.943, 107.14),
+            (10.79, 106.95),
+            (11.3, 106.1),
+            (21.03, 105.83),
+        ):
+            self.assertFalse(boundary.contains(*point), point)
 
 
 class ComponentTests(unittest.TestCase):

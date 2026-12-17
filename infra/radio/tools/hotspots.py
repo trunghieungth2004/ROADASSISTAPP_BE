@@ -18,20 +18,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app.projection import build_events
+from app.validation import NON_LOCATION_LABELS, is_directional_label
 
-EXCLUDED_TERMS = (
-    "dau giay",
-    "cau phu cuong",
-    "long thanh",
-    "vung tau",
-    "dong nai",
-    "binh duong",
-    "ba ria",
-    "tay ninh",
-    "long an",
-    "tien giang",
-    "ben tre",
-)
 GENERIC_KEYS = {
     "dong",
     "tien",
@@ -44,7 +32,7 @@ GENERIC_KEYS = {
     "pho binh",
     "duong quan ly",
     "duong van hanh",
-}
+} | set(NON_LOCATION_LABELS)
 ROAD_KINDS = {"road", "bridge", "tunnel"}
 BLACKSPOT_ACCIDENTS = 2
 BOTTLENECK_CONGESTION = 3
@@ -90,6 +78,8 @@ def base_name(value: str) -> str:
 
 
 def road_key(name: str) -> str:
+    if is_directional_label(name):
+        return ""
     key = base_name(name)
     return key if key not in GENERIC_KEYS else ""
 
@@ -253,11 +243,6 @@ def exposure_counts(rows: list[dict]) -> Counter:
     return counts
 
 
-def is_excluded(record: dict) -> bool:
-    label = normalise(str(record.get("matchedLabel") or ""))
-    return any(term in label for term in EXCLUDED_TERMS)
-
-
 def is_fallback(record: dict) -> bool:
     value = record.get("fallback")
     if isinstance(value, bool):
@@ -296,7 +281,6 @@ def build(
     confirmed = [
         record for record in source
         if (moment(record.get("ts")) or since_utc) >= since_utc
-        and not is_excluded(record)
         and record.get("candidateState") == "confirmed"
     ]
     events = build_events(confirmed)

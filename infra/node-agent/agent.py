@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,10 +32,26 @@ RADIO_CONTROL_URL = os.getenv(
 ENABLE_VALHALLA = os.getenv("ENABLE_VALHALLA", "0") == "1"
 VALHALLA_ENGINE_ID = os.getenv("VALHALLA_ENGINE_ID", "routing-pi")
 VALHALLA_SERVICE = os.getenv("VALHALLA_SERVICE", "valhalla")
+VALHALLA_SYNC_SCRIPT = os.getenv(
+    "VALHALLA_SYNC_SCRIPT",
+    "/home/archlinux/valhalla/tools/valhalla_sync.py",
+)
+VALHALLA_SYNC_ROOT = os.getenv(
+    "VALHALLA_SYNC_ROOT",
+    "/home/archlinux/roadassist-radio/runtime/valhalla",
+)
+VALHALLA_MANIFEST_URL = os.getenv(
+    "VALHALLA_MANIFEST_URL",
+    "https://storage.googleapis.com/roadassistapp-c2e37-valhalla-tiles-public/current/manifest.json",
+)
 HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "30"))
-POLL_SECONDS = int(os.getenv("POLL_SECONDS", "3"))
-AGENT_VERSION = "0.1.0"
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "10"))
+AGENT_VERSION = "0.2.1"
 REQUEST_TIMEOUT_SECONDS = 45
+LOGGER = logging.getLogger("roadassist.agent")
+_ERROR_LOG_AT: dict[str, float] = {}
+_ERROR_LOG_COUNT: dict[str, int] = {}
+_ERROR_LOG_INTERVAL = 300.0
 socket.setdefaulttimeout(20)
 _original_getaddrinfo = socket.getaddrinfo
 
@@ -77,6 +94,31 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def log_failure(context: str, error: BaseException) -> None:
+    current = time.monotonic()
+    last = _ERROR_LOG_AT.get(context, 0.0)
+    if current - last < _ERROR_LOG_INTERVAL:
+        _ERROR_LOG_COUNT[context] = _ERROR_LOG_COUNT.get(context, 0) + 1
+        return
+    suppressed = _ERROR_LOG_COUNT.pop(context, 0)
+    _ERROR_LOG_AT[context] = current
+    if suppressed:
+        LOGGER.warning(
+            "%s error=%s: %s (suppressed %d repeats)",
+            context,
+            type(error).__name__,
+            mask(str(error))[:300],
+            suppressed,
+        )
+    else:
+        LOGGER.warning(
+            "%s error=%s: %s",
+            context,
+            type(error).__name__,
+            mask(str(error))[:300],
+        )
+
+
 def post(path: str, body: dict) -> dict:
     request = urllib.request.Request(
         f"{BACKEND}{path}",
@@ -113,6 +155,15 @@ def control_request(
 
 def radio_sources() -> dict:
     return control_request("GET", "/sources")
+
+
+def radio_summary() -> dict:
+    with urllib.request.urlopen(
+        f"{RADIO_CONTROL_URL}/health/summary",
+        timeout=5,
+    ) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return payload if isinstance(payload, dict) else {}
 
 
 def radio_source_set(source_id: str, enabled: bool) -> dict:
@@ -180,19 +231,36 @@ def metrics() -> dict:
         pass
     sources = []
     try:
-        payload = radio_sources()
+        payload = radio_summary()
+        if not payload:
+            payload = radio_sources()
         for source in payload.get("sources", []):
+            queue = source.get("queue") or {}
             sources.append({
                 "id": source.get("id"),
                 "name": source.get("name"),
                 "enabled": source.get("enabled"),
                 "capture": source.get("capture_running"),
                 "lastSegmentAt": source.get("last_segment_at"),
-                "pending": (source.get("queue") or {}).get("pending"),
-                "failed": (source.get("queue") or {}).get("failed"),
+                "pending": queue.get("pending"),
+                "failed": queue.get("failed"),
             })
-    except (OSError, ValueError, RuntimeError):
-        sources = []
+    except (OSError, ValueError, RuntimeError, urllib.error.HTTPError):
+        try:
+            payload = radio_sources()
+            for source in payload.get("sources", []):
+                queue = source.get("queue") or {}
+                sources.append({
+                    "id": source.get("id"),
+                    "name": source.get("name"),
+                    "enabled": source.get("enabled"),
+                    "capture": source.get("capture_running"),
+                    "lastSegmentAt": source.get("last_segment_at"),
+                    "pending": queue.get("pending"),
+                    "failed": queue.get("failed"),
+                })
+        except Exception:
+            sources = []
     return {
         "load1": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
         "memory": memory,
@@ -351,6 +419,39 @@ def valhalla_smoke() -> dict:
     }
 
 
+def valhalla_sync() -> dict:
+    command = [
+        "/usr/bin/python3",
+        VALHALLA_SYNC_SCRIPT,
+        "--root",
+        VALHALLA_SYNC_ROOT,
+        "--manifest-url",
+        VALHALLA_MANIFEST_URL,
+        "--compose-dir",
+        COMPOSE_DIR,
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=COMPOSE_DIR,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    stdout = completed.stdout.strip()
+    parsed = None
+    if stdout:
+        try:
+            parsed = json.loads(stdout.splitlines()[-1])
+        except (ValueError, IndexError):
+            parsed = None
+    return {
+        "code": completed.returncode,
+        "stdout": stdout[-40000:],
+        "stderr": completed.stderr[-4000:],
+        "result": parsed,
+    }
+
+
 def execute(command: dict) -> dict:
     action = command.get("action")
     payload = command.get("payload") or {}
@@ -416,44 +517,88 @@ def execute(command: dict) -> dict:
         return {"compose": run(["ps", VALHALLA_SERVICE])}
     if action == "VALHALLA_RESTART":
         return run(["restart", VALHALLA_SERVICE], timeout=180)
+    if action == "VALHALLA_SYNC":
+        return valhalla_sync()
     if action == "VALHALLA_SMOKE":
         return valhalla_smoke()
     raise RuntimeError(f"unsupported action {action}")
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     if not BACKEND or not NODE_ID or not NODE_SECRET or not COMPOSE_DIR:
         raise SystemExit("BACKEND_URL, NODE_ID, NODE_SECRET and COMPOSE_DIR are required")
+    LOGGER.info(
+        "node agent starting node=%s version=%s poll=%ss heartbeat=%ss",
+        NODE_ID,
+        AGENT_VERSION,
+        POLL_SECONDS,
+        HEARTBEAT_SECONDS,
+    )
     last_heartbeat = 0.0
+    poll_failures = 0
+    completed: dict[str, tuple[dict | None, str | None]] = {}
     while True:
         try:
             if time.time() - last_heartbeat > HEARTBEAT_SECONDS:
-                with deadline(REQUEST_TIMEOUT_SECONDS):
-                    heartbeat()
-                last_heartbeat = time.time()
+                try:
+                    with deadline(REQUEST_TIMEOUT_SECONDS):
+                        heartbeat()
+                    last_heartbeat = time.time()
+                except Exception as error:
+                    log_failure("heartbeat", error)
             with deadline(REQUEST_TIMEOUT_SECONDS):
                 response = next_command()
             command = response.get("command")
             if not command:
                 time.sleep(POLL_SECONDS)
                 continue
+            poll_failures = 0
+            command_id = str(command.get("id"))
             try:
-                result = execute(command)
+                if command_id in completed:
+                    result, error_text = completed[command_id]
+                else:
+                    result = execute(command)
+                    error_text = None
+                    completed[command_id] = (result, error_text)
+                    if len(completed) > 100:
+                        completed.pop(next(iter(completed)))
                 with deadline(REQUEST_TIMEOUT_SECONDS):
-                    command_result(command["id"], result, None)
+                    command_result(command_id, result, error_text)
+                LOGGER.info(
+                    "command completed id=%s action=%s",
+                    command_id,
+                    command.get("action"),
+                )
             except Exception as error:
-                with deadline(REQUEST_TIMEOUT_SECONDS):
-                    command_result(command["id"], None, str(error))
+                log_failure("command", error)
+                try:
+                    with deadline(REQUEST_TIMEOUT_SECONDS):
+                        command_result(command_id, None, str(error))
+                except Exception as result_error:
+                    log_failure("command_result", result_error)
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 try:
                     register()
-                except Exception:
-                    pass
-            time.sleep(POLL_SECONDS)
-        except Exception:
-            time.sleep(POLL_SECONDS)
-
+                    LOGGER.info("node registered node=%s", NODE_ID)
+                except Exception as register_error:
+                    log_failure("register", register_error)
+            else:
+                log_failure("next_command", error)
+            poll_failures += 1
+            delay = min(60, POLL_SECONDS * (2 ** min(poll_failures, 4)))
+            LOGGER.info("poll backoff %.1fs", delay)
+            time.sleep(delay)
+        except Exception as error:
+            log_failure("poll", error)
+            poll_failures += 1
+            delay = min(60, POLL_SECONDS * (2 ** min(poll_failures, 4)))
+            time.sleep(delay)
 
 if __name__ == "__main__":
     main()

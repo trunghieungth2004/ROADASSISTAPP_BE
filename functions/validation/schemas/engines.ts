@@ -84,6 +84,7 @@ export const engineSchemas = {
   adminEngineLogList: Joi.object({engineId: engineId.required()}),
   adminRoutingRefresh: emptyBody(),
   adminRoutingRestart: emptyBody(),
+  adminRoutingSync: emptyBody(),
   adminRoutingCacheClear: emptyBody(),
   adminRoutingLogs: Joi.object({
     lines: Joi.number().integer().min(1).max(1000).optional(),

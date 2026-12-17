@@ -33,6 +33,7 @@ infra/radio/
     hcmc_segments.json
     gazetteer_overrides.json
   scripts/
+    build_boundary.py
     build_gazetteer.py
     build_gazetteer.sh
     validate_gazetteer.py
@@ -53,11 +54,14 @@ infra/radio/
     radio-coverage.timer
     radio-audit.service
     radio-audit.timer
+    radio-backup.service
+    radio-backup.timer
     radio-gazetteer.service
     radio-gazetteer.timer
   tools/
     audit_transcripts.py
     audit_daily.py
+    backup_radio.py
     compare_nodes.py
     coverage.py
     healthcheck.py
@@ -110,8 +114,11 @@ sherpa-onnx Zipformer model. Both are mounted from the host and are gitignored.
 The container runs as UID 1000, so `models/` must be writable by that user;
 `setup.sh` creates both directories before Compose starts.
 
-The checked-in gazetteer is generated from OSM; the builder and overrides
-live under `scripts/` and `data/`. See
+The checked-in gazetteer is generated from OSM and clipped to the merged-HCMC
+polygon in `data/hcmc_boundary.json`; the boundary, gazetteer and segment
+builders live under `scripts/` and `data/`. The boundary is rebuilt from OCHA
+HDX COD-AB Vietnam `vnm_admin1.geojson` (`VNM.032`, post-2025 HCMC including
+Côn Đảo) with `scripts/build_boundary.py`. See
 [PIPELINES.md](../backend/PIPELINES.md#gazetteer) for the build command and coverage.
 The same pipeline can publish a weekly artifact to GCS and update each node
 during the common downtime:
@@ -181,13 +188,22 @@ MapTiler and returns publishable incidents. When a long road has no in-city
 component, the resolver uses the named anchor nearest that road instead of an
 arbitrary anchor, and drops the incident when no anchor is within 3 km.
 Cloudflare fallback incidents are capped at `RADIO_FALLBACK_CONFIDENCE`
-(default 0.9) and returned with `providerConfidence` and `fallback`; the cap
-is a confidence ceiling, not a watch-only rule. Gemini must return a `checks`
-array alongside `incidents`; when a checked `CONGESTION`/`HAZARD` candidate is
-missing from `incidents`, the backend treats the Gemini result as incomplete
-and switches to Cloudflare. When fallback is disabled, the partial Gemini
-result is returned with a `Thiếu địa điểm` reason instead of failing the
-request. Set `RADIO_EXTRACTOR=gemini` and `RADIO_EXTRACT_URL` in `.env` to use
+(default 0.85) and returned with their raw `providerConfidence` and
+`fallback: true`; the cap keeps fallback output in the watch/candidate path
+instead of auto-confirming. Gemini returns a `checks` array alongside
+`incidents`; when a checked `CONGESTION`/`HAZARD` candidate is missing from
+`incidents`, the backend logs the missing labels and returns the partial
+Gemini result with a `Thiếu địa điểm` reason by default
+(`RADIO_INCOMPLETE_FALLBACK=off`). Set `RADIO_INCOMPLETE_FALLBACK=cloudflare`
+to opt back into automatic fallback on incomplete results. Provider 429/5xx/
+timeout errors fall back when `RADIO_EXTRACT_FALLBACK=cloudflare`. The total
+backend deadline is `RADIO_EXTRACT_DEADLINE_MS` (default 25000, below the
+radio client timeout of 30 s), with `RADIO_GEMINI_TIMEOUT_MS` (15000),
+`RADIO_GEMINI_MAX_ATTEMPTS` (2, no timeout retry) and
+`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Gemini errors, incomplete labels,
+fallback decisions and latencies are logged as structured JSON without
+keys. The radio client retries read timeouts zero times by default
+(`RADIO_EXTRACT_RETRY_ATTEMPTS=1`). Set `RADIO_EXTRACTOR=gemini` and `RADIO_EXTRACT_URL` in `.env` to use
 that path instead of local rules.
 
 Build and start:
@@ -211,7 +227,7 @@ Pi with the 30M small Zipformer and does not start radio:
 
 - installs Docker Engine, Compose, `acl`, `curl` and `rsync`
 - configures Docker log rotation
-- applies the 40 °C fan curve and reboots
+- applies the 40 °C official-header fan curve and reboots
 - builds the arm64 image natively on the Pi with `INSTALL_TORCH=0`
 - copies the Zipformer-vi-30M model, config, tools and deploy units
 - writes `.env` from the local `.env` with `ASR_BACKEND=sherpa`,
@@ -384,9 +400,10 @@ Older single-source deployments can still use `setup.sh -multi` or
 not use that split.
 
 `setup.sh` keeps the full stream list in `config/sources.full.json` and writes
-only the selected source into each node's `config/sources.json`. It also sets a
-unique `RADIO_NODE_ID` and `RADIO_ENGINE_ID`, for example
-`node-local-voh3` and `node-pi-vov91`.
+only the selected source into each node's `config/sources.json`. New Pi
+installs default to node-level `RADIO_NODE_ID=node-pi` and
+`RADIO_ENGINE_ID=radio-pi`; existing source-suffixed IDs such as
+`node-pi-vov91` remain valid aliases until re-registered with the admin.
 
 `-multi` prepares the Pi and starts it live **without** stopping local or
 migrating the local database. `-cutover` remains the single-node migration path.
@@ -571,31 +588,61 @@ files older than 7 days and trims to 500 files.
 
 Incidents older than `RADIO_PUBLISH_MAX_AGE_SECONDS` (default 1200) are not sent
 as live flags. They stay in `runtime/radio.db` and `runtime/outbox` with a
-`stale` or `stale_queue` decision, so backlog processing cannot create
-hours-old accident alerts. Set it to `0` to publish without an age check.
+`stale` or `stale_queue` decision, and stale queue items end as status
+`EXPIRED`. Set it to `0` to publish without an age check. The Pi publishes
+only records its incident store marked publishable plus valid cleared records;
+watch, rejected, generic/ward, directional/access labels, non-location labels,
+out-of-scope, override-rejected and low-confidence rows are filtered before the
+API/outbox. The backend also rejects generic/ward and directional/access labels,
+evidence quotes with explicit outside-region cues, and accepts optional
+`locationPrecision`.
 
 ### Publish retry queue
 
 When publishing is live, confirmed incidents are sent immediately. A network,
 429 or 5xx failure is written to the SQLite `publish_queue` in
-`runtime/queue.db` instead of being dropped. The worker retries due items with
-exponential backoff, respecting `RADIO_MAX_PUBLISH_PER_HOUR`. A 4xx response is
-treated as permanent and is not retried. Queue flushing stops while
-`RADIO_DRY_RUN`, `RADIO_PUBLISH_ENABLED=false`, or `runtime/pause_publish` is
-active, so pending items wait. `GET /health` exposes
-`publishQueue.pending`, `running`, `done`, `failed` and `oldestPending`; the
-TUI header shows pending and failed counts. `runtime/outbox` remains the audit
-trail, including `queue_api` and `queue_api_error` decisions.
+`runtime/queue.db` instead of being dropped. Queue rows store the source
+`heardAt` in UTC (never reinterpreted from the UTC segment filename as local
+time), so a queued item is checked against `RADIO_PUBLISH_MAX_AGE_SECONDS`
+using its real wall time. Due items are claimed in batches; incidents from the
+same source, segment and transcript are sent in one `/radio/publish` request.
+The worker retries due items with exponential backoff, and a 4xx response is
+permanent. Stale rows are marked `EXPIRED` (not `DONE`) and recorded in the
+`stale_queue` outbox audit. The client hourly cap defaults to pass-through
+(`RADIO_MAX_PUBLISH_PER_HOUR=0`); the backend remains the hourly rate
+authority. Queue flushing stops while `RADIO_DRY_RUN`,
+`RADIO_PUBLISH_ENABLED=false`, or `runtime/pause_publish` is active, so
+pending items wait. `GET /health` exposes `publishQueue` counts (`pending`,
+`running`, `done`, `failed`, `expired`, `oldestPending`) and `publish`
+counters (`apiCalls`, `apiErrors`, `published`, `duplicates`, `skipped`,
+`cleared`, `queued`, `queueSent`, `queueFailed`, `staleDropped`, `expired`,
+`lastAttemptAt`, `lastSuccessAt`, `lastError`, `lastResult`). The TUI header
+shows pending and failed counts. `runtime/outbox` remains the audit trail,
+including `queue_api` and `queue_api_error` decisions.
 
 The node agent exposes `RADIO_SOURCES_STATUS` and `RADIO_SOURCE_SET` to the
-admin. Heartbeats include a compact source summary.
+admin. Heartbeats read `/health/summary` (falling back to control `/sources`)
+and include a compact source summary. The agent polls commands every
+`POLL_SECONDS=10` by default, logs structured rate-limited errors/backoff and
+deduplicates recently completed command results; setup now defaults Pi node
+and engine IDs to node-level `node-pi`/`radio-pi`. Existing installations
+whose `/etc/roadassist-agent.env` or `.env` still use source-suffixed IDs such
+as `node-pi-vov91` remain valid aliases until re-registered with the admin.
+
+The radio API serves cached `/health` responses (5 s TTL, ETag/304),
+lightweight `/health/live` and `/health/summary`, cached `/sources` (2 s),
+mtime-cached `/audit`, and SQLite-indexed `/incidents` cursor queries instead
+of loading the full ledger per request. `radiotop` defaults to 5-second
+incremental polling and polls `/audit` only every 60 seconds or when the
+projection changes.
 
 ## radiotop
 
 `radiotop` is the host-side terminal dashboard. It replaces the
 `watch -n 2 'docker compose ps; curl /health'` loop with one htop-style
 screen, one column per source, a confirmed-incident table, a live event log,
-and controls.
+and controls. It shares its theme, status strip, resource cards, scrollable
+dialogs and help layout with `routetop`.
 
 ```bash
 cd infra/radio
@@ -605,10 +652,11 @@ cd infra/radio
 It creates `tools/radiotop/.venv` on first run. Options:
 
 ```bash
-./radiotop --refresh 1
+./radiotop --refresh 5
 ./radiotop --once
 ./radiotop --tz-offset 7
 ./radiotop --url http://127.0.0.1:8090 --env-file .env
+./radiotop --fan-url http://127.0.0.1:8095
 ```
 
 ### Remote TUI from another computer
@@ -622,11 +670,13 @@ tools/radiotop/pi-tui.sh --tz-offset 7
 ```
 
 The helper opens `127.0.0.1:18090` on this computer to the Pi's
-`127.0.0.1:8090`, reads `RADIO_CONTROL_SECRET` from the local `.env` (the Pi
-`.env` was copied from it), starts `radiotop`, and closes the tunnel when the
+`127.0.0.1:8090` and `127.0.0.1:18092` to the fan API on Pi
+`127.0.0.1:8095`, reads `RADIO_CONTROL_SECRET` from the local `.env` (the Pi
+`.env` was copied from it), starts `radiotop`, and closes the tunnels when the
 TUI exits. It defaults to `archlinux@192.168.50.237` and
 `~/.ssh/roadassist_pi`; override with `RADIO_PI_TARGET` and `RADIO_SSH_KEY`.
-Use `RADIO_TUI_PORT` if `18090` is busy.
+Use `RADIO_TUI_PORT` / `RADIO_FAN_TUI_PORT` / `RADIO_FAN_URL` if ports or the
+fan endpoint differ.
 
 For a one-shot snapshot:
 
@@ -670,8 +720,33 @@ gap before the segment.
 
 Timestamps show the full system date and time in GMT by default. Use
 `--tz-offset HOURS` or `z` / `Z` inside the dashboard. The header shows the
-host uptime, today's fallback count, publish queue pending/failed counts, and
-an alert when any source has an active gap or empty-transcript streak.
+host uptime, today's fallback count and rate, publish outcome counts, queue
+state, freshness and an alert when any source has an active gap or
+empty-transcript streak. The provider strip shows today's fallback rate and reasons. The resource row
+has separate cards:
+
+- **PI RESOURCES**: CPU, load, RAM, disk, temperature, custom 12V fan line
+  (`12v fan 40%  5.8k rpm  curve`), official Pi fan line
+  (`pi fan pwm 224 (88%)  8.0k rpm`), throttle and model in grouped rows;
+  `radiotop` omits `uptime` because the header shows it, while `routetop`
+  includes it.
+- **RADIO SERVICE**: radio process RSS/threads, worker queue, publish queue
+  and music-gate mode/scoring/skips/misses/stale state.
+- **CORAL TPU**: Coral device status, model, latency/runs/retries/errors only.
+
+The custom 12V fan line comes from the standalone fan API
+(`--fan-url`, tunneled to `18092` by `pi-tui.sh`); if unavailable it shows
+`12v fan unavailable` without affecting the rest of the TUI. The official Pi
+fan line comes read-only from the host health `pwmfan` hwmon reading and shows
+`pi fan n/a` when missing. Resource cards stack vertically on narrow
+terminals. See [12V PWM Fan Control](../operations/FAN.md).
+
+`radiotop` polls health, incidents and events concurrently on a 5-second
+interval, keeps the last good snapshot with a stale/error badge, uses
+`If-None-Match` for `/health`, loads audit data every 60 seconds and fetches
+hotspot reports in a worker thread. Provider, hotspot, help and incident
+modals share a scrollable dialog shell; the incident detail shows
+`publishable`.
 
 Keys:
 
@@ -680,8 +755,10 @@ tab / left / right   select source
 space                enable or disable source
 p                    pause or resume publishing
 R                    restart source capture
+P                    provider status and today totals
+H                    hotspot report
 i                    focus incidents
-e                    focus event log
+e / l                focus event log
 f                    filter incidents by source
 g                    toggle grouped / raw incidents
 c                    cycle all / confirmed / watch / support / clear / reject / out / dup / stale
@@ -724,8 +801,7 @@ summary:
 `view=raw` returns the full audit trail. The grouped view is computed from
 the same JSONL records, so no evidence is deleted. A row is `CONFIRMED` only
 when its confidence is at least `RADIO_MIN_CONFIDENCE`, its type is
-publishable, its coordinates are inside HCMC, and it is not in an excluded
-corridor.
+publishable, and its coordinates are inside the merged-HCMC polygon.
 
 Below confirmation, rows carry a lifecycle state:
 
@@ -733,7 +809,7 @@ Below confirmation, rows carry a lifecycle state:
 WATCH         standalone, 0.80–0.89, specific HCMC location
 SUPPORTING    matches a confirmed incident within 45 minutes
 CLEARED       incident explicitly ended
-OUT_OF_SCOPE  excluded province or corridor
+OUT_OF_SCOPE  coordinates outside the merged-HCMC boundary
 REJECTED      below 0.80 or a generic location label
 DUPLICATE     repeats an earlier incident or watch mention
 STALE         watch older than 24 hours
@@ -870,12 +946,17 @@ Gate keywords live in `config/gate.json`, `config/gate-voh3.json` and
 `config/gate-vov91.json`; changes reload on the next segment. A traffic hit
 enters hot mode for `RADIO_GATE_HOT_MINUTES`.
 
-Congestion phrases allow up to two filler words between their tokens, so
-`di chuyển rất chậm` matches `di chuyen cham`, and `xe đông chậm` matches
-`dong cham`. Hazard, strong, and negative keywords still require exact
-word spacing; this keeps `va xe đông chậm` from being mistaken for
-`va cham`. The audit regression cases are
-`segment-20261201-105217.mp3` and `segment-20261201-100253.mp3`.
+Congestion phrases allow up to two filler words between their tokens and
+cover ASR variants such as `chầm chậm`, `di chuyển chậm`, `lưu thông chậm`,
+`phương tiện đông`, `nối đuôi` and `xếp hàng`. The whole-transcript negative
+veto now applies only when there is no candidate plus traffic condition or
+strong hazard, so a real traffic report later in a bulletin is no longer
+dropped because another section contains an ad/health keyword. Hazard, strong
+and negative keywords still require exact word spacing; this keeps `va xe
+đông chậm` from being mistaken for `va cham`. `gate.json`, `gate-voh3.json`
+and `gate-vov91.json` are kept identical as one reviewed source; shadow
+sampling logs skipped decisions for recall review, and `tests/test_gate.py`
+covers the previously missed broadcasts and ASR variants.
 
 ### Reprocessing recent audio
 
@@ -904,11 +985,12 @@ docker compose exec -T radio python -m tools.reprocess \
 ### Re-geocoding legacy incidents
 
 `tools/regeocode_incidents.py` reviews records that have no
-`locationPrecision` and are more than 1 km from their gazetteer component.
-It writes a report under `runtime/audit/` and does not change anything by
-default. `--apply` writes a timestamped backup of `incidents.jsonl` and
-updates only the clear single/nearest-component snaps. Review the report
-before applying.
+`locationPrecision`. It matches gazetteer names, aliases and `Đường` prefix
+variants, writes a report under `runtime/audit/`, and does not change anything
+by default. `--apply` writes a timestamped backup of `incidents.jsonl`, fills
+`component` precision when the historical point is within 1 km of a matching
+component, and snaps only the clear single/nearest-component cases farther
+away. Settings with no clear component match remain in the report for review.
 
 Records with a manual decision in `runtime/location-overrides.json` are
 skipped. Use `tools/location_overrides.py` for decisions that cannot be
@@ -932,18 +1014,17 @@ The backend only touches an existing active flag, extends TTL and
 `mentionCount`, and never creates a new flag or sends a second push.
 
 Incident-level dedupe also merges the same event when the model returns
-different labels. Records sharing the same `segmentId` are clustered.
-Accidents, obstructions and floods are clustered when their evidence quotes
-overlap by at least 60% within 3 km, or within 5 minutes at any distance.
-An accident and an obstruction at the same point within 45 minutes are also
-clustered, keeping the accident as the root. Congestion uses a 45-minute
-window and clusters within 1 km at 60% quote overlap or along the same label
-within 2 km. Obstructions and floods cluster along the same label up to 5 km
-when the quotes overlap by at least 30% beyond 1.5 km. This keeps one
-accident reported as `Võ Nguyên Giáp`, `An Khánh` and `Cầu Sài Gòn` from
-becoming three confirmed incidents. When a later report in a cluster is
+different labels. Records sharing the same `segmentId` are clustered, and
+cross-type hazard quotes can cluster nearby. Every merge now validates the
+candidate against the root and all existing cluster members and enforces a
+cluster diameter cap, `RADIO_CLUSTER_DIAMETER_METERS` (default 1500 m), so
+transitive corridor chaining cannot merge distant reports. Same-type labels
+and far-apart points stay separate. When a later report in a cluster is
 publishable and the earlier root is not, the publishable report becomes the
-event representative and the earlier root becomes a duplicate.
+event representative and the earlier root becomes a duplicate. Event
+aggregates in the projection use a canonical medoid coordinate rather than an
+arbitrary root coordinate, and same-batch event grouping applies the same
+diameter cap.
 
 The incident store persists the backend `kind`. A `ward` label is treated as
 generic, so a ward such as `An Khánh` cannot confirm as a road incident.
@@ -955,9 +1036,13 @@ from the ward `xa` rule, and generic labels such as `vòng xoay` or
 ### Incident projection and location overrides
 
 `incidents.jsonl` is the append-only report ledger. The API, TUI and CLI read
-the materialized projection in `runtime/radio.db`, which is rebuilt from the
-ledger after every recorded batch and on startup. `radio.db` is disposable:
-rebuild it at any time from the ledger and overrides.
+the materialized projection in `runtime/radio.db`, which is created from the
+ledger on startup and then updated incrementally in a WAL SQLite transaction
+after each recorded batch (only changed reports, events and `event_seq` rows
+are written; events are indexed by `seq` for cursor queries). `radio.db` is
+disposable: `tools/rebuild_projection.py` rewrites it atomically from the
+ledger and overrides whenever needed, and an older schema is migrated by an
+automatic rebuild at startup.
 
 ```bash
 python tools/rebuild_projection.py
@@ -1007,8 +1092,13 @@ every record that has an override.
 `tools/healthcheck.py` probes `GET /health` and appends to
 `runtime/health/health.jsonl`, writes the latest probe to
 `runtime/health/latest.json`, and records each host boot in
-`runtime/health/boots.jsonl`. A state change can be POSTed to
-`RADIO_ALERT_WEBHOOK`; without a webhook the probe is local-only.
+`runtime/health/boots.jsonl`. It fails on stale/unhealthy music gate, missing
+Coral device, worker fail-open errors, publish queue age/new drops, worker
+backlog/processing lag, fallback rate above threshold, resource/SD-write/RSS
+limits, and capture exits/stalls, with thresholds configurable by env. The
+probe also creates the daily runtime backup when `radio-backup.timer` has not
+run recently. A state change can be POSTed to `RADIO_ALERT_WEBHOOK`; without
+a webhook the probe is local-only.
 
 `tools/coverage.py` reports scheduled-window coverage per source, segment
 counts, peak hours and gaps. It reads host boot intervals from
@@ -1018,8 +1108,12 @@ report is written to `runtime/audit/coverage-daily.json`.
 
 `tools/audit_daily.py` writes `runtime/audit/latest.json`, which `GET /audit`
 serves. It reports multi-location events, same-response collapses, fallback
-incidents, confirmed/watch rows without precision, and the largest coverage
-gaps.
+incidents, confirmed/watch rows without precision, coverage gaps and a `geo`
+section covering scope conflicts, confirmed points outside the merged-HCMC
+polygon, confirmed geocode rows, confirmed generic labels, missing precision
+metadata, confirmed/watch quotes with explicit outside-region cues despite
+same-name HCMC locations, directional/generic non-location labels, and
+same-label coordinate spread.
 
 The `deploy/` directory contains systemd units for a five-minute health probe
 and daily coverage and audit reports:
@@ -1103,7 +1197,12 @@ ASR_CPU_THREADS=8
 
 The optional sherpa file overrides are `ASR_SHERPA_ENCODER`,
 `ASR_SHERPA_DECODER`, `ASR_SHERPA_JOINER`, `ASR_SHERPA_TOKENS` and
-`ASR_SHERPA_DECODING`.
+`ASR_SHERPA_DECODING`. Sherpa now decodes closed segments in
+silence-aligned chunks capped by `ASR_SHERPA_MAX_CHUNK_SECONDS` (default 20;
+`0` disables chunking and decodes the whole segment), with
+`ASR_SHERPA_MIN_CHUNK_SECONDS` (default 6) and
+`ASR_SHERPA_CHUNK_PAD_SECONDS` (default 0). Chunked decoding keeps the ONNX
+Runtime CPU arena bounded while preserving segment text chunks and timestamps.
 
 The `transformers` backend loads PhoWhisper directly and works on ARM64
 with PyTorch CPU wheels. For local capture or offline work, use
@@ -1174,13 +1273,13 @@ tight.
 
 ## Raspberry Pi 5
 
-This deployment uses the Pi 5 as the radio host only. Routing stays in Cloud
-Run.
+This deployment uses the Pi 5 for both radio and Valhalla routing. Tiles are
+still built on Cloud Run and pulled weekly.
 
 | Pi 5 | Radio pipeline | Verdict |
 |---|---|---|
-| 4 GB | Zipformer-vi-30M | Workable, tight with Valhalla |
-| 8 GB | Zipformer-vi-30M | Recommended |
+| 4 GB | Zipformer-vi-30M | Too tight with Valhalla |
+| 8 GB | Zipformer-vi-30M + Valhalla | Current production, about 4.6 GB available |
 | 16 GB | Zipformer-vi-30M + Valhalla | Headroom |
 
 ### Memory budget
@@ -1190,7 +1289,8 @@ Run.
 | Raspberry Pi OS + Docker | 1–2 GB |
 | Zipformer-vi-30M int8 | ~0.5–1 GB |
 | Python worker + ffmpeg | 1 GB |
-| Headroom | 2 GB |
+| Valhalla + Caddy | ~1–1.5 GB |
+| Headroom | ~1.5–2 GB |
 
 ### Coral USB KWS sidecar
 
@@ -1245,9 +1345,9 @@ ssh -i ~/.ssh/roadassist_pi archlinux@192.168.50.237 \
 From this computer, forward the sidecar port:
 
 ```bash
-ssh -N -L 18092:127.0.0.1:8092 \
+ssh -N -L 18095:127.0.0.1:8092 \
   -i ~/.ssh/roadassist_pi archlinux@192.168.50.237
-curl -fsS http://127.0.0.1:18092/health | python3 -m json.tool
+curl -fsS http://127.0.0.1:18095/health | python3 -m json.tool
 ```
 
 Keep `RADIO_KWS_PRIORITY=0` for shadow data collection. Do not set it to 100
@@ -1276,16 +1376,81 @@ docker compose --profile coral-monitor up -d coral-monitor
 curl -fsS http://127.0.0.1:8092/health | python3 -m json.tool
 ```
 
-`RADIO_CORAL_HEALTH_URL` points the radio `/health` payload at that service.
-`setup.sh -multi` enables the monitor when
+`RADIO_CORAL_HEALTH_URL` is only for the separate `coral-monitor`/`coral-kws`
+profiles. The music gate health is read through `RADIO_MUSIC_HEALTH_URL`
+(`http://music-gate:8093/health`); the radio `/health` endpoint fetches a
+shared URL once and exposes the same payload under `music`. For backward
+compatibility with older `radiotop`/consumers, the legacy `coral` field is
+also populated from `music` when the gate uses the Coral backend (or reports
+a present Coral device), while a separately configured coral URL still takes
+precedence. `setup.sh -multi` enables the monitor when
 `models/kws/model_edgetpu.tflite` exists and starts it with the radio.
 
 The TUI resource area sits directly above the Incidents/Events table:
 
-- Local/x86: one wide **HOST RESOURCES** box with CPU, load, RAM, disk,
-  temperature and queue age.
-- Pi: 50:50 **PI RESOURCES** and **CORAL TPU** boxes. The Coral box shows
-  online/offline, USB speed, model, mean/p95 latency and run count.
+- **PI RESOURCES** — host hardware only, including grouped custom 12V and
+  official Pi fan rows plus throttle, uptime and model; no radio fields.
+- **RADIO SERVICE** — radio process RSS/threads, worker/publish queues and
+  music-gate state.
+- **CORAL TPU** — Coral hardware status, USB speed, model, latency and runs
+  only; hidden when no coral payload exists.
+
+The custom 12V fan curve and `fantop` UI are documented in
+[12V PWM Fan Control](../operations/FAN.md).
+
+### Coral boot/hotplug recovery
+
+`music-gate` loads the Edge TPU delegate at startup. The Coral briefly
+re-enumerates after power-on (`1a6e:089a` -> `18d1:9302`), so a container that
+starts too early can miss `/dev/bus/usb/...` and report:
+
+```text
+Failed to load delegate from libedgetpu.so.1
+```
+
+The Compose service bind-mounts `/dev/bus/usb` and retries the delegate every
+`RADIO_MUSIC_RETRY_SECONDS` (default 5). `/health` exposes `attempts`,
+`lastAttemptAt`, `device`, `healthy`, `scoring`, `lastScoredAt`,
+`lastProgressAt`, `staleSeconds`, `stale`, `pendingAgeSeconds`,
+`scoredLastHour` and `lastError`. The Docker healthcheck fails unless the gate
+is `online`, `healthy` and the device is present. A scoring progress watchdog
+exits the process for container restart if no progress occurs for
+`RADIO_MUSIC_WATCHDOG_SECONDS` (default 120); ffmpeg decode is bounded by
+`RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS` (default 60), and HTTP client disconnects
+(`BrokenPipeError`) are suppressed quietly.
+
+If the TUI still shows `CORAL TPU status error`:
+
+1. Confirm the host sees the finished device:
+   ```bash
+   lsusb | grep 18d1
+   ```
+2. Wait until it shows `18d1:9302`, not `1a6e:089a`.
+3. Recreate only the gate:
+   ```bash
+   cd /home/archlinux/roadassist-radio
+   docker compose --profile music-gate up -d --force-recreate music-gate
+   ```
+4. Verify:
+   ```bash
+   curl -fsS http://127.0.0.1:8093/health | python3 -m json.tool
+   ```
+   Expect `status: online`, `device.present: true`, and `speed: "5000"`.
+
+`runs` is the lifetime scored count from `state.db`, not a live inference
+counter. During off-hours (`VOH3` is off-air 23:00-05:00; `VOV91` is outside
+06:00-23:00) the gate is idle. No YAMNet windows are inferred because capture
+is stopped. The `coral-kws` and `coral-monitor` profiles are off unless
+explicitly enabled; exited containers from those profiles are not the active
+Coral path.
+
+If the Coral will be disconnected for a long period, either run the CPU gate
+(`docker compose --profile music-gate-cpu up -d music-gate-cpu` and point
+`RADIO_MUSIC_HEALTH_URL` at `music-gate-cpu:8093/health`) or disable the gate
+by setting `RADIO_MUSIC_GATE=off` and clearing `RADIO_MUSIC_HEALTH_URL` and
+`RADIO_CORAL_HEALTH_URL` before recreating radio. That hides the Coral box
+instead of showing a persistent error while the hardware is intentionally
+absent.
 
 ### YAMNet music gate
 
@@ -1302,12 +1467,22 @@ worker stay isolated.
   siren/horn/skid/crash/traffic-noise/jingle/theme/background-music/singing
   scores, and the top YAMNet classes per segment. These do not change the
   queue, priority or publish path.
-- Live jobs wait `RADIO_JOB_CLAIM_GRACE_SECONDS` (default 8) before the ASR
-  worker claims them, so the gate can score new segments first. The gate polls
-  every second by default. Backlog jobs are already older than the grace and
-  are unaffected.
-- `/health` reports `skipped` only for queue rows the gate actually changed,
-  and `missed` for music-only jobs that the ASR worker had already claimed.
+- The worker calls `POST /score` on the gate after claiming a job and before
+  ASR (`{"path": "/data/...", "source_id": ...}`; paths are constrained to
+  `/data`). The endpoint returns a cached row from `state.db` or runs ffmpeg
+  and the locked model, stores the score/features, updates skipped metadata,
+  and returns `musicOnly` plus `mode`. In `skip` mode the worker marks the
+  queue row `SKIPPED`, removes the segment and emits a `music_skip` event
+  without transcribing or calling the extractor. If the gate is unavailable
+  or times out (`RADIO_MUSIC_TIMEOUT_SECONDS`, default 8), the worker
+  fails open to ASR and increments `workerMusic.errors` so monitoring sees
+  it. The old PENDING-poll race is retired; legacy `skipped` rows are
+  reconciled at startup.
+- `/health` reports `skipped`, `missed`, `errors`, `attempts`, `lastScoredAt`,
+  `staleSeconds`, `stale`, `pendingAgeSeconds`, `scoredLastHour` and
+  `lastError`. Freshness is flagged `stale` when scoring has not advanced
+  beyond `RADIO_MUSIC_STALE_SECONDS`, and monitoring fails on stale/pending
+  age, missing device, non-online status or worker fail-open errors.
 
 The audit runner `coral_kws/music_audit.py` captures a stream, cuts 60-second
 segments, scores them with the same YAMNet model, retains the audio and writes
@@ -1359,7 +1534,8 @@ docker compose --profile music-gate-cpu up -d music-gate-cpu
 curl -fsS http://127.0.0.1:8093/health | python3 -m json.tool
 ```
 
-The TUI resource box shows `music <mode> scored <n> music <n> skip <n>`.
+The radio service card shows `music <mode> scored <n> music <n> skip <n>`
+and missed/stale state.
 The audit report is read-only:
 
 ```bash
@@ -1373,7 +1549,14 @@ python3 tools/yamnet_filter_audit.py \
 
 ### Fan curve
 
-`setup.sh -ll` applies a steep fan curve on the Pi 5 and reboots:
+`setup.sh -ll` applies a steep firmware fan curve for the official Pi 5 JST
+fan header and reboots. The separate custom 12V NMB fan on GPIO18/GPIO23 uses
+the standalone `infra/fan` Compose project (`~/roadassist-fan` on the Pi) and
+its `config/fan-control.json`; see
+[12V PWM Fan Control](../operations/FAN.md). The firmware curve does not
+control the external 12V fan.
+
+The official-header firmware curve is:
 
 - 50% minimum, never off
 - 75% at 35 °C
@@ -1392,13 +1575,36 @@ default curve. The config is written under `[pi5]` in
 
 ### Storage and cooling
 
-- This deployment starts on the 64 GB SD card. Configure Docker log rotation
-  (`max-size=10m`, `max-file=3`), keep the radio retention caps, and back up
-  `runtime/radio.db`, `runtime/queue.db`, location overrides, `.env` and
-  `config/` daily.
+- This deployment starts on the 64 GB SD card. Compose applies JSON-file log
+  rotation (`max-size=10m`, `max-file=3`) plus memory/CPU limits to the radio,
+  music-gate, valhalla and caddy services. Keep retention caps and run the
+  daily backup (`tools/backup_radio.py`, `radio-backup.timer`, and the
+  healthcheck auto-backup fallback): SQLite online snapshots plus overrides,
+  source state, gate config, redacted source metadata and gazetteer state in
+  `runtime/backups/`, with optional sanitized copies to
+  `RADIO_BACKUP_EXTERNAL_DIR`. Secrets (`.env`, `config/radio.json`, stream
+  URLs) are never placed in external unencrypted copies; keep them separately.
 - Move Docker's data-root and the app root to an NVMe or USB SSD when one is
   available. The app root is `/home/archlinux/roadassist-radio`; do not hardcode
-  SD-only paths.
+  SD-only paths. Raspberry Pi firmware prepends `cgroup_disable=memory`
+  ahead of `/boot/firmware/cmdline.txt`; append `cgroup_enable=memory` as the
+  last token on that single line (back up the file first) and reboot so the
+  cgroup v2 memory controller enforces Compose `mem_limit` values. Verify with
+  `cat /sys/fs/cgroup/cgroup.controllers` showing `memory` and
+  `docker inspect --format '{{.HostConfig.Memory}}'` showing the configured
+  limit. Host and `/health` resource metrics remain the fallback safety net.
+- 2026-12-15 memory profile after the radio refactor:
+  - Before ASR, the process is ~0.33 GB (compact gazetteer loader, projection
+    and HTTP server).
+  - A whole 60-second sherpa decode grows the ONNX Runtime CPU arena to
+    ~1.8–2.5 GB (1–2 vs 3 threads) and plateaus.
+  - Decoding in silence-aligned chunks capped at 20 seconds
+    (`ASR_SHERPA_MAX_CHUNK_SECONDS=20`) keeps the live Pi process around
+    **~0.65 GB RSS** with `ASR_CPU_THREADS=3`, while ASR latency stays
+    ~2.5–4.5 s per 60-second segment.
+  - The health monitor's RSS ceiling defaults to 1.5 GB; setting the chunk
+    cap to `0` restores whole-segment decoding and requires raising that
+    ceiling again.
 - Use the official 27 W USB-C power supply, an active cooler and Ethernet.
 - Monitor `df -h`, `docker system df` and `dmesg` for SD I/O errors.
 
@@ -1406,10 +1612,10 @@ default curve. The config is written under `[pi5]` in
 
 - The radio pipeline needs outbound HTTPS to the streams, Hugging Face and the
   backend publish endpoint. No inbound port is required.
-- Valhalla stays on Cloud Run in this setup. The Pi does not run routing or a
-  routing tunnel.
-- If routing moves to the Pi later, build tiles off-Pi where possible and expose
-  the engine through Tailscale or a Cloudflare Tunnel with authentication.
+- Valhalla runs on the Pi behind Tailscale Funnel and Caddy. Tile builds stay
+  on the Cloud Run job and the Pi pulls the public current artifacts weekly.
+- The Funnel hostname is `https://routing-pi.tail6d9e76.ts.net`; Caddy enforces
+  a bearer token before forwarding to Valhalla on `127.0.0.1:8002`.
 
 ### Recommended Pi sequence
 

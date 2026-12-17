@@ -15,11 +15,18 @@ class TwoSourceMonitorTests(unittest.TestCase):
         row = two_source_monitor.sample({
             "queue": {"pending": 2, "running": 1},
             "publishQueue": {"pending": 0},
+            "publish": {"queueSent": 3, "expired": 0},
+            "coral": {"status": "online", "device": {"present": True}},
+            "music": {"status": "online", "scored": 10},
+            "workerMusic": {"enabled": True, "errors": 0},
+            "today": {"incidents": 4, "fallback": 1, "fallbackRate": 0.25},
             "host": {
                 "resources": {
                     "cpuPercent": 12.5,
                     "temperatureC": 48.2,
                     "throttled": None,
+                    "diskWriteBytesPerSecond": 1234.0,
+                    "process": {"rssBytes": 1000},
                 },
             },
             "sources": [
@@ -39,6 +46,7 @@ class TwoSourceMonitorTests(unittest.TestCase):
         })
         self.assertEqual(row["queue"], {"pending": 2, "running": 1})
         self.assertEqual(row["publish"], {"pending": 0})
+        self.assertEqual(row["coral"]["status"], "online")
         self.assertEqual(row["cpu"], 12.5)
         self.assertEqual(row["temp"], 48.2)
         self.assertIsNone(row["throttled"])
@@ -47,7 +55,20 @@ class TwoSourceMonitorTests(unittest.TestCase):
             "last": "2026-12-13T08:00:00Z",
             "alert": "gap",
             "gaps": 3,
+            "exits": None,
+            "stalls": None,
+            "lastExit": None,
+            "queueWait": None,
+            "asrLatency": None,
+            "extractLatency": None,
+            "publishLatency": None,
+            "lag": None,
         })
+        self.assertEqual(row["publishStats"], {"queueSent": 3, "expired": 0})
+        self.assertEqual(row["music"]["scored"], 10)
+        self.assertEqual(row["fallback"]["rate"], 0.25)
+        self.assertEqual(row["diskWriteBytesPerSecond"], 1234.0)
+        self.assertEqual(row["process"], {"rssBytes": 1000})
         self.assertFalse(row["sources"]["vov91"]["run"])
         self.assertIn("ts", row)
 

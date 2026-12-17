@@ -142,8 +142,10 @@ Measured on 2026-12-11 UTC with the production VOV91/60-second source:
 - A direct `/transcribe` check after the final rebuild returned lowercase
   Zipformer text and the expected traffic/location phrases.
 - Publish queue ended at 0 pending, 0 failed. The 28 stale backlog items were
-  closed as `stale_queue` audit entries instead of being sent as hours-old live
-  flags; the freshness guard is `RADIO_PUBLISH_MAX_AGE_SECONDS` (default 1200).
+  closed as `stale_queue` audit entries with queue status `EXPIRED` instead of
+  being sent as hours-old live flags; the freshness guard is
+  `RADIO_PUBLISH_MAX_AGE_SECONDS` (default 1200) and UTC `heardAt` is preserved
+  through the queue.
 
 The backlog was first exported to the local x86. Once the Pi benchmark showed
 9.64× realtime, the local one-off worker was stopped and the Pi drained the
@@ -192,3 +194,14 @@ docker run --rm \
 Copy `tools/asr_bench.py` into `/tmp/opencode` first, or mount this directory
 and run `python /work/tools/asr_bench.py`. The Pi measurement is recorded in
 the table above; the Pi benchmark container is not kept in production.
+
+## Chunked sherpa decoding and memory
+
+`sherpa-onnx` keeps ONNX Runtime CPU arena allocations for the full input
+length. A single 60-second Zipformer decode raised Pi RSS to ~1.84 GB with
+1–2 threads and ~2.54 GB with 3 threads, then plateaued. Decoding the same
+segments in silence-aligned chunks of at most 20 seconds
+(`ASR_SHERPA_MAX_CHUNK_SECONDS`, with `ASR_SHERPA_MIN_CHUNK_SECONDS` and
+`ASR_SHERPA_CHUNK_PAD_SECONDS`) reduced the arena to ~0.40 GB in the Pi test and kept the live radio
+process around ~0.65 GB RSS with 2.5–4.5 s latency; set the max to `0` to
+return to whole-segment decoding.

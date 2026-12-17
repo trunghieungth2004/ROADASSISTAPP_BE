@@ -184,6 +184,35 @@ describe("engineService", () => {
     );
   });
 
+  it("queues a routing tile sync command for an agent engine", async () => {
+    jest.mocked(engineRepository.getEngine).mockResolvedValue({
+      id: "routing-pi",
+      kind: "ROUTING",
+      control: "AGENT",
+      nodeId: "node-pi",
+    } as never);
+    jest.mocked(engineRepository.getNode).mockResolvedValue({
+      id: "node-pi",
+      status: "ONLINE",
+    } as never);
+    jest.mocked(engineRepository.createCommand).mockResolvedValue({
+      id: "cmd-sync",
+      status: "PENDING",
+    } as never);
+    const result = await createAdminCommand({
+      adminUid: "admin1",
+      engineId: "routing-pi",
+      action: "VALHALLA_SYNC",
+    });
+    expect(result).toEqual(expect.objectContaining({id: "cmd-sync"}));
+    expect(engineRepository.createCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nodeId: "node-pi",
+        action: "VALHALLA_SYNC",
+      }),
+    );
+  });
+
   it("does not claim commands until the node is approved", async () => {
     jest.mocked(engineRepository.getNode).mockResolvedValue({
       id: "node-dev",

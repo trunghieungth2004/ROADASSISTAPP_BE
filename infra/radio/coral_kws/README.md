@@ -51,9 +51,23 @@ local uses the CPU build and `yamnet.tflite`. The rule is conservative: music
 fraction at least 0.95 and max Speech below 0.20.
 
 The live Pi audit on 2026-12-13 found 653 of 679 music-only segments skipped.
-The 26 misses were a claim race, not a false music decision. The gate now
-counts `missed` separately and uses a 1-second poll with an 8-second worker
-claim grace. See [YAMNET_AUDIT.md](../../../documentation/radio/YAMNET_AUDIT.md).
+The 26 misses came from the former PENDING-poll claim race. The poller is now
+retired: the worker calls `POST /score` (`{"path": "/data/...", "source_id":
+...}`) after claiming a job and before ASR; the gate returns a cached
+`state.db` score or runs ffmpeg plus the locked model, stores features, and
+returns `musicOnly` plus `mode`. Paths are restricted to `/data`. In `skip`
+mode the worker marks the job `SKIPPED`, removes the segment and emits a
+`music_skip` event; if the gate is unavailable or exceeds
+`RADIO_MUSIC_TIMEOUT_SECONDS` (default 8) the worker fails open to ASR and
+increments `workerMusic.errors`. `unavailable` scoring is bounded by
+`RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS` (default 60), and a watchdog exits the
+process if scoring makes no progress for `RADIO_MUSIC_WATCHDOG_SECONDS`
+(default 120). `/health` exposes `healthy`, `scoring`, `lastScoredAt`,
+`lastAttemptAt`, `lastProgressAt`, `staleSeconds`, `stale`,
+`pendingAgeSeconds`, `scoredLastHour`, `attempts`, `errors` and `lastError`;
+the Compose healthcheck requires online+healthy+device. Client disconnects are
+suppressed and queue stats are cached. See
+[YAMNET_AUDIT.md](../../../documentation/radio/YAMNET_AUDIT.md).
 
 ```bash
 docker compose --profile music-gate up -d music-gate
@@ -97,9 +111,9 @@ promote jobs.
 From another computer:
 
 ```bash
-ssh -N -L 18092:127.0.0.1:8092 \
+ssh -N -L 18095:127.0.0.1:8092 \
   -i ~/.ssh/roadassist_pi archlinux@192.168.50.237
-curl -fsS http://127.0.0.1:18092/health | python3 -m json.tool
+curl -fsS http://127.0.0.1:18095/health | python3 -m json.tool
 ```
 
 ## Environment
@@ -129,3 +143,24 @@ segments.
 
 The sidecar is priority-only. It does not filter or discard audio. Filter mode
 requires a held-out real-radio recall result that is high enough to trust.
+
+
+## Coral boot/hotplug recovery
+
+The Coral re-enumerates as `18d1:9302` a few seconds after power-on. A
+`music-gate` container that starts before that can miss the USB node and
+report `Failed to load delegate from libedgetpu.so.1`.
+
+`music-gate` now retries delegate initialization every
+`RADIO_MUSIC_RETRY_SECONDS` (default 5), and Compose bind-mounts
+`/dev/bus/usb` so hotplugged nodes are visible. If the TUI still shows an
+error, wait for `lsusb | grep 18d1` to show `18d1:9302`, then:
+
+```bash
+cd /home/archlinux/roadassist-radio
+docker compose --profile music-gate up -d --force-recreate music-gate
+curl -fsS http://127.0.0.1:8093/health | python3 -m json.tool
+```
+
+Expect `status: online`, `device.present: true`, and `speed: "5000"`.
+`runs` is a lifetime scored count, not a live inference counter.

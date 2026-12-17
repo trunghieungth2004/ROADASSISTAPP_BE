@@ -1,7 +1,8 @@
 # Routing
 
-The routing stack is a self-hosted Valhalla engine on Cloud Run, called by
-`POST /routes`. The backend resolves cache → Valhalla → hazard gate → width
+The routing stack is a self-hosted Valhalla engine on the Pi, exposed through
+Tailscale Funnel and Caddy, and called by `POST /routes`. Tiles are built by a
+weekly Cloud Run job and pulled from GCS by the Pi. The backend resolves cache → Valhalla → hazard gate → width
 gate, then records the live route for hazard push.
 
 ## Documents

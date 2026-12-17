@@ -2,7 +2,14 @@ import {AppError, ValidationError} from "../../utils/errors";
 import {callCloudflare, cloudflareConfig} from "./cloudflareExtract";
 import {insideHcmc} from "./hcmcBoundary";
 import {geocodeLocation} from "./mapTilerGeocoder";
-import {aliasSupported, classifyType, isForecastQuote} from "./radioIncidentRules";
+import {
+  aliasSupported,
+  classifyType,
+  isForecastQuote,
+  isGenericRadioLocation,
+  outsideRegionCue,
+  quoteSupportsLabel,
+} from "./radioIncidentRules";
 import {derivedAnchors} from "./radioAnchors";
 import {resolveIntersectionLocation} from "./radioLocation";
 import {normalise} from "./radioText";
@@ -15,10 +22,10 @@ import {
 const GEMINI_URL =
   "https://generativelanguage.googleapis.com/v1beta/models";
 const HCMC_BOUNDS = {
-  south: 10.3,
-  west: 106.3,
-  north: 11.2,
-  east: 107.2,
+  south: 8.62,
+  west: 106.32,
+  north: 11.51,
+  east: 107.58,
 };
 const TYPES = new Set([
   "FLOOD",
@@ -55,7 +62,7 @@ const GEOCODE_MAX_DRIFT_METERS = 3000;
 const ENFORCE_ANCHOR_DISTANCE_METERS = 5000;
 const LEGACY_ANCHOR_DISTANCE_METERS = 12000;
 const ANCHOR_FALLBACK_METERS = 3000;
-const COMPONENT_SNAP_METERS = 2000;
+const COMPONENT_SNAP_METERS = 1200;
 const WEAK_ANCHOR_KINDS = new Set([
   "district",
   "hamlet",
@@ -90,30 +97,13 @@ const maxAnchorDistance = (): number =>
   geocodePolicy() === "enforce" ?
     ENFORCE_ANCHOR_DISTANCE_METERS : LEGACY_ANCHOR_DISTANCE_METERS;
 
-const EXCLUDED_LOCATION = new RegExp(
-  "\\b(?:" +
-  [
-    "tan van",
-    "dau giay",
-    "cau phu cuong",
-    "ql 51",
-    "quoc lo 51",
-    "cao toc long thanh",
-    "san bay long thanh",
-    "tri an",
-    "song may",
-    "vung tau",
-    "dong nai",
-    "ba ria",
-    "binh duong",
-    "long an",
-    "tay ninh",
-    "binh phuoc",
-    "tien giang",
-    "ben tre",
-  ].join("|") +
-  ")\\b",
-);
+const envNumber = (name: string, fallback: number): number => {
+  const value = Number(process.env[name] ?? fallback);
+  return Number.isFinite(value) ? value : fallback;
+};
+
+const unanchoredRoadMaxMeters = (): number =>
+  Math.max(200, envNumber("RADIO_UNANCHORED_ROAD_MAX_METERS", 1500));
 
 type Candidate = {
   name: string;
@@ -240,7 +230,18 @@ const promptFor = (
     kind: candidate.kind ?? null,
   }));
   const template = `Bạn là bộ phân loại và trích xuất sự cố giao thông từ bản tin radio tiếng Việt.
-Quyết định bản tin có mô tả một sự cố giao thông thực tế đang xảy ra tại TP.HCM hay không.
+Quyết định bản tin có mô tả một sự cố giao thông thực tế đang xảy ra tại khu vực
+TP.HCM hiện tại hay không.
+Bản tin có thể xen kẽ nhiều địa phương; chỉ trích xuất sự cố có địa điểm và nội dung
+thuộc TP.HCM hiện tại (gồm TP.HCM cũ, Bình Dương cũ, Bà Rịa–Vũng Tàu cũ). Bỏ qua
+hoàn toàn các đoạn nói về tỉnh/thành khác như Hà Nội, Hải Phòng, Đà Nẵng, Cần Thơ,
+kể cả khi tên đường/cầu trùng với đường ở TP.HCM. Nếu địa điểm là mốc ngoài TP.HCM
+như Cầu Thăng Long, Cầu Thanh Trì, Cầu Chương Dương, Cầu Vĩnh Tuy, Cầu Nhật Tân,
+Sân bay Nội Bài, Sông Hồng, Hà Đông, Long Biên, Thạch Bàn, Cổ Linh, Đàm Quang Trung,
+Xã Đàn, Lĩnh Nam thì bỏ qua.
+Không loại địa điểm chỉ vì tên tỉnh cũ như Bình Dương, Bà Rịa–Vũng Tàu hoặc tên
+đường/cầu nằm trong hay cắt qua TP.HCM hiện tại; hệ thống sẽ kiểm tra ranh giới
+hình học sau khi trích xuất.
 Chỉ coi là sự cố khi hội đủ: sự kiện FLOOD/ACCIDENT/OBSTRUCTION/CONGESTION
 đang xảy ra, địa điểm giao thông cụ thể, và evidenceQuote trích nguyên văn.
 Không coi là sự cố: lịch sử, chiến tranh, sức khỏe, quảng cáo, âm nhạc,
@@ -259,10 +260,8 @@ không trả thêm CONGESTION.
 Xe gặp sự cố, xe chết máy, xe hỏng, xe tải gặp sự cố gây cản trở giao thông
 là OBSTRUCTION, không phải ACCIDENT.
 ACCIDENT chỉ dùng khi có va chạm, tông, lật xe hoặc tai nạn.
-Chỉ chấp nhận địa điểm thuộc TP.HCM. Nếu địa điểm thuộc Đồng Nai,
-Bà Rịa-Vũng Tàu, Bình Dương, Long An, Tây Ninh, Bình Phước, Tiền Giang,
-Bến Tre, hoặc các tuyến QL51/Long Thành/Trị An/Sông Mây/Tân Vạn/
-Dầu Giây/Cầu Phú Cường, trả về false.
+Chỉ dùng địa điểm có trong nội dung bản tin; không suy đoán địa điểm tương tự
+ở TP.HCM khi ngữ cảnh nêu rõ một tỉnh/thành khác.
 Nếu không chắc chắn hoặc thiếu địa điểm cụ thể, trả về isTrafficIncident=false và incidents=[].
 Không tạo địa điểm, không tạo tọa độ, không suy đoán.
 Với mỗi sự cố, trả về: type, roadText, fromText, toText, landmarkText, locationText,
@@ -280,6 +279,8 @@ cầu, ngã tư hoặc mốc giao cắt. Bỏ tiền tố 'giao lộ', 'ngã tư
 landmarkText là mốc cụ thể khác không phải đầu/cuối đoạn.
 locationText là tên đầy đủ để geocode, gồm đường và các mốc nếu có.
 evidenceQuote phải là một đoạn nguyên văn trong bản tin, tối đa 300 ký tự.
+evidenceQuote phải chứa tên đường/cầu hoặc mốc địa điểm cụ thể của sự cố;
+không dùng tên ứng viên chỉ xuất hiện ở lời chào, quảng cáo hoặc cuối bản tin.
 confidence từ 0.90 đến 0.99 khi rõ ràng; 0.85 khi đông chậm nhẹ nhưng địa điểm cụ thể;
 từ 0.70 đến 0.84 khi còn mơ hồ; dưới 0.70 thì không nên trả về.
 Với CONGESTION, trả về severity: LOW khi di chuyển chậm, MEDIUM khi ùn tắc
@@ -300,11 +301,17 @@ Ví dụ âm: 'Trung đoàn hành quân qua suối, chặn đường rút của 
 → false, vì là chương trình lịch sử.
 Ví dụ âm: 'Đôi mắt của bác tài thường phải làm việc với cường độ cao.'
 → false, vì là tư vấn sức khỏe.
-Ví dụ âm: 'Cầu vượt Tân Vạn trên QL51 hướng về Long Thành, Vũng Tàu.'
-→ false, vì địa điểm ngoài TP.HCM.
 Ví dụ dương: 'Kẹt xe kéo dài trên đường Cộng Hòa hướng về ngã tư Bảy Hiền.'
 → CONGESTION, roadText='Cộng Hòa', toText='Bảy Hiền', severity='MEDIUM',
 locationText='Cộng Hòa, Bảy Hiền'.
+Ví dụ dương: 'Xe đông và di chuyển chậm trên Cầu Phú Cường.'
+→ CONGESTION, roadText='Cầu Phú Cường', locationText='Cầu Phú Cường',
+severity='MEDIUM'.
+Ví dụ dương: 'Đường Thăng Long giao với Phan Trúc Duyện xe đông chậm.'
+→ CONGESTION, roadText='Thăng Long', toText='Phan Trúc Duyện',
+locationText='Thăng Long, Phan Trúc Duyện', severity='MEDIUM'.
+Ví dụ âm: 'Kẹt xe trên cầu Thăng Long hướng về sân bay Nội Bài.'
+→ false, vì thuộc Hà Nội, không thuộc TP.HCM.
 Ví dụ âm: 'Đường đông xe vào giờ cao điểm.' → false, vì không có tên đường cụ thể.`;
   const lines = template.trim().split("\n");
   if (compact.length > 0) {
@@ -652,6 +659,9 @@ const resolveMultiComponent = async (
   if (!locationText) return null;
   const geocoded = await safeGeocode(locationText);
   if (!geocoded) return null;
+  if (isGenericRadioLocation(geocoded.label, geocoded.kind, "geocode")) {
+    return null;
+  }
   const snapped = snapToComponents(
     components,
     [geocoded.lat, geocoded.lng],
@@ -751,10 +761,36 @@ const segmentAlignedPoint = (
   return best?.point ?? null;
 };
 
+const geometrySpanMeters = (candidate: Candidate): number => {
+  const points = insidePoints(validPoints(candidate));
+  if (points.length < 2) return 0;
+  let maximum = 0;
+  for (let index = 0; index < points.length; index += 1) {
+    for (let other = index + 1; other < points.length; other += 1) {
+      const distance = haversineMeters(points[index], points[other]);
+      if (distance > maximum) maximum = distance;
+    }
+  }
+  return maximum;
+};
+
 const resolveWithoutAnchors = (
   road: Candidate,
   components: number[][][],
 ): ResolvedLocation | null => {
+  const span = geometrySpanMeters(road);
+  const isRoad = !road.kind || road.kind === "road";
+  if (isRoad && span > unanchoredRoadMaxMeters()) {
+    if (geocodePolicy() === "enforce") return null;
+    if (geocodePolicy() === "components") {
+      console.info(JSON.stringify({
+        event: "geocode_shadow",
+        reason: "unanchored_long_road",
+        label: road.name,
+        spanMeters: Math.round(span),
+      }));
+    }
+  }
   const aligned = segmentAlignedPoint(road, components);
   if (aligned) {
     return {
@@ -789,6 +825,9 @@ const resolveByGeocode = async (
   if (!locationText) return null;
   const geocoded = await safeGeocode(locationText);
   if (!geocoded) return null;
+  if (isGenericRadioLocation(geocoded.label, geocoded.kind, "geocode")) {
+    return null;
+  }
   const referencePoints = components.flat();
   for (const anchor of anchors) {
     referencePoints.push(...anchorPoints(anchor));
@@ -1001,12 +1040,25 @@ const parseIncident = async (
   if (isForecastQuote(quoteText)) {
     return null;
   }
+  if (
+    [quote, textValue(row.roadText), textValue(row.locationText)]
+      .some((value) => outsideRegionCue(value) !== null)
+  ) {
+    return null;
+  }
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
     return null;
   }
   const type = classifyType(declaredType, quoteText, transcriptText);
   const resolved = await resolveLocation(row, index, transcript, quote);
   if (resolved === null || !inHcmc(resolved.lat, resolved.lng)) {
+    return null;
+  }
+  if (isGenericRadioLocation(
+    resolved.label,
+    resolved.kind,
+    resolved.locationPrecision,
+  )) {
     return null;
   }
   if (!aliasSupported(
@@ -1016,9 +1068,15 @@ const parseIncident = async (
   )) {
     return null;
   }
-  const regional = [resolved.label, textValue(row.roadText)]
-    .some((value) => EXCLUDED_LOCATION.test(normalise(value)));
-  if (regional) return null;
+  const matchedCandidate = findCandidate(resolved.label, index);
+  const quoteGrounded = quoteSupportsLabel(
+    quoteText,
+    resolved.label,
+    matchedCandidate?.aliases,
+  );
+  const resolvedConfidence = quoteGrounded ?
+    confidence :
+    Math.min(confidence, 0.85);
   const severity = textValue(row.severity).toUpperCase();
   const resolvedSeverity = type === "CONGESTION" ?
     (SEVERITIES.has(severity) ? severity : "MEDIUM") :
@@ -1027,7 +1085,7 @@ const parseIncident = async (
     type,
     lat: resolved.lat,
     lng: resolved.lng,
-    confidence,
+    confidence: resolvedConfidence,
     providerConfidence: confidence,
     cleared,
     ...(resolvedSeverity !== undefined ? {severity: resolvedSeverity} : {}),
@@ -1155,10 +1213,25 @@ const resolveIncidents = async (
   };
 };
 
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+const responseErrorBody = async (response: Response): Promise<string> => {
+  try {
+    if (typeof response.text === "function") {
+      return (await response.text()).slice(0, 300);
+    }
+  } catch {
+    return "";
+  }
+  return "";
+};
+
 const callGemini = async (
   apiKey: string,
   model: string,
   prompt: string,
+  deadlineAt: number,
 ): Promise<unknown> => {
   const url =
     `${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`;
@@ -1180,8 +1253,30 @@ const callGemini = async (
       responseSchema: RESPONSE_SCHEMA,
     },
   };
+  const timeoutCap = Math.max(
+    1000,
+    envNumber("RADIO_GEMINI_TIMEOUT_MS", 15000),
+  );
+  const maxAttempts = Math.max(
+    1,
+    Math.min(3, Math.floor(envNumber("RADIO_GEMINI_MAX_ATTEMPTS", 2))),
+  );
+  const started = Date.now();
   let lastStatus = 0;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (deadlineAt - Date.now() < 1000) {
+      console.warn(JSON.stringify({
+        event: "radio_gemini_error",
+        attempt: attempt + 1,
+        cause: "deadline_exceeded",
+        latencyMs: Date.now() - started,
+      }));
+      throw new AppError("Gemini deadline exceeded", 502);
+    }
+    const timeout = Math.max(
+      1000,
+      Math.min(timeoutCap, deadlineAt - Date.now()),
+    );
     let response: Response;
     try {
       response = await fetch(url, {
@@ -1191,18 +1286,52 @@ const callGemini = async (
           "x-goog-api-key": apiKey,
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(timeout),
       });
-    } catch {
+    } catch (error) {
+      const cause = (error as {name?: string})?.name ?? "Error";
+      const message = error instanceof Error ?
+        error.message : String(error);
+      const timedOut = cause === "TimeoutError" || cause === "AbortError";
+      console.warn(JSON.stringify({
+        event: "radio_gemini_error",
+        attempt: attempt + 1,
+        cause: timedOut ? "timeout" : cause,
+        message: message.slice(0, 300),
+        timeoutMs: timeout,
+        latencyMs: Date.now() - started,
+      }));
+      if (timedOut) {
+        throw new AppError("Gemini request timed out", 502);
+      }
+      if (
+        attempt + 1 < maxAttempts &&
+        deadlineAt - Date.now() > 1500
+      ) {
+        await sleep(250);
+        continue;
+      }
       throw new AppError("Gemini request failed", 502);
     }
     lastStatus = response.status;
     if (response.ok) return response.json();
+    const errorBody = await responseErrorBody(response);
+    console.warn(JSON.stringify({
+      event: "radio_gemini_error",
+      attempt: attempt + 1,
+      status: response.status,
+      body: errorBody,
+      latencyMs: Date.now() - started,
+    }));
     if (response.status < 500) break;
-    await new Promise((resolve) => setTimeout(
-      resolve,
-      (attempt + 1) * 1000,
-    ));
+    if (
+      attempt + 1 < maxAttempts &&
+      deadlineAt - Date.now() > 1500
+    ) {
+      await sleep(250 * (attempt + 1));
+      continue;
+    }
+    break;
   }
   if (lastStatus === 429) {
     throw new AppError("Gemini rate limited", 429);
@@ -1211,8 +1340,8 @@ const callGemini = async (
 };
 
 const fallbackConfidence = (): number => {
-  const raw = Number(process.env.RADIO_FALLBACK_CONFIDENCE ?? 0.9);
-  if (!Number.isFinite(raw)) return 0.9;
+  const raw = Number(process.env.RADIO_FALLBACK_CONFIDENCE ?? 0.85);
+  if (!Number.isFinite(raw)) return 0.85;
   return Math.max(0, Math.min(1, raw));
 };
 
@@ -1227,6 +1356,13 @@ const capFallbackConfidence = (
     fallback: true,
   }));
 
+const incompleteFallbackEnabled = (): boolean => {
+  const value = (process.env.RADIO_INCOMPLETE_FALLBACK ?? "")
+    .trim()
+    .toLowerCase();
+  return ["cloudflare", "on", "1", "true", "yes"].includes(value);
+};
+
 const extractRadio = async ({
   source,
   transcript,
@@ -1236,6 +1372,11 @@ const extractRadio = async ({
   transcript: string;
   candidates?: Candidate[];
 }) => {
+  const started = Date.now();
+  const deadlineAt = started + Math.max(
+    3000,
+    envNumber("RADIO_EXTRACT_DEADLINE_MS", 25000),
+  );
   const apiKey = process.env.GEMINI_API_KEY ?? "";
   const model = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
   const provider = (
@@ -1247,11 +1388,11 @@ const extractRadio = async ({
   const cloudflare = cloudflareConfig();
   const fallbackEnabled = fallback === "cloudflare" ||
     provider === "auto";
-  const provided = candidates ?? [];
-  if (provided.length > MAX_CANDIDATES) {
+  const given = candidates ?? [];
+  if (given.length > MAX_CANDIDATES) {
     throw new ValidationError("Invalid candidate count");
   }
-  const limited = provided.slice(0, MAX_CANDIDATES);
+  const limited = given.slice(0, MAX_CANDIDATES);
 
   const runGemini = async () => {
     if (apiKey === "") {
@@ -1261,6 +1402,7 @@ const extractRadio = async ({
       apiKey,
       model,
       promptFor(transcript, limited),
+      deadlineAt,
     );
     const text = modelText(payload);
     const resolved = await resolveIncidents(
@@ -1288,10 +1430,18 @@ const extractRadio = async ({
     if (!cloudflare) {
       throw new AppError("Cloudflare is not configured", 503);
     }
+    const timeout = Math.max(
+      1000,
+      Math.min(
+        envNumber("RADIO_CLOUDFLARE_TIMEOUT_MS", 9000),
+        deadlineAt - Date.now(),
+      ),
+    );
     const raw = await callCloudflare(
       cloudflare,
       transcript,
       limited,
+      timeout,
     );
     const resolved = await resolveIncidents(
       raw,
@@ -1325,36 +1475,73 @@ const extractRadio = async ({
   try {
     const gemini = await runGemini();
     if (gemini.incomplete.length === 0) return gemini.result;
+    const missing = gemini.incomplete.slice(0, 5);
+    console.warn(JSON.stringify({
+      event: "radio_extract_incomplete",
+      provider: "gemini",
+      missing,
+      latencyMs: Date.now() - started,
+    }));
     const partial = () => {
-      const missing = gemini.incomplete.slice(0, 5).join(", ");
+      const labels = missing.join(", ");
       return {
         ...gemini.result,
         decision: {
           ...gemini.result.decision,
           reason: [
             gemini.result.decision.reason,
-            missing ? `Thiếu địa điểm: ${missing}` : "",
+            labels ? `Thiếu địa điểm: ${labels}` : "",
           ].filter(Boolean).join(" ").slice(0, 500),
         },
       };
     };
-    if (!cloudflare || !fallbackEnabled) return partial();
+    if (!cloudflare || !fallbackEnabled || !incompleteFallbackEnabled()) {
+      return partial();
+    }
     try {
-      const fallback = await runCloudflare();
+      const fallbackResult = await runCloudflare();
       if (
-        fallback.incidents.length === 0 &&
+        fallbackResult.incidents.length === 0 &&
         gemini.result.incidents.length > 0
       ) {
         return partial();
       }
+      console.info(JSON.stringify({
+        event: "radio_extract_fallback",
+        provider: "cloudflare",
+        reason: "incomplete",
+        missing,
+        incidents: fallbackResult.incidents.length,
+        latencyMs: Date.now() - started,
+      }));
       return {
-        ...fallback,
+        ...fallbackResult,
         fallbackReason: "incomplete",
       };
-    } catch {
+    } catch (fallbackError) {
+      console.warn(JSON.stringify({
+        event: "radio_extract_error",
+        provider: "cloudflare",
+        cause: "fallback_failed",
+        reason: "incomplete",
+        message: fallbackError instanceof Error ?
+          fallbackError.message.slice(0, 300) :
+          String(fallbackError).slice(0, 300),
+        latencyMs: Date.now() - started,
+      }));
       return partial();
     }
   } catch (error) {
+    const statusCode = error instanceof AppError ? error.statusCode : undefined;
+    console.warn(JSON.stringify({
+      event: "radio_extract_error",
+      provider: "gemini",
+      statusCode,
+      message: error instanceof Error ?
+        error.message.slice(0, 300) :
+        String(error).slice(0, 300),
+      latencyMs: Date.now() - started,
+    }));
     if (
       cloudflare &&
       fallbackEnabled &&
@@ -1362,11 +1549,30 @@ const extractRadio = async ({
       (error.statusCode === 429 || error.statusCode === 502)
     ) {
       try {
+        const fallbackResult = await runCloudflare();
+        console.warn(JSON.stringify({
+          event: "radio_extract_fallback",
+          provider: "cloudflare",
+          reason: "provider_error",
+          statusCode,
+          incidents: fallbackResult.incidents.length,
+          latencyMs: Date.now() - started,
+        }));
         return {
-          ...await runCloudflare(),
+          ...fallbackResult,
           fallbackReason: "provider_error",
         };
-      } catch {
+      } catch (fallbackError) {
+        console.warn(JSON.stringify({
+          event: "radio_extract_error",
+          provider: "cloudflare",
+          cause: "fallback_failed",
+          reason: "provider_error",
+          message: fallbackError instanceof Error ?
+            fallbackError.message.slice(0, 300) :
+            String(fallbackError).slice(0, 300),
+          latencyMs: Date.now() - started,
+        }));
         throw error;
       }
     }

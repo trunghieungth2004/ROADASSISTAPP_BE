@@ -1,6 +1,6 @@
 # Testing
 
-Backend tested with **Jest** across two tiers — 99 unit suites (1249 tests) and 25 integration suites (215 tests), all green:
+Backend tested with **Jest** across two tiers — 103 unit suites (1293 tests) and 25 integration suites (215 tests), all green:
 
 - **Unit tests** — mocked Firestore, run offline, no credentials needed.
 - **Integration tests** — real Firestore + Auth emulators, exercise the full request lifecycle.
@@ -20,6 +20,32 @@ npm test -- --watch         # re-run on change
 The `firebase.json` predeploy hook runs `lint` + `build` + `test:all` before every deploy, so `firebase deploy --only functions` **will fail and abort** if any test is red.
 
 > Do not pre-start the emulators before `test:integration` — the script starts its own instances with `--project test-project` and kills them afterwards. A manually started set (default project) causes cross-project Auth failures that look like real test failures.
+
+## Radio Python tests
+
+```bash
+cd infra/radio
+python3 -m pytest tests
+cd tools/radiotop && PYTHONPATH=. python3 -m pytest tests
+cd ../../../valhalla && python3 -m pytest tests
+cd tools/routetop && PYTHONPATH=.:.. python3 -m pytest tests
+cd ../../../fan
+python3 -m venv fantop/.venv
+fantop/.venv/bin/pip install -q -r fantop/requirements.txt
+fantop/.venv/bin/python -m unittest discover -s tests -v
+```
+
+Pytest covers 256 radio tests for queue UTC/expiry/batching, worker publish
+filtering and music skip fail-open, music-gate `/score` cache/watchdog/freshness,
+gate regression fixtures, cluster diameter cap, incremental projection
+equivalence and cursor queries, capture fallback/url refresh,
+backup/restore sanitization, and health monitor thresholds; the radiotop suite
+adds 19 client/UI tests. The standalone fan suite adds 25 tests for curve
+steps, fixed/override modes, API validation, sysfs PWM, tach
+startup/recovery, fail-safe status, official Pi fan telemetry and fantop UI.
+The routing tools suite adds 11 tests for tile sync/rollback, health
+audit/coverage/retention, bearer scoping and remote telemetry; routetop adds
+14 formatting/UI tests.
 
 ## Structure
 
@@ -104,7 +130,7 @@ functions/
 | File | Purpose |
 |------|---------|
 | `unit.ts` | `jest.mock('../../config/firebase')` — chainable Firestore stub (`db` proxy, `auth` with `createUser`/`updateUser`/`verifyIdToken`, `Timestamp`, `FieldValue`). Sets `GCLOUD_PROJECT`, `ALLOWED_ORIGINS`, `VALHALLA_URL`, and `CACHE_ENABLED=false` (disables the in-memory cache so mock-call assertions stay deterministic). Loaded as `setupFiles` by the unit Jest config. |
-| `integration.ts` | Sets `WRITE_LIMIT_DISABLED=true` (rate-limit tests re-enable it), `FIRESTORE_EMULATOR_HOST=localhost:8080`, `FIREBASE_AUTH_EMULATOR_HOST=localhost:9099` (**bare host, no scheme** — the Admin SDK misparses a full URL), `STORAGE_EMULATOR_HOST`, `GCLOUD_PROJECT=test-project`, `ALLOWED_ORIGINS=https://roadassistapp-c2e37.web.app` (for the CORS preflight suite), and `CACHE_ENABLED=false` (fresh seeded data must never be served from cache) so `firebase-admin` connects to the local emulators instead of production. Loaded as `setupFiles` by the integration Jest config. |
+| `integration.ts` | Sets `WRITE_LIMIT_DISABLED=true` (rate-limit tests re-enable it), `FIRESTORE_EMULATOR_HOST=localhost:8081`, `FIREBASE_AUTH_EMULATOR_HOST=localhost:9099` (**bare host, no scheme** — the Admin SDK misparses a full URL), `STORAGE_EMULATOR_HOST`, `GCLOUD_PROJECT=test-project`, `ALLOWED_ORIGINS=https://roadassistapp-c2e37.web.app` (for the CORS preflight suite), and `CACHE_ENABLED=false` (fresh seeded data must never be served from cache) so `firebase-admin` connects to the local emulators instead of production. Loaded as `setupFiles` by the integration Jest config. |
 
 ### test/utils/
 
@@ -179,7 +205,7 @@ Run against the Firestore + Auth emulators. Requests carry `Authorization: Beare
 
 ## How integration tests work
 
-`test/setup/integration.ts` sets the emulator host env vars so `firebase-admin` connects to the local Firestore (8080) and Auth (9099) emulators. The Auth emulator makes `POST /users/register` (`auth.createUser`) and `PUT /users/status` (`auth.updateUser`) exercise the real code paths. Each integration test file uses `buildIntegrationApp()` which creates a real Express app with stubbed auth middleware. The `npm run test:integration` script automatically starts the emulators before tests and kills them after.
+`test/setup/integration.ts` sets the emulator host env vars so `firebase-admin` connects to the local Firestore (8081) and Auth (9099) emulators. The Auth emulator makes `POST /users/register` (`auth.createUser`) and `PUT /users/status` (`auth.updateUser`) exercise the real code paths. Each integration test file uses `buildIntegrationApp()` which creates a real Express app with stubbed auth middleware. The `npm run test:integration` script uses `firebase emulators:exec` to start the Firestore/Auth/Storage emulators and tear them down automatically after Jest completes. Firestore uses port 8081 to avoid collisions with common local port-8080 services.
 
 ## Emulator gotchas (learned building this)
 

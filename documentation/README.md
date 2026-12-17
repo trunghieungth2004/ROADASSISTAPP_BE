@@ -38,6 +38,7 @@ that matches the task.
 
 - [Deploy](./operations/DEPLOY.md) — provisioning, release and radio cloud resources
 - [Testing](./operations/TESTING.md) — Jest, emulator and integration harness
+- [12V PWM Fan Control](./operations/FAN.md) — Pi GPIO/BC547 wiring, Docker service and curves
 
 ## Radio
 

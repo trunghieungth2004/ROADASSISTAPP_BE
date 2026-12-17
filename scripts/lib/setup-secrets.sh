@@ -143,3 +143,120 @@ else
   echo "[setup:secrets] cannot read Gemini/radio config — git-crypt is likely locked" >&2
   exit 1
 fi
+
+VALHALLA_ROUTING_JSON="$ROOT/functions/config/valhallaRouting.json"
+if [ -f "$VALHALLA_ROUTING_JSON" ]; then
+  if ! python3 - "$VALHALLA_ROUTING_JSON" "$ENV_FILE" <<'PYEOF'
+import json, sys
+json_path, env_path = sys.argv[1], sys.argv[2]
+doc = json.load(open(json_path))
+token = doc.get("token") or ""
+if not isinstance(token, str) or len(token) < 32:
+    raise SystemExit("[setup:secrets] valhallaRouting.json token is empty or too short")
+lines = open(env_path).read().splitlines()
+out, seen = [], False
+for line in lines:
+    if line.startswith("VALHALLA_AUTH_TOKEN="):
+        if not seen:
+            out.append("VALHALLA_AUTH_TOKEN=" + token)
+            seen = True
+    else:
+        out.append(line)
+if not seen:
+    out.append("VALHALLA_AUTH_TOKEN=" + token)
+open(env_path, "w").write("\n".join(out) + "\n")
+PYEOF
+  then
+    echo "[setup:secrets] cannot read valhallaRouting.json - git-crypt is likely locked" >&2
+    exit 1
+  fi
+  echo "[setup:secrets] VALHALLA_AUTH_TOKEN synced into functions/.env (value not printed)"
+else
+  echo "[setup:secrets] note: valhallaRouting.json missing; VALHALLA_AUTH_TOKEN stays empty" >&2
+fi
+
+ROUTING_TUI_JSON="$ROOT/functions/config/routingTui.json"
+if [ -f "$ROUTING_TUI_JSON" ]; then
+  if ! python3 - "$ROUTING_TUI_JSON" "$ENV_FILE" <<'PYEOF'
+import json, sys
+json_path, env_path = sys.argv[1], sys.argv[2]
+doc = json.load(open(json_path))
+secret = doc.get("secret") or ""
+if not isinstance(secret, str) or len(secret) < 32:
+    raise SystemExit("[setup:secrets] routingTui.json secret is empty or too short")
+lines = open(env_path).read().splitlines()
+out, seen = [], False
+for line in lines:
+    if line.startswith("ROUTING_TUI_SECRET="):
+        if not seen:
+            out.append("ROUTING_TUI_SECRET=" + secret)
+            seen = True
+    else:
+        out.append(line)
+if not seen:
+    out.append("ROUTING_TUI_SECRET=" + secret)
+open(env_path, "w").write("\n".join(out) + "\n")
+PYEOF
+  then
+    echo "[setup:secrets] cannot read routingTui.json - git-crypt is likely locked" >&2
+    exit 1
+  fi
+  echo "[setup:secrets] ROUTING_TUI_SECRET synced into functions/.env (value not printed)"
+else
+  echo "[setup:secrets] note: routingTui.json missing; ROUTING_TUI_SECRET stays empty" >&2
+fi
+
+TOLL_JSON="$ROOT/functions/config/toll.json"
+if [ -f "$TOLL_JSON" ]; then
+  set +e
+  python3 - "$TOLL_JSON" "$ENV_FILE" <<'PYEOF'
+import json, sys
+json_path, env_path = sys.argv[1], sys.argv[2]
+doc = json.load(open(json_path))
+provider = doc.get("provider") or "vietmap"
+vietmap = doc.get("vietmap") or {}
+toll_tally = doc.get("tollTally") or {}
+api_key = vietmap.get("apiKey") or ""
+base_url = vietmap.get("baseUrl") or "https://maps.vietmap.vn"
+toll_tally_key = toll_tally.get("apiKey") or ""
+if not isinstance(api_key, str) or len(api_key) < 20:
+    raise SystemExit(2)
+if not isinstance(base_url, str) or not base_url.startswith("https://"):
+    raise SystemExit("[setup:secrets] toll.json vietmap.baseUrl must be https")
+if not isinstance(provider, str) or provider == "":
+    raise SystemExit("[setup:secrets] toll.json provider is empty")
+mapping = {
+    "TOLL_PROVIDER": provider,
+    "VIETMAP_API_KEY": api_key,
+    "VIETMAP_BASE_URL": base_url,
+}
+if isinstance(toll_tally_key, str) and toll_tally_key:
+    mapping["TOLLTALLY_API_KEY"] = toll_tally_key
+lines = open(env_path).read().splitlines()
+out, seen = [], set()
+for line in lines:
+    key = line.split("=", 1)[0]
+    if key in mapping:
+        if key not in seen:
+            out.append(f"{key}={mapping[key]}")
+            seen.add(key)
+    else:
+        out.append(line)
+for key, value in mapping.items():
+    if key not in seen:
+        out.append(f"{key}={value}")
+open(env_path, "w").write("\n".join(out) + "\n")
+PYEOF
+  status=$?
+  set -e
+  if [ "$status" -eq 2 ]; then
+    echo "[setup:secrets] note: toll.json key is empty; toll pricing stays disabled" >&2
+  elif [ "$status" -ne 0 ]; then
+    echo "[setup:secrets] cannot read toll.json - git-crypt is likely locked" >&2
+    exit 1
+  else
+    echo "[setup:secrets] Toll provider config synced into functions/.env (values not printed)"
+  fi
+else
+  echo "[setup:secrets] note: toll.json missing; toll pricing stays disabled" >&2
+fi

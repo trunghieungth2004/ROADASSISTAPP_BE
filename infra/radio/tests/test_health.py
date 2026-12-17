@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timezone
 
-from app.main import _today_health
+from app.main import _legacy_coral_alias, _summary_from_health, _today_health
 
 
 class FakeIncidents:
@@ -55,6 +55,75 @@ class TodayHealthTest(unittest.TestCase):
         self.assertEqual(result["incidents"], 0)
         self.assertEqual(result["precision"], {})
 
+    def test_counts_fallback_rate_and_reasons(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        records = [
+            {
+                "ts": now,
+                "type": "FLOOD",
+                "candidateState": "confirmed",
+                "engine": "cloudflare",
+                "fallback": True,
+                "fallbackReason": "provider_error",
+            },
+            {
+                "ts": now,
+                "type": "FLOOD",
+                "candidateState": "confirmed",
+                "engine": "gemini",
+                "fallback": False,
+            },
+        ]
+        result = _today_health(FakeIncidents(records), "Asia/Ho_Chi_Minh")
+        self.assertEqual(result["fallback"], 1)
+        self.assertEqual(result["fallbackRate"], 0.5)
+        self.assertEqual(result["fallbackReasons"], {"provider_error": 1})
+        self.assertEqual(result["recentIncidents"], 2)
+        self.assertEqual(result["recentFallback"], 1)
+        self.assertEqual(result["recentFallbackRate"], 0.5)
+
+
+
+    def test_summary_keeps_compact_sources_and_publish_fields(self) -> None:
+        summary = _summary_from_health({
+            "status": "ok",
+            "queue": {"pending": 0},
+            "publishQueue": {"pending": 0},
+            "publish": {"queueSent": 2, "expired": 1},
+            "sources": [{
+                "id": "voh3",
+                "name": "VOH3",
+                "enabled": True,
+                "windowState": "live",
+                "capture_running": True,
+                "extractor": {"large": "dropped"},
+                "metrics": {"processingLagSeconds": 1.2},
+                "cadence": {"alert": None},
+            }],
+        })
+        self.assertEqual(summary["publish"]["expired"], 1)
+        self.assertEqual(summary["publishQueue"]["pending"], 0)
+        self.assertNotIn("extractor", summary["sources"][0])
+        self.assertEqual(
+            summary["sources"][0]["metrics"]["processingLagSeconds"],
+            1.2,
+        )
+
+    def test_legacy_coral_alias_uses_coral_backed_music_payload(self) -> None:
+        music = {
+            "status": "online",
+            "backend": "coral",
+            "device": {"present": True},
+            "runs": 5,
+        }
+        self.assertIs(_legacy_coral_alias(None, music), music)
+        explicit = {"status": "online", "source": "coral-monitor"}
+        self.assertIs(_legacy_coral_alias(explicit, music), explicit)
+        self.assertIsNone(_legacy_coral_alias(None, {
+            "status": "online",
+            "backend": "cpu",
+            "device": {"present": False},
+        }))
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,12 @@ jest.mock("../../../service/radio/segmentIndex", () => ({
 
 import * as flagRepository from "../../../repository/flagRepository";
 import {nearestSegmentAnywhere} from "../../../service/radio/segmentIndex";
-import {buildHotspots} from "../../../service/hotspotService";
+import {
+  avoidZones,
+  buildHotspots,
+  clearHotspotCache,
+  routeHotspots,
+} from "../../../service/hotspotService";
 
 const findSince = jest.mocked(flagRepository.findSince);
 const nearest = jest.mocked(nearestSegmentAnywhere);
@@ -35,6 +40,7 @@ const flag = (overrides: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   jest.clearAllMocks();
   nearest.mockReturnValue(segment);
+  clearHotspotCache();
 });
 
 describe("hotspotService.buildHotspots", () => {
@@ -77,13 +83,15 @@ describe("hotspotService.buildHotspots", () => {
     expect(result.totals.counted).toBe(0);
   });
 
-  it("skips expired and rejected flags", async () => {
+  it("counts expired flags for historical hotspots but skips rejected", async () => {
     findSince.mockResolvedValue([
       flag({status: "4"}),
       flag({status: "5"}),
     ]);
     const result = await buildHotspots({days: 7});
-    expect(result.hotspots).toHaveLength(0);
+    expect(result.hotspots).toHaveLength(1);
+    expect(result.hotspots[0].statuses).toMatchObject({"4": 1});
+    expect(result.totals.counted).toBe(1);
   });
 
   it("falls back to a geohash cell when no segment is near", async () => {
@@ -104,6 +112,8 @@ describe("hotspotService.buildHotspots", () => {
     ]);
     const result = await buildHotspots({days: 7});
     expect(result.hotspots[0].blackspot).toBe(true);
+    expect(result.hotspots[0].kind).toBe("blackspot");
+    expect(result.hotspots[0].radiusMeters).toBe(100);
     expect(result.hotspots[0].confirmedAccidents).toBe(2);
   });
 
@@ -124,6 +134,8 @@ describe("hotspotService.buildHotspots", () => {
     ]);
     const result = await buildHotspots({days: 7});
     expect(result.hotspots[0].bottleneck).toBe(true);
+    expect(result.hotspots[0].kind).toBe("bottleneck");
+    expect(result.hotspots[0].radiusMeters).toBe(120);
     expect(result.hotspots[0].peakShare).toBe(1);
     expect(result.hotspots[0].confirmedCongestion).toBe(3);
   });
@@ -132,5 +144,40 @@ describe("hotspotService.buildHotspots", () => {
     findSince.mockResolvedValue([flag()]);
     const result = await buildHotspots({days: 7, minCount: 2});
     expect(result.hotspots).toHaveLength(0);
+  });
+
+  it("matches hotspots to a route with distance along the route", async () => {
+    findSince.mockResolvedValue([
+      flag({type: "ACCIDENT"}),
+      flag({type: "ACCIDENT"}),
+    ]);
+    const geometry = {
+      type: "LineString",
+      coordinates: [
+        [106.646, 10.801],
+        [106.648, 10.801],
+      ],
+    };
+    const result = await routeHotspots(geometry, {days: 7, minCount: 2});
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({
+      key: "seg:cong-hoa#0",
+      kind: "blackspot",
+      confirmedAccidents: 2,
+    });
+    expect(result[0].distanceMeters).toBeGreaterThanOrEqual(0);
+  });
+
+  it("returns selected avoid zones by key", async () => {
+    findSince.mockResolvedValue([
+      flag({type: "ACCIDENT"}),
+      flag({type: "ACCIDENT"}),
+    ]);
+    const zones = await avoidZones(["seg:cong-hoa#0"], {
+      days: 7,
+      minCount: 2,
+    });
+    expect(zones).toHaveLength(1);
+    expect(zones[0].radiusMeters).toBe(100);
   });
 });

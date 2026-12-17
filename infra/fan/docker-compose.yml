@@ -1,0 +1,52 @@
+services:
+  fan-control:
+    image: ${FAN_IMAGE:-roadassist-fan:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - -m
+      - fan_control.main
+      - --config
+      - /config/fan-control.json
+      - --settings-file
+      - /data/fan/settings.json
+      - --status-file
+      - /data/fan/status.json
+    environment:
+      FAN_MODE: ${FAN_MODE:-hardware}
+      FAN_HTTP_PORT: ${FAN_HTTP_PORT:-8095}
+      FAN_CONTROL_TOKEN: ${FAN_CONTROL_TOKEN:-}
+    volumes:
+      - ${FAN_RUNTIME_DIR:-./runtime}:/data
+      - ./config:/config:ro
+      - /sys/class/pwm:/sys/class/pwm:rw
+      - ${FAN_PWM_DEVICE_PATH:-/sys/devices/platform/axi/1000120000.pcie/1f00098000.pwm}:${FAN_PWM_DEVICE_PATH:-/sys/devices/platform/axi/1000120000.pcie/1f00098000.pwm}:rw
+      - /sys/class/thermal:/sys/class/thermal:ro
+      - /sys/devices/virtual/thermal:/sys/devices/virtual/thermal:ro
+      - /sys/devices/platform/cooling_fan:/sys/devices/platform/cooling_fan:ro
+    devices:
+      - ${FAN_GPIOCHIP:-/dev/gpiochip0}:/dev/gpiochip0
+    ports:
+      - "127.0.0.1:${FAN_HTTP_PORT:-8095}:${FAN_HTTP_PORT:-8095}"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 5s
+    mem_limit: ${FAN_MEM_LIMIT:-64m}
+    cpus: ${FAN_CPUS:-0.1}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,os,socket,time; d=json.load(open('/data/fan/status.json')); assert time.time()-d['epoch']<15; assert d.get('ok') is True; s=socket.create_connection(('127.0.0.1',int(os.environ.get('FAN_HTTP_PORT','8095'))),timeout=3); crlf=bytes((13,10)); s.sendall(b'GET /status HTTP/1.0'+crlf+b'Host: 127.0.0.1'+crlf+crlf); raw=s.makefile('rb').read(); s.close(); r=json.loads(raw.partition(crlf+crlf)[2]); assert r.get('ok') is True"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s

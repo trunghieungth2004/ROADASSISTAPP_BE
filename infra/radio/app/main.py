@@ -1,17 +1,19 @@
+import hashlib
 import hmac
 import json
 import logging
 import os
+import threading
 import time
 import urllib.request
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from .net import force_ipv4
@@ -34,6 +36,28 @@ from .worker import RadioWorker
 
 
 LOGGER = logging.getLogger("radio.main")
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_CACHE: dict[str, object] = {
+    "at": 0.0,
+    "body": b"",
+    "payload": None,
+    "etag": "",
+}
+_SOURCES_LOCK = threading.Lock()
+_SOURCES_CACHE: dict[str, object] = {"at": 0.0, "payload": None}
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_CACHE: dict[str, object] = {
+    "mtime": None,
+    "size": None,
+    "payload": None,
+}
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
 
 
 @asynccontextmanager
@@ -83,13 +107,13 @@ async def lifespan(app: FastAPI):
         ),
     )
     projection = IncidentProjection(settings.data_dir)
-    projection.rebuild(
+    projection.sync(
         incidents.since(0, view="raw").get("incidents") or [],
         incidents.overrides,
     )
     def refresh_projection(store):
         store.reload_overrides_if_changed()
-        projection.rebuild(
+        projection.sync(
             store.since(0, view="raw").get("incidents") or [],
             store.overrides,
         )
@@ -106,6 +130,7 @@ async def lifespan(app: FastAPI):
     )
     app.state.settings = settings
     app.state.gazetteer = gazetteer
+    app.state.gazetteer_path = gazetteer_path
     app.state.asr = asr
     app.state.sources = sources
     app.state.extractors = extractors
@@ -206,12 +231,23 @@ def _today_health(incidents, timezone_name: str) -> dict:
         microsecond=0,
     ).astimezone(timezone.utc)
     records = incidents.since(0, view="raw").get("incidents") or []
+    now = datetime.now(timezone.utc)
     today = [
         record for record in records
         if (_moment(record.get("ts")) or datetime.min.replace(
             tzinfo=timezone.utc,
         )) >= start
     ]
+    recent_cutoff = now - timedelta(minutes=60)
+    recent = [
+        record for record in records
+        if (_moment(record.get("ts")) or datetime.min.replace(
+            tzinfo=timezone.utc,
+        )) >= recent_cutoff
+    ]
+    recent_fallback = sum(
+        1 for record in recent if record.get("fallback")
+    )
     types = Counter(str(record.get("type") or "?") for record in today)
     states = Counter(
         str(record.get("candidateState") or "?") for record in today
@@ -220,11 +256,25 @@ def _today_health(incidents, timezone_name: str) -> dict:
     precision = Counter(
         str(record.get("locationPrecision") or "none") for record in today
     )
+    fallback = sum(1 for record in today if record.get("fallback"))
+    fallback_reasons = Counter(
+        str(record.get("fallbackReason") or "unspecified")
+        for record in today
+        if record.get("fallback")
+    )
     return {
         "incidents": len(today),
         "engines": dict(engines),
         "precision": dict(precision),
-        "fallback": sum(1 for record in today if record.get("fallback")),
+        "fallback": fallback,
+        "fallbackRate": round(fallback / len(today), 3) if today else 0.0,
+        "fallbackReasons": dict(fallback_reasons),
+        "recentWindowMinutes": 60,
+        "recentIncidents": len(recent),
+        "recentFallback": recent_fallback,
+        "recentFallbackRate": (
+            round(recent_fallback / len(recent), 3) if recent else 0.0
+        ),
         "accident": types.get("ACCIDENT", 0),
         "congestion": types.get("CONGESTION", 0),
         "flood": types.get("FLOOD", 0),
@@ -257,32 +307,78 @@ def _host_health() -> dict:
     }
 
 
-def _coral_health() -> dict | None:
+def _fetch_remote_health(
+    url: str,
+    cache: dict[str, object],
+) -> dict | None:
+    if not url:
+        return None
+    if url in cache:
+        return cache[url]  # type: ignore[return-value]
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        result = payload if isinstance(payload, dict) else {"status": "invalid"}
+    except Exception as error:
+        result = {"status": "offline", "error": str(error)[:200]}
+    cache[url] = result
+    return result
+
+
+def _coral_health(cache: dict[str, object] | None = None) -> dict | None:
     url = os.getenv("RADIO_CORAL_HEALTH_URL", "").strip()
-    if not url:
-        return None
-    try:
-        with urllib.request.urlopen(url, timeout=0.8) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception as error:
-        return {"status": "offline", "error": str(error)[:200]}
-    return payload if isinstance(payload, dict) else {"status": "invalid"}
+    return _fetch_remote_health(url, cache if cache is not None else {})
 
 
-def _music_health() -> dict | None:
+def _music_health(cache: dict[str, object] | None = None) -> dict | None:
     url = os.getenv("RADIO_MUSIC_HEALTH_URL", "").strip()
-    if not url:
-        return None
+    return _fetch_remote_health(url, cache if cache is not None else {})
+
+
+def _legacy_coral_alias(
+    coral: dict | None,
+    music: dict | None,
+) -> dict | None:
+    if isinstance(coral, dict) or not isinstance(music, dict):
+        return coral
+    backend = str(music.get("backend") or "").strip().lower()
+    device = music.get("device")
+    if backend == "coral" or (
+        isinstance(device, dict) and device.get("present") is True
+    ):
+        return music
+    return coral
+
+
+def _gazetteer_health() -> dict:
+    path = getattr(
+        app.state,
+        "gazetteer_path",
+        app.state.settings.gazetteer_path,
+    )
     try:
-        with urllib.request.urlopen(url, timeout=0.8) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception as error:
-        return {"status": "offline", "error": str(error)[:200]}
-    return payload if isinstance(payload, dict) else {"status": "invalid"}
+        stat = os.stat(path)
+        modified = datetime.fromtimestamp(
+            stat.st_mtime,
+            tz=timezone.utc,
+        )
+        modified_at = modified.isoformat()
+        age_seconds = round(
+            max(0.0, (datetime.now(timezone.utc) - modified).total_seconds()),
+            1,
+        )
+    except OSError:
+        modified_at = None
+        age_seconds = None
+    return {
+        "path": path,
+        "entries": len(app.state.gazetteer.entries),
+        "modifiedAt": modified_at,
+        "ageSeconds": age_seconds,
+    }
 
 
-@app.get("/health")
-def health():
+def _health_payload() -> dict:
     settings = app.state.settings
     sources = app.state.worker.source_stats()
     latest = [
@@ -293,6 +389,10 @@ def health():
     first = app.state.extractors.get("voh3")
     if first is None and app.state.extractors:
         first = next(iter(app.state.extractors.values()))
+    remote_cache: dict[str, object] = {}
+    coral = _coral_health(remote_cache)
+    music = _music_health(remote_cache)
+    coral = _legacy_coral_alias(coral, music)
     return {
         "status": "ok",
         "mode": settings.mode,
@@ -325,14 +425,137 @@ def health():
             **_host_health(),
             "resources": host_resources(settings.data_dir, "/models"),
         },
-        "coral": _coral_health(),
-        "music": _music_health(),
+        "coral": coral,
+        "music": music,
+        "workerMusic": app.state.worker.music_health(),
         "sources": sources,
+        "gazetteer": _gazetteer_health(),
         "gazetteer_entries": len(app.state.gazetteer.entries),
         "queue": app.state.worker.queue_stats(),
         "publishQueue": app.state.publisher.queue_stats(),
+        "publish": app.state.publisher.publish_stats(),
         "storage": app.state.worker.storage_stats(),
     }
+
+
+def _get_health_payload() -> tuple[dict, bytes, str, bool]:
+    ttl = max(0.0, _env_float("RADIO_HEALTH_CACHE_SECONDS", 5.0))
+    now = time.monotonic()
+    with _HEALTH_LOCK:
+        payload = _HEALTH_CACHE["payload"]
+        if (
+            isinstance(payload, dict)
+            and now - float(_HEALTH_CACHE["at"]) < ttl
+        ):
+            return (
+                payload,
+                _HEALTH_CACHE["body"],  # type: ignore[return-value]
+                str(_HEALTH_CACHE["etag"]),
+                False,
+            )
+        payload = _health_payload()
+        body = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        etag = '"' + hashlib.sha1(body).hexdigest() + '"'
+        _HEALTH_CACHE.update({
+            "at": time.monotonic(),
+            "body": body,
+            "payload": payload,
+            "etag": etag,
+        })
+        return payload, body, etag, True
+
+
+def _summary_from_health(payload: dict) -> dict:
+    sources = []
+    for source in payload.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        sources.append({
+            "id": source.get("id"),
+            "name": source.get("name"),
+            "frequency": source.get("frequency"),
+            "enabled": source.get("enabled"),
+            "windowState": source.get("windowState"),
+            "offAirState": source.get("offAirState"),
+            "capture_running": source.get("capture_running"),
+            "capture_failures": source.get("capture_failures"),
+            "capture_exits_last_hour": source.get("capture_exits_last_hour"),
+            "capture_stalls_last_hour": source.get("capture_stalls_last_hour"),
+            "last_capture_exit_at": source.get("last_capture_exit_at"),
+            "last_capture_exit_reason": source.get("last_capture_exit_reason"),
+            "last_segment_at": source.get("last_segment_at"),
+            "last_error": source.get("last_error"),
+            "queue": source.get("queue"),
+            "cadence": source.get("cadence"),
+            "metrics": source.get("metrics"),
+        })
+    return {
+        "status": payload.get("status"),
+        "mode": payload.get("mode"),
+        "worker_enabled": payload.get("worker_enabled"),
+        "worker_running": payload.get("worker_running"),
+        "capture_running": payload.get("capture_running"),
+        "capture_last_segment_at": payload.get("capture_last_segment_at"),
+        "dry_run": payload.get("dry_run"),
+        "publish_enabled": payload.get("publish_enabled"),
+        "publish_paused": payload.get("publish_paused"),
+        "event_seq": payload.get("event_seq"),
+        "incident_seq": payload.get("incident_seq"),
+        "projection_built_at": payload.get("projection_built_at"),
+        "asr": payload.get("asr"),
+        "extractor": payload.get("extractor"),
+        "today": payload.get("today"),
+        "host": payload.get("host"),
+        "coral": payload.get("coral"),
+        "music": payload.get("music"),
+        "workerMusic": payload.get("workerMusic"),
+        "sources": sources,
+        "queue": payload.get("queue"),
+        "publishQueue": payload.get("publishQueue"),
+        "publish": payload.get("publish"),
+        "gazetteer": payload.get("gazetteer"),
+        "storage": payload.get("storage"),
+    }
+
+
+@app.get("/health/live")
+def health_live():
+    return {
+        "status": "ok",
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/health/summary")
+def health_summary():
+    payload, _body, _etag, _changed = _get_health_payload()
+    return _summary_from_health(payload)
+
+
+@app.get("/health")
+def health(request: Request):
+    _payload, body, etag, changed = _get_health_payload()
+    if request.headers.get("if-none-match") == etag:
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "no-store",
+            },
+        )
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={
+            "ETag": etag,
+            "Cache-Control": "no-store",
+            "X-Health-Cache": "miss" if changed else "hit",
+        },
+    )
 
 
 @app.get("/analytics/hotspots")
@@ -365,7 +588,20 @@ def source_list(
     x_radio_control: str | None = Header(default=None),
 ):
     _check_control(x_radio_control)
-    return {"sources": app.state.worker.source_stats()}
+    now = time.monotonic()
+    with _SOURCES_LOCK:
+        payload = _SOURCES_CACHE["payload"]
+        if isinstance(payload, dict) and now - float(_SOURCES_CACHE["at"]) < 2.0:
+            return payload
+    payload = {"sources": app.state.worker.source_stats()}
+    with _SOURCES_LOCK:
+        _SOURCES_CACHE.update({"at": time.monotonic(), "payload": payload})
+    return payload
+
+
+def _invalidate_sources_cache() -> None:
+    with _SOURCES_LOCK:
+        _SOURCES_CACHE.update({"at": 0.0, "payload": None})
 
 
 @app.patch("/sources/{source_id}")
@@ -382,6 +618,7 @@ def source_update(
         source = app.state.worker.set_source_enabled(source_id, enabled)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="Unknown source") from error
+    _invalidate_sources_cache()
     return {"source": source}
 
 
@@ -397,6 +634,7 @@ def source_restart(
         raise HTTPException(status_code=404, detail="Unknown source") from error
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    _invalidate_sources_cache()
     return {"source": source}
 
 
@@ -433,11 +671,29 @@ def audit_report(
         "latest.json",
     )
     try:
+        stat = os.stat(path)
+    except OSError:
+        return {"available": False, "report": {}}
+    with _AUDIT_LOCK:
+        if (
+            _AUDIT_CACHE["mtime"] == stat.st_mtime
+            and _AUDIT_CACHE["size"] == stat.st_size
+            and isinstance(_AUDIT_CACHE["payload"], dict)
+        ):
+            return _AUDIT_CACHE["payload"]
+    try:
         with open(path, encoding="utf-8") as handle:
             report = json.load(handle)
     except (OSError, ValueError, json.JSONDecodeError):
         return {"available": False, "report": {}}
-    return {"available": True, "report": report}
+    payload = {"available": True, "report": report}
+    with _AUDIT_LOCK:
+        _AUDIT_CACHE.update({
+            "mtime": stat.st_mtime,
+            "size": stat.st_size,
+            "payload": payload,
+        })
+    return payload
 
 
 @app.post("/publish/pause")

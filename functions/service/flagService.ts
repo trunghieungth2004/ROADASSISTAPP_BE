@@ -321,6 +321,42 @@ const stripVoters = (flag: FlagRecord): FlagRecord => {
   return rest;
 };
 
+const publicSourceDetail = (
+  value: unknown,
+): Record<string, unknown> | null => {
+  if (typeof value !== "object" || value === null) return null;
+  const detail = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of [
+    "station",
+    "frequency",
+    "heardAt",
+    "matchedLabel",
+    "kind",
+    "sourceCount",
+    "types",
+  ]) {
+    if (detail[key] !== undefined && detail[key] !== null) {
+      out[key] = detail[key];
+    }
+  }
+  const mentions = Array.isArray(detail.mentions) ? detail.mentions : [];
+  const first = mentions.find(
+    (item) => typeof item === "object" && item !== null,
+  ) as Record<string, unknown> | undefined;
+  if (first) {
+    const quote = first.quote;
+    const confidence = first.confidence;
+    const severity = first.severity;
+    if (typeof quote === "string" && quote !== "") out.quote = quote;
+    if (typeof confidence === "number") out.confidence = confidence;
+    if (typeof severity === "string" && severity !== "") {
+      out.severity = severity;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+};
+
 const isPastTtl = (flag: FlagRecord): boolean => {
   const ttl = flag.ttlExpiresAt as unknown;
   if (!ttl) return false;
@@ -356,6 +392,11 @@ const toPublicFlag = (
     voteDirection: voteDirectionFor(flag, requesterUid),
   };
   const pub = stripVoters(flag);
+  if (pub.source === "RADIO") {
+    pub.sourceDetail = publicSourceDetail(pub.sourceDetail);
+    delete (pub as Partial<FlagRecord>).reporterUid;
+    return {...pub, ...consensus};
+  }
   const reporterUid = pub.reporterUid as string | undefined;
   if (reporterUid !== undefined && reporterUid === requesterUid) {
     return {...pub, ...consensus};

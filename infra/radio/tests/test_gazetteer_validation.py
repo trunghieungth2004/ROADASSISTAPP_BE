@@ -175,6 +175,43 @@ class GazetteerValidationTests(unittest.TestCase):
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(report["counts"]["manualOutsideComponents"], 1)
 
+    def test_rejects_directional_and_generic_service_labels(self):
+        self.write([
+            self.entry("Đi Tây Ninh", 10.1, 106.1, kind="bridge"),
+            self.entry("Đường Quản Lý", 10.1, 106.1, kind="road"),
+        ])
+        report = validation_report(
+            self.artifact,
+            self.boundary,
+            min_entries=0,
+            max_ambiguous_ratio=1.0,
+        )
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("directional or access" in e for e in report["errors"])
+        )
+        self.assertTrue(
+            any("generic service-road" in e for e in report["errors"])
+        )
+
+    def test_allows_manual_directional_override(self):
+        self.write([
+            self.entry(
+                "Đi Tây Ninh",
+                10.1,
+                106.1,
+                kind="bridge",
+                manual=True,
+            ),
+        ])
+        report = validation_report(
+            self.artifact,
+            self.boundary,
+            min_entries=0,
+            max_ambiguous_ratio=1.0,
+        )
+        self.assertTrue(report["ok"], report["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

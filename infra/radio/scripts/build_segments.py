@@ -15,7 +15,10 @@ import osmium
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-DEFAULT_BOUNDS = (10.3, 106.3, 11.2, 107.2)
+from app.geocode import load_hcmc_boundary
+
+DEFAULT_BOUNDS = (8.62, 106.32, 11.51, 107.58)
+DEFAULT_BOUNDARY = ROOT / "data" / "hcmc_boundary.json"
 ROAD_CLASSES = {
     "motorway",
     "trunk",
@@ -158,9 +161,14 @@ def segment_id(
 
 
 class IntersectionFinder(osmium.SimpleHandler):
-    def __init__(self, bounds: tuple[float, float, float, float]):
+    def __init__(
+        self,
+        bounds: tuple[float, float, float, float],
+        boundary=None,
+    ):
         super().__init__()
         self.bounds = bounds
+        self.boundary = boundary
         self.node_road: dict[int, int] = {}
         self.node_coords: dict[int, tuple[float, float]] = {}
         self.intersections: dict[int, set[int]] = defaultdict(set)
@@ -169,12 +177,17 @@ class IntersectionFinder(osmium.SimpleHandler):
         self.road_names: dict[int, str] = {}
         self.road_aliases: dict[int, set[str]] = defaultdict(set)
 
+    def inside(self, lat: float, lng: float) -> bool:
+        if not in_bounds(lat, lng, self.bounds):
+            return False
+        return self.boundary is None or self.boundary.contains(lat, lng)
+
     def node(self, node: osmium.osm.Node) -> None:
         if not node.location.valid():
             return
         lat = float(node.location.lat)
         lng = float(node.location.lon)
-        if not in_bounds(lat, lng, self.bounds):
+        if not self.inside(lat, lng):
             return
         tags = tags_of(node)
         name = display_name(tags)
@@ -205,7 +218,7 @@ class IntersectionFinder(osmium.SimpleHandler):
                 continue
             lat = float(location.lat)
             lng = float(location.lon)
-            if not in_bounds(lat, lng, self.bounds):
+            if not self.inside(lat, lng):
                 continue
             previous = self.node_road.get(node.ref)
             if previous is None:
@@ -249,7 +262,7 @@ class SegmentBuilder(osmium.SimpleHandler):
                 continue
             lat = float(location.lat)
             lng = float(location.lon)
-            if not in_bounds(lat, lng, self.bounds):
+            if not self.finder.inside(lat, lng):
                 continue
             coords.append((lat, lng))
             refs.append(node.ref)
@@ -332,10 +345,14 @@ def main() -> None:
     parser.add_argument("--west", type=float, default=DEFAULT_BOUNDS[1])
     parser.add_argument("--north", type=float, default=DEFAULT_BOUNDS[2])
     parser.add_argument("--east", type=float, default=DEFAULT_BOUNDS[3])
+    parser.add_argument("--boundary", default=str(DEFAULT_BOUNDARY))
     args = parser.parse_args()
     bounds = (args.south, args.west, args.north, args.east)
+    boundary = load_hcmc_boundary(args.boundary)
+    if boundary is None:
+        raise SystemExit(f"cannot load HCMC boundary: {args.boundary}")
 
-    finder = IntersectionFinder(bounds)
+    finder = IntersectionFinder(bounds, boundary)
     print("pass 1/2: finding intersections", file=sys.stderr)
     finder.apply_file(args.pbf, locations=True)
     intersection_ids = set(finder.intersections)

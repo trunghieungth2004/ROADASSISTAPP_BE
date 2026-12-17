@@ -67,25 +67,82 @@ def nearest_point(component: list, lat: float, lng: float):
     return best
 
 
-def proposal(entry: dict, lat: float, lng: float) -> dict | None:
-    components = [
-        component for component in (entry.get("components") or [])
-        if component
-    ]
-    if not components:
-        return None
+def label_keys(value: str) -> set[str]:
+    text = normalise(value)
+    keys = {text} if text else set()
+    if text.startswith("duong ") and len(text) > 9:
+        keys.add(text[6:])
+    return keys
+
+
+def entry_index(entries: list[dict]) -> dict[str, list[dict]]:
+    index: dict[str, list[dict]] = {}
+    for entry in entries:
+        keys = label_keys(str(entry.get("name") or ""))
+        for alias in entry.get("aliases") or []:
+            keys.update(label_keys(str(alias)))
+        for key in keys:
+            if len(key) < 3:
+                continue
+            bucket = index.setdefault(key, [])
+            if entry not in bucket:
+                bucket.append(entry)
+    return index
+
+
+def matching_entries(
+    index: dict[str, list[dict]],
+    label: str,
+) -> list[dict]:
+    matches: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for key in sorted(label_keys(label), key=len, reverse=True):
+        for entry in index.get(key) or []:
+            identity = (
+                str(entry.get("name") or ""),
+                str(entry.get("kind") or ""),
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+            matches.append(entry)
+    return matches
+
+
+def proposal(entries: list[dict], lat: float, lng: float) -> dict | None:
     candidates = []
-    for index, component in enumerate(components):
-        point = nearest_point(component, lat, lng)
-        if point is None:
-            continue
-        candidates.append((point[0], index, point[1], point[2]))
+    for entry in entries:
+        components = [
+            component for component in (entry.get("components") or [])
+            if component
+        ]
+        if not components and entry.get("points"):
+            components = [entry.get("points") or []]
+        for index, component in enumerate(components):
+            point = nearest_point(component, lat, lng)
+            if point is None:
+                continue
+            candidates.append((
+                point[0],
+                index,
+                point[1],
+                point[2],
+                len(components),
+            ))
     if not candidates:
         return None
-    distance, index, point_lat, point_lng = min(candidates)
+    distance, index, point_lat, point_lng, component_count = min(candidates)
     if distance <= 1000:
-        return None
-    if len(components) == 1 and distance <= 5000:
+        return {
+            "action": "backfill",
+            "lat": lat,
+            "lng": lng,
+            "distance": round(distance),
+            "component": index,
+            "precision": "component",
+            "reason": "near-component",
+        }
+    if component_count == 1 and distance <= 5000:
         return {
             "action": "snap",
             "lat": point_lat,
@@ -94,7 +151,7 @@ def proposal(entry: dict, lat: float, lng: float) -> dict | None:
             "component": index,
             "reason": "single-component",
         }
-    if len(components) > 1 and distance <= 2000:
+    if component_count > 1 and distance <= 2000:
         return {
             "action": "snap",
             "lat": point_lat,
@@ -143,11 +200,7 @@ def main() -> None:
             except (TypeError, ValueError):
                 continue
     gazetteer = json.load(open(gazetteer_path, encoding="utf-8"))
-    by_name = {}
-    by_key = {}
-    for entry in gazetteer:
-        by_name.setdefault(entry["name"], entry)
-        by_key.setdefault(normalise(entry["name"]), entry)
+    index = entry_index(gazetteer)
 
     proposals = []
     for record in rows:
@@ -162,8 +215,8 @@ def main() -> None:
             lng, (int, float)
         ):
             continue
-        entry = by_name.get(label) or by_key.get(normalise(label))
-        if entry is None:
+        entries = matching_entries(index, label)
+        if not entries:
             proposals.append({
                 "seq": record.get("seq"),
                 "label": label,
@@ -171,7 +224,7 @@ def main() -> None:
                 "reason": "no-gazetteer-entry",
             })
             continue
-        result = proposal(entry, float(lat), float(lng))
+        result = proposal(entries, float(lat), float(lng))
         if result is None:
             continue
         result.update({
@@ -183,12 +236,16 @@ def main() -> None:
         proposals.append(result)
 
     snap = [item for item in proposals if item["action"] == "snap"]
+    backfill = [
+        item for item in proposals if item["action"] == "backfill"
+    ]
     review = [item for item in proposals if item["action"] == "review"]
     report = {
         "generated": datetime.now(timezone.utc).isoformat(),
         "total": len(rows),
         "candidates": len(proposals),
         "snap": len(snap),
+        "backfill": len(backfill),
         "review": len(review),
         "proposals": proposals,
     }
@@ -205,32 +262,43 @@ def main() -> None:
         "total": report["total"],
         "candidates": report["candidates"],
         "snap": report["snap"],
+        "backfill": report["backfill"],
         "review": report["review"],
         "report": output,
     }, indent=2))
 
     if not args.apply:
         return
-    if not snap:
+    updates = snap + backfill
+    if not updates:
         print("nothing to apply")
         return
     backup = incidents_path + (
         ".bak-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     )
     shutil.copy2(incidents_path, backup)
-    by_seq = {int(item["seq"]): item for item in snap}
+    by_seq = {int(item["seq"]): item for item in updates}
     for record in rows:
         item = by_seq.get(int(record.get("seq", 0)))
         if item is None:
             continue
-        record["lat"] = item["lat"]
-        record["lng"] = item["lng"]
-        record["locationPrecision"] = "regeocoded"
+        if item["action"] == "snap":
+            record["lat"] = item["lat"]
+            record["lng"] = item["lng"]
+            record["locationPrecision"] = "regeocoded"
+        else:
+            record["locationPrecision"] = item.get(
+                "precision",
+                "component",
+            )
         record["regeocodeReason"] = item["reason"]
     with open(incidents_path, "w", encoding="utf-8") as handle:
         for record in rows:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    print(f"applied {len(snap)} updates, backup {backup}")
+    print(
+        f"applied {len(snap)} snaps and {len(backfill)} precision "
+        f"backfills, backup {backup}"
+    )
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@ How the Cloud pieces fit. Application layers are in
                                          ▼
                          ┌───────────────────────────────┐
                          │  Cloud Run: valhalla          │
-                         │  asia-southeast1, scale-to-0, │
-                         │  max 2, 4GiB/2vCPU, :8002     │
+                         │  legacy fallback, not serving  │
+                         │  production routing             │
                          └───────────────┬───────────────┘
                                          │ HTTPS (VALHALLA_URL)
                                          ▼
@@ -41,6 +41,11 @@ How the Cloud pieces fit. Application layers are in
                                         ▼
                                (back into api)
 ```
+
+Routing production moved to the Pi: Tailscale Funnel → Caddy → Valhalla on
+`127.0.0.1:8002`. The Cloud Run `valhalla` service is removed; the weekly
+`valhalla-tiles-refresh` job remains the tile builder. The diagram above is
+retained as the historical Cloud Run layout.
 
 `firebase deploy` runs the functions `predeploy` hook first
 (`env:sync-origins` → `env:check` → `lint` → `build` → `test:all`), so the
@@ -63,8 +68,8 @@ an explicit flag beats `VALHALLA_MODE`. Full mode matrix:
 | Service | Region | Shape | Source of truth |
 |---|---|---|---|
 | `api` (Cloud Functions) | `asia-southeast1` | gen 2 `onRequest`, 512MiB, 120 s, max 20 | `functions/` |
-| `valhalla` (Cloud Run) | `asia-southeast1` | scale-to-zero, max 2, 4GiB/2vCPU | `infra/valhalla/` → AR image |
-| `valhalla-vietnam` (Artifact Registry) | `asia-southeast1` | docker repo `valhalla/` | built by `setup.sh` |
+| `valhalla` (Pi 5) | Pi 5, `127.0.0.1:8002` | Caddy + Tailscale Funnel; 8GB Pi | `infra/valhalla/Dockerfile.pi` |
+| `valhalla-vietnam` (Artifact Registry) | `asia-southeast1` | legacy Cloud Run image, kept for manual recovery | built by `setup.sh` |
 | `valhalla-tiles-refresh` (Cloud Run Job + Scheduler) | `asia-southeast1` | opt-in weekly tile build/upload, 8vCPU/16GiB | `infra/valhalla/refresh.sh` |
 | `valhalla` tile bucket | `asia-southeast1` | GCS volume for data-refresh mode (`tiles/current/`) | `infra/valhalla/build_tiles.py` |
 | `hazard-push`, `dispatch-push` (Cloud Tasks) | `asia-southeast1` | queues, OIDC invoke; `dispatch-push` also carries the 15-minute mobile-tow offer expiry and 2-minute unfix grace actions | `npm run push:setup` |
@@ -127,7 +132,12 @@ security and remaining GCP actions are in [control plane](../routing/CONTROL_PLA
 
 | Var | Consumer | Set by |
 |---|---|---|
-| `VALHALLA_URL` | `api` → engine | `setup.sh` (deploy-time) |
+| `VALHALLA_URL` | `api` → engine | `functions/.env` + Tailscale Funnel |
+| `VALHALLA_AUTH_TOKEN` | `api` → Caddy | `functions/config/valhallaRouting.json` → `functions/.env` |
+| `ROUTING_TUI_SECRET` | `api` → routing TUI feed | `functions/config/routingTui.json` → `functions/.env` |
+| `VALHALLA_SYNC_*` | Pi node agent → `valhalla_sync.py` | agent defaults (Pi paths) or `/etc/roadassist-agent.env` |
+| `TOLL_PROVIDER`, `VIETMAP_API_KEY`, `VIETMAP_BASE_URL` | `api` → VietMap toll quotes | `functions/config/toll.json` → `setup-secrets` |
+| `TOLL_ENABLED`, `TOLL_CACHE_SECONDS`, `VIETMAP_TIMEOUT_MS` | `api` toll behavior | `functions/.env` (manual) |
 | `ROUTING_CACHE_TTL_SECONDS` | `api` | `functions/.env` (manual) |
 | `ALLOWED_ORIGINS` | `api` | `functions/config/allowedOrigins.json` → `functions/.env` (`env:sync-origins`) |
 | `FCM_ENABLED`, `CLOUD_TASKS_ENABLED`, `PUSH_DELIVER_URL`, `TASK_INVOKER_EMAIL`, `TASK_QUEUE_LOCATION` | `api` push paths | `functions/.env` (manual) + `push:setup` |

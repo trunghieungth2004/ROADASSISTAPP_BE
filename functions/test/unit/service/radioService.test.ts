@@ -99,6 +99,47 @@ describe("radioService.publishRadio", () => {
     expect(flagRepository.create).not.toHaveBeenCalled();
   });
 
+  it("skips an external-region quote inside HCMC coordinates", async () => {
+    const result = await publishRadio({
+      source,
+      incidents: [{
+        ...incident,
+        quote: "Kẹt xe trên cầu Thăng Long hướng về sân bay Nội Bài",
+        matchedLabel: "Thăng Long",
+        kind: "road",
+        lat: 10.8041079,
+        lng: 106.6610209,
+      }],
+    });
+    expect(result.published).toBe(0);
+    expect(result.skipped).toBe(1);
+    expect(flagRepository.create).not.toHaveBeenCalled();
+  });
+
+  it("skips generic and directional labels on publish", async () => {
+    const result = await publishRadio({
+      source,
+      incidents: [{
+        ...incident,
+        quote: "Kẹt xe trên đường Phạm Văn Đồng",
+        matchedLabel: "Đường Quản Lý",
+        kind: "road",
+        lat: 10.87023,
+        lng: 106.777917,
+      }, {
+        ...incident,
+        quote: "Xe đông trên đường trần văn dầu hướng đi tây ninh",
+        matchedLabel: "Đi Tây Ninh",
+        kind: "bridge",
+        lat: 10.7164773,
+        lng: 106.598959,
+      }],
+    });
+    expect(result.published).toBe(0);
+    expect(result.skipped).toBe(2);
+    expect(flagRepository.create).not.toHaveBeenCalled();
+  });
+
   it("merges a duplicate instead of creating another flag", async () => {
     jest.mocked(flagRepository.findActiveNear).mockResolvedValue([
       {
@@ -352,6 +393,35 @@ describe("radioService.publishRadio", () => {
     expect(result.touched).toBe(0);
     expect(result.skipped).toBe(1);
     expect(flagRepository.create).not.toHaveBeenCalled();
+  });
+
+  it("skips a ward kind and a generic label", async () => {
+    const result = await publishRadio({
+      source,
+      incidents: [
+        {...incident, kind: "ward"},
+        {...incident, matchedLabel: "Phường Bến Thành", kind: "road"},
+        {...incident, matchedLabel: "vòng xoay", kind: "junction"},
+      ],
+    });
+    expect(result.published).toBe(0);
+    expect(result.skipped).toBe(3);
+    expect(flagRepository.create).not.toHaveBeenCalled();
+  });
+
+  it("accepts locationPrecision on a publish payload", async () => {
+    const result = await publishRadio({
+      source,
+      incidents: [{...incident, locationPrecision: "intersection"}],
+    });
+    expect(result.published).toBe(1);
+    expect(flagRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceDetail: expect.objectContaining({
+          locationPrecision: "intersection",
+        }),
+      }),
+    );
   });
 
   it("is idempotent for the same source segment", async () => {

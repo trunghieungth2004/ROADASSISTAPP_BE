@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(RADIO_ROOT, "tools"))
 
 import routing_audit
 import routing_coverage
+import routing_health
 
 
 class RoutingToolsTests(unittest.TestCase):
@@ -58,6 +59,26 @@ class RoutingToolsTests(unittest.TestCase):
         self.assertEqual(report["summary"]["probes"], 2)
         self.assertEqual(report["summary"]["smokeOk"], 1)
         self.assertEqual(len(report["hours"]), 1)
+
+    def test_trim_history_removes_old_rows(self):
+        path = os.path.join(self.root, "runtime", "routing-health", "history.jsonl")
+        old = {
+            "ts": "2020-01-01T00:00:00+00:00",
+            "ok": True,
+        }
+        recent = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "ok": True,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(old) + "\n")
+            handle.write(json.dumps(recent) + "\n")
+        removed = routing_health.trim_history(path, 30)
+        self.assertEqual(removed, 1)
+        with open(path, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle if line.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["ok"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist routing tile sync
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/routing/MONITORING.md
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+TimeoutStartSec=1800
+Type=oneshot
+User=archlinux
+SupplementaryGroups=docker
+WorkingDirectory=/home/archlinux/roadassist-radio
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/valhalla/tools/valhalla_sync.py --root /home/archlinux/roadassist-radio/runtime/valhalla --manifest-url https://storage.googleapis.com/roadassistapp-c2e37-valhalla-tiles-public/current/manifest.json --compose-dir /home/archlinux/roadassist-radio

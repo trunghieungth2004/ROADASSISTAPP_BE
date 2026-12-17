@@ -8,6 +8,8 @@ import time
 _LOCK = threading.Lock()
 _LAST_CPU: tuple[int, int] | None = None
 _LAST_SAMPLE: tuple[float, dict] | None = None
+_LAST_DISK: tuple[float, int] | None = None
+_LAST_PROCESS_IO: tuple[float, int] | None = None
 _CACHE_SECONDS = 2.0
 
 
@@ -146,6 +148,89 @@ def _platform() -> dict:
     return {"platform": platform, "model": model}
 
 
+def _process_stats() -> dict:
+    result: dict[str, object] = {
+        "rssBytes": None,
+        "dataBytes": None,
+        "threads": None,
+    }
+    for line in (_read("/proc/self/status") or "").splitlines():
+        key, _, rest = line.partition(":")
+        value = rest.strip().split()
+        if not value:
+            continue
+        try:
+            if key == "VmRSS":
+                result["rssBytes"] = int(value[0]) * 1024
+            elif key == "VmData":
+                result["dataBytes"] = int(value[0]) * 1024
+            elif key == "Threads":
+                result["threads"] = int(value[0])
+        except ValueError:
+            continue
+    return result
+
+
+def _disk_write_bytes() -> int | None:
+    raw = _read("/sys/block/mmcblk0/stat")
+    if not raw:
+        return None
+    parts = raw.split()
+    if len(parts) < 10:
+        return None
+    try:
+        return int(parts[9]) * 512
+    except ValueError:
+        return None
+
+
+def _process_write_bytes() -> int | None:
+    for line in (_read("/proc/self/io") or "").splitlines():
+        if line.startswith("write_bytes:"):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def _write_rates(now: float) -> dict:
+    global _LAST_DISK, _LAST_PROCESS_IO
+    disk_value = _disk_write_bytes()
+    process_value = _process_write_bytes()
+    disk_rate = None
+    process_rate = None
+    with _LOCK:
+        if (
+            disk_value is not None
+            and _LAST_DISK is not None
+            and now > _LAST_DISK[0]
+            and disk_value >= _LAST_DISK[1]
+        ):
+            disk_rate = (disk_value - _LAST_DISK[1]) / (now - _LAST_DISK[0])
+        if disk_value is not None:
+            _LAST_DISK = (now, disk_value)
+        if (
+            process_value is not None
+            and _LAST_PROCESS_IO is not None
+            and now > _LAST_PROCESS_IO[0]
+            and process_value >= _LAST_PROCESS_IO[1]
+        ):
+            process_rate = (
+                process_value - _LAST_PROCESS_IO[1]
+            ) / (now - _LAST_PROCESS_IO[0])
+        if process_value is not None:
+            _LAST_PROCESS_IO = (now, process_value)
+    return {
+        "diskWriteBytesPerSecond": (
+            round(disk_rate, 1) if disk_rate is not None else None
+        ),
+        "processWriteBytesPerSecond": (
+            round(process_rate, 1) if process_rate is not None else None
+        ),
+    }
+
+
 def sample(data_dir: str, models_dir: str = "/models") -> dict:
     global _LAST_SAMPLE
     now = time.time()
@@ -165,6 +250,8 @@ def sample(data_dir: str, models_dir: str = "/models") -> dict:
         "memory": _memory(),
         "dataDisk": _disk(data_dir),
         "modelsDisk": _disk(models_dir) if os.path.exists(models_dir) else None,
+        "process": _process_stats(),
+        **_write_rates(now),
         "temperatureC": _temperature(),
         "fan": _fan(),
         "throttled": _throttled(),

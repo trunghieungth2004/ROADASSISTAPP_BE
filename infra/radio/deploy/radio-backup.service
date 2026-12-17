@@ -1,0 +1,11 @@
+[Unit]
+Description=RoadAssist radio runtime backup
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/MONITORING.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/radio
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/radio/tools/backup_radio.py --root /home/archlinux/ROADASSISTAPP_BE/infra/radio

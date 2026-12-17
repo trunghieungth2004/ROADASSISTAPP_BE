@@ -1,6 +1,6 @@
 [Unit]
 Description=RoadAssist radio health probe
-Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/RADIO.md
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/MONITORING.md
 After=network-online.target docker.service
 Wants=network-online.target
 

@@ -263,7 +263,7 @@ def load_settings() -> Settings:
             "system-radio",
         ).strip(),
         min_confidence=_float("RADIO_MIN_CONFIDENCE", 0.9),
-        max_publish_per_hour=_int("RADIO_MAX_PUBLISH_PER_HOUR", 10),
+        max_publish_per_hour=_int("RADIO_MAX_PUBLISH_PER_HOUR", 0),
         publish_max_age_seconds=_int(
             "RADIO_PUBLISH_MAX_AGE_SECONDS",
             1200,

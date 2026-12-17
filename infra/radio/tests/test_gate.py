@@ -89,14 +89,57 @@ class GateTests(unittest.TestCase):
         self.assertEqual(decision.action, "call")
         self.assertEqual(decision.reason, "keyword_candidate")
 
-    def test_negative_context_still_wins(self):
+    def test_negative_context_with_candidate_and_condition_calls(self):
         decision = self.gate.evaluate(
             "Quảng cáo vitamin và xe đông chậm.",
             CANDIDATES,
             "voh3",
         )
+        self.assertEqual(decision.action, "call")
+        self.assertEqual(decision.reason, "keyword_candidate")
+
+    def test_negative_context_without_candidate_still_skips(self):
+        decision = self.gate.evaluate(
+            "Quảng cáo vitamin và khuyến mãi hôm nay.",
+            [],
+            "voh3",
+        )
         self.assertEqual(decision.action, "skip")
         self.assertEqual(decision.reason, "negative_context")
+
+    def test_asr_cham_cham_calls(self):
+        decision = self.gate.evaluate(
+            "Trên Lũy Bán Bích từ Âu Cơ đến Hòa Bình xe chầm chậm.",
+            CANDIDATES,
+            "voh3",
+        )
+        self.assertEqual(decision.action, "call")
+        self.assertEqual(decision.reason, "keyword_candidate")
+
+    def test_negative_ad_section_does_not_veto_traffic_report(self):
+        decision = self.gate.evaluate(
+            "Quảng cáo nước tăng lực. Sau đó trên Lũy Bán Bích từ "
+            "giao lộ Âu Cơ đến Hòa Bình xe đông và di chuyển chậm.",
+            CANDIDATES,
+            "voh3",
+        )
+        self.assertEqual(decision.action, "call")
+
+    def test_ton_duc_thang_khanh_hoi_calls(self):
+        decision = self.gate.evaluate(
+            "Tôn Đức Thắng hướng về Cầu Khánh Hội xe đông, di chuyển chậm.",
+            CANDIDATES,
+            "voh3",
+        )
+        self.assertEqual(decision.action, "call")
+
+    def test_nguyen_thi_minh_khai_nguyen_binh_khiem_calls(self):
+        decision = self.gate.evaluate(
+            "Nguyễn Thị Minh Khai qua Nguyễn Bỉnh Khiêm lưu thông chậm.",
+            CANDIDATES,
+            "voh3",
+        )
+        self.assertEqual(decision.action, "call")
 
     def test_hot_mode_calls_with_signal(self):
         self.gate.note_hit("voh3")
@@ -131,6 +174,34 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(decision.action, "skip")
         self.assertEqual(decision.reason, "out_of_hcmc")
+
+    def test_named_expressway_inside_merged_city_is_in_scope(self):
+        decision = self.gate.evaluate(
+            "Xe đông chậm trên cao tốc Long Thành Dầu Giây.",
+            [{
+                "name": "Cao tốc Long Thành - Dầu Giây",
+                "lat": 10.79,
+                "lng": 106.75,
+                "kind": "road",
+            }],
+            "vov91",
+        )
+        self.assertEqual(decision.action, "call")
+        self.assertEqual(decision.reason, "keyword_candidate")
+
+    def test_merged_province_candidate_is_in_scope(self):
+        decision = self.gate.evaluate(
+            "Xe đông chậm trên đường Thủ Dầu Một.",
+            [{
+                "name": "Thủ Dầu Một",
+                "lat": 11.0,
+                "lng": 106.65,
+                "kind": "road",
+            }],
+            "vov91",
+        )
+        self.assertEqual(decision.action, "call")
+        self.assertEqual(decision.reason, "keyword_candidate")
 
     def test_shadow_marks_skipped_candidate(self):
         self.gate.shadow_rate = 1.0
@@ -234,6 +305,19 @@ class SourceTests(unittest.TestCase):
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed["path"], path)
 
+
+
+
+class GateConfigTests(unittest.TestCase):
+    def test_gate_configs_are_identical(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        paths = [
+            os.path.join(root, "config", name)
+            for name in ("gate.json", "gate-voh3.json", "gate-vov91.json")
+        ]
+        contents = [open(path, encoding="utf-8").read() for path in paths]
+        self.assertEqual(contents[0], contents[1])
+        self.assertEqual(contents[0], contents[2])
 
 if __name__ == "__main__":
     unittest.main()

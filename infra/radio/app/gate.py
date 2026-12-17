@@ -9,6 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from .config import Settings
+from .geocode import HCMC_BOUNDS, boundary_path_for, load_hcmc_boundary
 
 
 LOGGER = logging.getLogger("radio.gate")
@@ -18,20 +19,29 @@ DEFAULT_CONFIG = {
     "require_candidate": False,
     "hazard_keywords": [
         "tai nan",
+        "tai nan giao thong",
         "va cham",
+        "va cham lien hoan",
         "va quet",
         "tong vao",
         "lat xe",
+        "xe bi lat",
         "xe bi hong",
         "xe chet may",
+        "xe gap su co",
         "ngap",
         "ngap nuoc",
+        "ngap nang",
+        "ngap cuc bo",
+        "nuoc ngap",
         "trieu cuong",
         "sat lo",
         "cay do",
+        "cay gay",
         "cay bat goc",
         "rao chan",
         "chan duong",
+        "chan ngang",
         "thi cong",
         "su co",
         "sap mai che",
@@ -44,18 +54,31 @@ DEFAULT_CONFIG = {
         "un u",
         "don u",
         "di chuyen cham",
+        "di chuyen rat cham",
+        "luu thong cham",
+        "cham cham",
+        "phuong tien dong",
+        "xe dong",
+        "noi duoi",
+        "noi duoi nhau",
+        "xep hang",
         "xep hang dai",
+        "chen chuc",
+        "nhic tung chut",
         "chon chan",
         "dung han",
         "keo dai",
         "giao thong dong",
         "dong cham",
+        "dong cham keo dai",
         "dong duc",
-        "xe dong",
+        "dong dan",
         "do dam",
         "mau do",
+        "mat do do",
         "cung duong do",
         "rat la dong",
+        "di chuyen kho khan",
     ],
     "strong_keywords": [
         "tai nan",
@@ -74,11 +97,21 @@ DEFAULT_CONFIG = {
     "strong_congestion_keywords": [
         "ket xe",
         "un tac",
-        "xep hang dai",
-        "di chuyen rat cham",
-        "dong cham keo dai",
-        "ket cung",
         "un u",
+        "xep hang dai",
+        "xep hang",
+        "di chuyen rat cham",
+        "di chuyen cham",
+        "luu thong cham",
+        "cham cham",
+        "dong cham keo dai",
+        "dong cham",
+        "xe dong",
+        "noi duoi",
+        "noi duoi nhau",
+        "ket cung",
+        "tac duong",
+        "un tac keo dai",
     ],
     "negative_keywords": [
         "quang cao",
@@ -98,33 +131,7 @@ DEFAULT_CONFIG = {
         "luat giao thong",
         "tu van",
     ],
-    "excluded_candidate_terms": [
-        "long thanh",
-        "dau giay",
-        "phan thiet",
-        "dong nai",
-        "vung tau",
-        "ba ria",
-        "binh duong",
-        "ben luc",
-        "trung luong",
-        "quoc lo 51",
-        "ql 51",
-        "tay ninh",
-        "long an",
-        "tien giang",
-        "ben tre",
-        "tan van",
-    ],
 }
-
-HCMC_BOUNDS = {
-    "south": 10.3,
-    "west": 106.3,
-    "north": 11.2,
-    "east": 107.2,
-}
-
 
 def _normalise(value: str) -> str:
     text = value.lower().replace("đ", "d")
@@ -137,14 +144,15 @@ def _normalise(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
-def _in_hcmc(candidate: dict) -> bool:
+def _in_hcmc_bounds(candidate: dict) -> bool:
     lat = candidate.get("lat")
     lng = candidate.get("lng")
+    south, west, north, east = HCMC_BOUNDS
     return (
         isinstance(lat, (int, float))
         and isinstance(lng, (int, float))
-        and HCMC_BOUNDS["south"] <= lat <= HCMC_BOUNDS["north"]
-        and HCMC_BOUNDS["west"] <= lng <= HCMC_BOUNDS["east"]
+        and south <= lat <= north
+        and west <= lng <= east
     )
 
 
@@ -173,7 +181,28 @@ class TrafficGate:
         self._calls = 0
         self._skips = 0
         self._shadow = 0
+        self.boundary = load_hcmc_boundary(
+            boundary_path_for(settings.gazetteer_path)
+        )
         self._load()
+
+    def _candidate_in_scope(self, candidate: dict) -> bool:
+        if not isinstance(candidate, dict):
+            return False
+        if self.boundary is None:
+            return _in_hcmc_bounds(candidate)
+        points = []
+        lat = candidate.get("lat")
+        lng = candidate.get("lng")
+        if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+            points.append((lat, lng))
+        for point in candidate.get("points") or ():
+            if isinstance(point, (list, tuple)):
+                points.append(point)
+        for component in candidate.get("components") or ():
+            if isinstance(component, (list, tuple)):
+                points.extend(component)
+        return self.boundary.intersects_points(points)
 
     def _load(self) -> None:
         path = self.settings.gate_config_path
@@ -285,23 +314,21 @@ class TrafficGate:
         has_candidate = len(candidates) > 0
         if has_candidate:
             inside = any(
-                _in_hcmc(candidate)
+                self._candidate_in_scope(candidate)
                 for candidate in candidates
                 if isinstance(candidate, dict)
             )
-            excluded = self._keywords("excluded_candidate_terms")
-            all_excluded = all(
-                any(
-                    term in _normalise(str(candidate.get("name") or ""))
-                    for term in excluded
-                )
-                for candidate in candidates
-                if isinstance(candidate, dict)
-            )
-            if not inside or all_excluded:
+            if not inside:
                 return GateDecision("skip", "out_of_hcmc", False, 0.1)
         if negative and not strong:
-            return GateDecision("skip", "negative_context", False, 0.2)
+            traffic_condition = hazard or congestion
+            if not (has_candidate and traffic_condition):
+                return GateDecision(
+                    "skip",
+                    "negative_context",
+                    False,
+                    0.2,
+                )
         if self._hot_active(source_id):
             if hazard or congestion or strong:
                 return GateDecision("call", "hot", False, 0.9)

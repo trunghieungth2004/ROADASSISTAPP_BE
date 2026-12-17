@@ -1,6 +1,9 @@
 import {STATUS_FLAGS} from "../constants/status";
 import * as flagRepository from "../repository/flagRepository";
+import {lineStringHitsCircles} from "../utils/geo";
 import {nearestSegmentAnywhere} from "./radio/segmentIndex";
+
+type HotspotKind = "blackspot" | "bottleneck" | "hotspot";
 
 type Hotspot = {
   key: string;
@@ -21,6 +24,37 @@ type Hotspot = {
   peakShare: number;
   blackspot: boolean;
   bottleneck: boolean;
+  kind: HotspotKind;
+  radiusMeters: number;
+};
+
+type RouteHotspot = Hotspot & {
+  distanceMeters: number;
+};
+
+type HotspotReport = {
+  generated: string;
+  window: {
+    days: number;
+    from: string;
+    to: string;
+  };
+  totals: {
+    flags: number;
+    counted: number;
+    hotspots: number;
+    radio: number;
+    user: number;
+    blackspots: number;
+    bottlenecks: number;
+  };
+  hotspots: Hotspot[];
+};
+
+type HotspotOptions = {
+  days?: number;
+  minCount?: number;
+  maxMeters?: number;
 };
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -30,6 +64,22 @@ const BLACKSPOT_ACCIDENTS = 2;
 const BOTTLENECK_CONGESTION = 3;
 const BOTTLENECK_SHARE = 0.5;
 const MAX_FLAGS = 5000;
+const ROUTE_MATCH_RADIUS_METERS = 60;
+const CACHE_MS = Math.max(
+  1000,
+  Number(process.env.HOTSPOT_CACHE_SECONDS ?? 300) * 1000,
+);
+
+const COUNTED_STATUSES = new Set<string>([
+  STATUS_FLAGS.CONFIRMED,
+  STATUS_FLAGS.LOCKED,
+  STATUS_FLAGS.EXPIRED,
+]);
+
+const hotspotCache = new Map<
+  string,
+  {at: number; report: HotspotReport}
+>();
 
 const moment = (value: unknown): number | null => {
   if (typeof value !== "string" || value === "") return null;
@@ -39,12 +89,8 @@ const moment = (value: unknown): number | null => {
 
 const counted = (flag: flagRepository.FlagRecord): boolean => {
   const status = String(flag.status ?? "");
-  if (status === STATUS_FLAGS.EXPIRED || status === STATUS_FLAGS.REJECTED) {
-    return false;
-  }
-  if (flag.source === "RADIO") return true;
-  return status === STATUS_FLAGS.CONFIRMED ||
-    status === STATUS_FLAGS.LOCKED;
+  if (status === STATUS_FLAGS.REJECTED) return false;
+  return COUNTED_STATUSES.has(status);
 };
 
 const peakWindow = (hours: number[]): {hour: number; share: number} => {
@@ -70,15 +116,30 @@ const bump = (map: Record<string, number>, key: string): void => {
   map[key] = (map[key] ?? 0) + 1;
 };
 
+const kindOf = (
+  accidents: number,
+  congestion: number,
+  peakShare: number,
+): HotspotKind => {
+  if (accidents >= BLACKSPOT_ACCIDENTS) return "blackspot";
+  if (congestion >= BOTTLENECK_CONGESTION &&
+    peakShare >= BOTTLENECK_SHARE) {
+    return "bottleneck";
+  }
+  return "hotspot";
+};
+
+const radiusFor = (kind: HotspotKind): number => {
+  if (kind === "blackspot") return 100;
+  if (kind === "bottleneck") return 120;
+  return 90;
+};
+
 const buildHotspots = async ({
   days = 30,
   minCount = 1,
   maxMeters = 300,
-}: {
-  days?: number;
-  minCount?: number;
-  maxMeters?: number;
-} = {}) => {
+}: HotspotOptions = {}): Promise<HotspotReport> => {
   const now = Date.now();
   const since = new Date(now - days * 24 * HOUR_MS).toISOString();
   const flags = await flagRepository.findSince(since, MAX_FLAGS);
@@ -144,6 +205,7 @@ const buildHotspots = async ({
     const peak = peakWindow(group.hours);
     const accidents = group.types.ACCIDENT ?? 0;
     const congestion = group.types.CONGESTION ?? 0;
+    const kind = kindOf(accidents, congestion, peak.share);
     hotspots.push({
       key: group.key,
       ...(group.segmentId ? {segmentId: group.segmentId} : {}),
@@ -161,9 +223,10 @@ const buildHotspots = async ({
       lastSeen: new Date(group.last).toISOString(),
       peakHour: peak.hour,
       peakShare: Number(peak.share.toFixed(3)),
-      blackspot: accidents >= BLACKSPOT_ACCIDENTS,
-      bottleneck: congestion >= BOTTLENECK_CONGESTION &&
-        peak.share >= BOTTLENECK_SHARE,
+      blackspot: kind === "blackspot",
+      bottleneck: kind === "bottleneck",
+      kind,
+      radiusMeters: radiusFor(kind),
     });
   }
   hotspots.sort((left, right) =>
@@ -192,5 +255,80 @@ const buildHotspots = async ({
   };
 };
 
-export {buildHotspots};
-export type {Hotspot};
+const cacheKey = (options: HotspotOptions): string =>
+  `${options.days ?? 30}:${options.minCount ?? 1}:` +
+  `${options.maxMeters ?? 300}`;
+
+const buildHotspotsCached = async (
+  options: HotspotOptions = {},
+): Promise<HotspotReport> => {
+  const key = cacheKey(options);
+  const cached = hotspotCache.get(key);
+  if (cached && Date.now() - cached.at < CACHE_MS) {
+    return cached.report;
+  }
+  const report = await buildHotspots(options);
+  hotspotCache.set(key, {at: Date.now(), report});
+  return report;
+};
+
+const clearHotspotCache = (): void => {
+  hotspotCache.clear();
+};
+
+const rankOf = (kind: HotspotKind): number => {
+  if (kind === "blackspot") return 3;
+  if (kind === "bottleneck") return 2;
+  return 1;
+};
+
+const routeHotspots = async (
+  geometry: unknown,
+  options: HotspotOptions = {days: 30, minCount: 2},
+): Promise<RouteHotspot[]> => {
+  const report = await buildHotspotsCached(options);
+  const byKey = new Map(report.hotspots.map((hotspot) => [
+    hotspot.key,
+    hotspot,
+  ]));
+  const zones = report.hotspots.map((hotspot) => ({
+    key: hotspot.key,
+    lat: hotspot.lat,
+    lng: hotspot.lng,
+    radiusMeters: ROUTE_MATCH_RADIUS_METERS,
+  }));
+  const hits = lineStringHitsCircles(geometry, zones);
+  return hits
+    .map((hit) => {
+      const hotspot = byKey.get(hit.key);
+      return hotspot ? {...hotspot, distanceMeters: hit.distanceMeters} : null;
+    })
+    .filter((item): item is RouteHotspot => item !== null)
+    .sort((left, right) =>
+      rankOf(right.kind) - rankOf(left.kind) ||
+      left.distanceMeters - right.distanceMeters,
+    )
+    .slice(0, 8);
+};
+
+const avoidZones = async (
+  keys: string[],
+  options: HotspotOptions = {days: 30, minCount: 2},
+): Promise<Hotspot[]> => {
+  if (keys.length === 0) return [];
+  const report = await buildHotspotsCached(options);
+  const wanted = new Set(keys);
+  return report.hotspots.filter((hotspot) => wanted.has(hotspot.key));
+};
+
+export {
+  buildHotspots,
+  buildHotspotsCached,
+  clearHotspotCache,
+  routeHotspots,
+  avoidZones,
+  Hotspot,
+  RouteHotspot,
+  HotspotReport,
+  HotspotKind,
+};

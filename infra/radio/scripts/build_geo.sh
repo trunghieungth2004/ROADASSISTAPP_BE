@@ -19,7 +19,8 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 "$PYTHON_BIN" "$ROOT/scripts/build_segments.py" \
   --pbf "$PBF" \
-  --output "$ROOT/data/hcmc_segments.json"
+  --output "$ROOT/data/hcmc_segments.json" \
+  --boundary "$BOUNDARY"
 
 "$PYTHON_BIN" "$ROOT/scripts/compact_segments.py" \
   --source "$ROOT/data/hcmc_segments.json" \

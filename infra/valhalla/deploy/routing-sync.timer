@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist routing weekly tile sync at 03:30 and 06:00
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/routing/MONITORING.md
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+OnCalendar=Sun *-*-* 06:00:00
+AccuracySec=1min
+Persistent=true
+Unit=routing-sync.service
+
+[Install]
+WantedBy=timers.target

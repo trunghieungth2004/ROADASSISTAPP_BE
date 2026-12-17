@@ -22,6 +22,7 @@ interface SteerInput {
   origin: LatLng;
   destination: LatLng;
   costing: string;
+  avoidTolls?: boolean;
   rings: Ring[];
   cluster: closureService.BlockingZone[];
   check: (geometry: unknown) => Promise<SteerCheck>;
@@ -201,6 +202,7 @@ const steerThroughCorridor = async (
           input.rings,
           1,
           input.costing,
+          {avoidTolls: input.avoidTolls},
         )
       )[0];
     } catch {

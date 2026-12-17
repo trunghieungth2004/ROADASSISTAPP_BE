@@ -131,6 +131,22 @@ describe("radio extract schema", () => {
     expect(candidates[0].ambiguous).toBe(false);
     expect(candidates[0].componentSpanMeters).toBe(0);
   });
+  it("accepts nullable locationPrecision on radio publish", () => {
+    const {error, value} = table.radioPublish.validate({
+      source: {station: "VOH3"},
+      incidents: [{
+        type: "FLOOD",
+        lat: 10.7997,
+        lng: 106.7218,
+        confidence: 0.95,
+        locationPrecision: "intersection",
+      }],
+    }, {stripUnknown: true});
+    expect(error).toBeUndefined();
+    expect((value as {
+      incidents: Array<{locationPrecision?: string}>;
+    }).incidents[0].locationPrecision).toBe("intersection");
+  });
 });
 
 describe("schemas reject invalid input", () => {
@@ -304,6 +320,28 @@ describe("schemas reject invalid input", () => {
     ).toBeDefined();
     expect(
       table.getRoute.validate({...base, stops: "nope"}).error,
+    ).toBeDefined();
+  });
+
+  it("getRoute accepts up to 10 avoid hotspot keys and rejects more", () => {
+    const base = {
+      originLat: 10.7,
+      originLng: 106.6,
+      destLat: 10.8,
+      destLng: 106.7,
+    };
+    const keys = Array.from({length: 10}, (_, index) => `seg:road#${index}`);
+    expect(
+      table.getRoute.validate({...base, avoidHotspots: keys}).error,
+    ).toBeUndefined();
+    expect(
+      table.getRoute.validate({
+        ...base,
+        avoidHotspots: [...keys, "seg:extra#0"],
+      }).error,
+    ).toBeDefined();
+    expect(
+      table.getRoute.validate({...base, avoidHotspots: "nope"}).error,
     ).toBeDefined();
   });
 

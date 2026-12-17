@@ -17,12 +17,19 @@ services:
       - ${RADIO_CONFIG_DIR:-./config}:/config:ro
     restart: unless-stopped
     stop_grace_period: 30s
+    mem_limit: ${RADIO_MEM_LIMIT:-4g}
+    cpus: ${RADIO_CPUS:-3.0}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"
+        - "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8090/health/live', timeout=3)); assert d.get('status') == 'ok'"
       interval: 30s
       timeout: 5s
       retries: 3
@@ -49,10 +56,23 @@ services:
       RADIO_MUSIC_THRESHOLD: ${RADIO_MUSIC_THRESHOLD:-0.95}
       RADIO_MUSIC_SPEECH_THRESHOLD: ${RADIO_MUSIC_SPEECH_THRESHOLD:-0.20}
       RADIO_MUSIC_PORT: 8093
+      RADIO_MUSIC_RETRY_SECONDS: ${RADIO_MUSIC_RETRY_SECONDS:-5}
+      RADIO_MUSIC_QUEUE_CACHE_SECONDS: ${RADIO_MUSIC_QUEUE_CACHE_SECONDS:-5}
+      RADIO_MUSIC_STALE_SECONDS: ${RADIO_MUSIC_STALE_SECONDS:-600}
+      RADIO_MUSIC_WATCHDOG_SECONDS: ${RADIO_MUSIC_WATCHDOG_SECONDS:-120}
+      RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS: ${RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS:-60}
     volumes:
       - ${RADIO_RUNTIME_DIR:-./runtime}:/data
       - ${RADIO_MODELS_DIR:-./models}:/models:ro
+      - /dev/bus/usb:/dev/bus/usb
     privileged: true
+    mem_limit: ${RADIO_MUSIC_MEM_LIMIT:-512m}
+    cpus: ${RADIO_MUSIC_CPUS:-1.0}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8093:8093"
     restart: unless-stopped
@@ -61,11 +81,11 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)"
+        - "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)); assert d.get('status') == 'online' and d.get('healthy') is True and d.get('device', {}).get('present')"
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 90s
 
   music-gate-cpu:
     profiles:
@@ -88,12 +108,33 @@ services:
       RADIO_MUSIC_THRESHOLD: ${RADIO_MUSIC_THRESHOLD:-0.95}
       RADIO_MUSIC_SPEECH_THRESHOLD: ${RADIO_MUSIC_SPEECH_THRESHOLD:-0.20}
       RADIO_MUSIC_PORT: 8093
+      RADIO_MUSIC_STALE_SECONDS: ${RADIO_MUSIC_STALE_SECONDS:-600}
+      RADIO_MUSIC_WATCHDOG_SECONDS: ${RADIO_MUSIC_WATCHDOG_SECONDS:-120}
+      RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS: ${RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS:-60}
+      RADIO_MUSIC_QUEUE_CACHE_SECONDS: ${RADIO_MUSIC_QUEUE_CACHE_SECONDS:-5}
     volumes:
       - ${RADIO_RUNTIME_DIR:-./runtime}:/data
       - ${RADIO_MODELS_DIR:-./models}:/models:ro
+    mem_limit: ${RADIO_MUSIC_MEM_LIMIT:-512m}
+    cpus: ${RADIO_MUSIC_CPUS:-1.0}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8093:8093"
     restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)); assert d.get('status') == 'online' and d.get('healthy') is True"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
 
   coral-monitor:
     profiles:
@@ -111,6 +152,7 @@ services:
       RADIO_CORAL_MONITOR_PORT: 8092
     volumes:
       - ${RADIO_MODELS_DIR:-./models}:/models:ro
+      - /dev/bus/usb:/dev/bus/usb
     privileged: true
     ports:
       - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8092:8092"
@@ -120,11 +162,11 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/health', timeout=3)"
+        - "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8092/health', timeout=3)); assert d.get('status') == 'online' and d.get('device', {}).get('present')"
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 90s
 
   coral-kws:
     profiles:
@@ -144,6 +186,7 @@ services:
     volumes:
       - ${RADIO_RUNTIME_DIR:-./runtime}:/data
       - ${RADIO_MODELS_DIR:-./models}:/models:ro
+      - /dev/bus/usb:/dev/bus/usb
     privileged: true
     ports:
       - "${RADIO_KWS_BIND_ADDR:-127.0.0.1}:8092:8092"
@@ -164,10 +207,59 @@ services:
   valhalla:
     profiles:
       - routing
+    image: ${VALHALLA_PI_IMAGE:-roadassist-valhalla-pi:local}
     build:
       context: ../valhalla
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.pi
     ports:
       - "127.0.0.1:8002:8002"
+    volumes:
+      - ${RADIO_RUNTIME_DIR:-./runtime}/valhalla:/data
     restart: unless-stopped
-    mem_limit: 4g
+    mem_limit: 3g
+    cpus: 2.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "curl -fsS http://127.0.0.1:8002/status >/dev/null || exit 1"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  caddy:
+    profiles:
+      - routing
+    image: caddy:2.10-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - ${VALHALLA_ENV_FILE:-./.valhalla.env}
+    volumes:
+      - ./config/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${RADIO_RUNTIME_DIR:-./runtime}/caddy:/data
+      - ${RADIO_RUNTIME_DIR:-./runtime}/caddy/config:/config
+    depends_on:
+      valhalla:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -q -O- http://127.0.0.1:2019/config/ >/dev/null || exit 1"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

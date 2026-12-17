@@ -2,12 +2,15 @@ import json
 import math
 import re
 import unicodedata
+from array import array
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 
 
 BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
-HCMC_BOUNDS = (10.3, 106.3, 11.2, 107.2)
+HCMC_BOUNDS = (8.62, 106.32, 11.51, 107.58)
+DEFAULT_BOUNDARY = Path(__file__).resolve().parents[1] / "data" / "hcmc_boundary.json"
 COMPONENT_LINK_METERS = 1500
 AMBIGUOUS_SPAN_METERS = 2000
 COMPONENT_ANCHOR_MAX_METERS = 5000
@@ -111,6 +114,36 @@ class HcmcBoundary:
                 return True
         return False
 
+    def intersects_points(self, points) -> bool:
+        for point in points or ():
+            try:
+                lat = float(point[0])
+                lng = float(point[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if self.contains(lat, lng):
+                return True
+        return False
+
+
+def boundary_path_for(gazetteer_path: str | None = None) -> str:
+    candidates = []
+    if gazetteer_path:
+        base = Path(gazetteer_path)
+        candidates.extend([
+            base.parent / "hcmc_boundary.json",
+            base.parent.parent / "hcmc_boundary.json",
+        ])
+    candidates.extend([
+        DEFAULT_BOUNDARY,
+        Path("/data/hcmc_boundary.json"),
+        Path("/app/data/hcmc_boundary.json"),
+    ])
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return str(DEFAULT_BOUNDARY)
+
 
 def load_hcmc_boundary(path: str) -> HcmcBoundary | None:
     try:
@@ -184,30 +217,108 @@ def component_span_meters(components) -> float:
     return span
 
 
-@dataclass(frozen=True)
 class GazetteerEntry:
-    name: str
-    aliases: tuple[str, ...]
-    lat: float
-    lng: float
-    kind: str
-    points: tuple[tuple[float, float], ...] = ()
-    components: tuple[tuple[tuple[float, float], ...], ...] = ()
-    ambiguous: bool = False
-    generic: bool = False
-    in_hcmc: bool = True
-    manual: bool = False
+    __slots__ = (
+        "name",
+        "aliases",
+        "lat",
+        "lng",
+        "kind",
+        "ambiguous",
+        "generic",
+        "in_hcmc",
+        "manual",
+        "_points_flat",
+        "_components_flat",
+        "_component_offsets",
+    )
 
-    def __post_init__(self) -> None:
-        if not self.points:
-            object.__setattr__(self, "points", ((self.lat, self.lng),))
-        if not self.components:
-            object.__setattr__(
-                self,
-                "components",
-                split_components(self.points),
-            )
+    def __init__(
+        self,
+        name: str,
+        aliases: tuple[str, ...],
+        lat: float,
+        lng: float,
+        kind: str = "place",
+        points: tuple[tuple[float, float], ...] = (),
+        components: tuple[tuple[tuple[float, float], ...], ...] = (),
+        ambiguous: bool = False,
+        generic: bool = False,
+        in_hcmc: bool = True,
+        manual: bool = False,
+    ) -> None:
+        self.name = name
+        self.aliases = tuple(aliases)
+        self.lat = float(lat)
+        self.lng = float(lng)
+        self.kind = kind
+        self.ambiguous = bool(ambiguous)
+        self.generic = bool(generic)
+        self.in_hcmc = bool(in_hcmc)
+        self.manual = bool(manual)
+        packed_points = tuple(points) if points else ((self.lat, self.lng),)
+        self._points_flat = array(
+            "d",
+            (
+                float(value)
+                for point in packed_points
+                for value in (point[0], point[1])
+            ),
+        )
+        packed_components = (
+            tuple(tuple(component) for component in components if component)
+            if components
+            else split_components(packed_points)
+        )
+        if not packed_components and packed_points:
+            packed_components = (packed_points,)
+        self._components_flat = array(
+            "d",
+            (
+                float(value)
+                for component in packed_components
+                for point in component
+                for value in (point[0], point[1])
+            ),
+        )
+        offsets = [0]
+        total = 0
+        for component in packed_components:
+            total += len(component)
+            offsets.append(total)
+        self._component_offsets = tuple(offsets)
 
+    @property
+    def points(self) -> tuple[tuple[float, float], ...]:
+        values = self._points_flat
+        return tuple(
+            (values[index], values[index + 1])
+            for index in range(0, len(values), 2)
+        )
+
+    @property
+    def components(self) -> tuple[tuple[tuple[float, float], ...], ...]:
+        values = self._components_flat
+        result = []
+        offsets = self._component_offsets
+        for start, end in zip(offsets, offsets[1:]):
+            result.append(tuple(
+                (values[index], values[index + 1])
+                for index in range(start * 2, end * 2, 2)
+            ))
+        return tuple(result)
+
+    def point_count(self) -> int:
+        return len(self._points_flat) // 2
+
+    def component_count(self) -> int:
+        return max(0, len(self._component_offsets) - 1)
+
+    def __repr__(self) -> str:
+        return (
+            f"GazetteerEntry(name={self.name!r}, lat={self.lat}, "
+            f"lng={self.lng}, kind={self.kind!r})"
+        )
 
 def base_name(value: str) -> str:
     text = normalise(value)
@@ -326,9 +437,17 @@ class Gazetteer:
         return south <= lat <= north and west <= lng <= east
 
     def match(self, text: str, limit: int = 8) -> list[GazetteerMatch]:
+        from .validation import is_non_location_label
+
         haystack = f" {normalise(text)} "
         matches: list[GazetteerMatch] = []
         for entry in self.entries:
+            if is_non_location_label(
+                entry.name,
+                entry.kind,
+                entry.manual,
+            ):
+                continue
             best_alias = ""
             best_score = 0.0
             for alias in entry.aliases:

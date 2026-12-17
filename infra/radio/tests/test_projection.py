@@ -190,8 +190,79 @@ class ProjectionTests(unittest.TestCase):
             self.store.since(0, view="raw")["incidents"],
         )
         meta = projection.meta()
-        self.assertEqual(meta["schema"], "2")
+        self.assertEqual(meta["schema"], "3")
         self.assertEqual(meta["seq"], "1")
+
+    def test_incremental_sync_matches_full_rebuild(self):
+        self.record()
+        records = self.store.since(0, view="raw")["incidents"]
+        projection = IncidentProjection(self.directory.name)
+        first = projection.sync(records)
+        self.assertTrue(first["rebuilt"])
+        self.record()
+        updated = self.store.since(0, view="raw")["incidents"]
+        second = projection.sync(updated)
+        self.assertFalse(second["rebuilt"])
+        self.assertGreater(second["changed"], 0)
+        third = projection.sync(updated)
+        self.assertEqual(third["changed"], 0)
+        fresh = IncidentProjection(
+            self.directory.name,
+            os.path.join(self.directory.name, "fresh.db"),
+        )
+        fresh.rebuild(updated)
+        raw = projection.records(0, view="raw")
+        fresh_raw = fresh.records(0, view="raw")
+        raw.pop("builtAt", None)
+        fresh_raw.pop("builtAt", None)
+        self.assertEqual(raw, fresh_raw)
+        self.assertEqual(projection.events(), fresh.events())
+
+    def test_incremental_sync_removes_trimmed_records(self):
+        self.record()
+        self.record()
+        records = self.store.since(0, view="raw")["incidents"]
+        projection = IncidentProjection(self.directory.name)
+        projection.sync(records)
+        projection.sync(records[1:])
+        raw = projection.records(0, view="raw")
+        self.assertEqual([item["seq"] for item in raw["incidents"]], [2])
+        self.assertEqual(raw["summary"]["raw"], 1)
+
+    def test_event_union_respects_diameter_cap(self):
+        from app.projection import build_events
+
+        records = []
+        for index in range(8):
+            records.append({
+                "seq": index + 1,
+                "ts": f"2026-12-15T00:0{index}:00+00:00",
+                "source": "voh3",
+                "type": "CONGESTION",
+                "candidateState": "confirmed",
+                "clusterId": f"incident-{index + 1}",
+                "batchId": "same-batch",
+                "matchedLabel": "Trường Chinh",
+                "lat": 10.80 + index * 0.0027,
+                "lng": 106.62,
+                "confidence": 0.95,
+            })
+        events = build_events(records)
+        self.assertGreater(len(events), 1)
+        from app.geocode import haversine_meters
+        for event in events:
+            points = [
+                (item["lat"], item["lng"])
+                for item in event["locations"]
+            ]
+            for index, first in enumerate(points):
+                for second in points[index + 1:]:
+                    self.assertLessEqual(
+                        haversine_meters(
+                            first[0], first[1], second[0], second[1],
+                        ),
+                        1500.0,
+                    )
 
     def test_on_change_rebuilds_projection(self):
         projection = IncidentProjection(self.directory.name)
@@ -280,8 +351,8 @@ class OverrideTests(unittest.TestCase):
                 "type": "ACCIDENT",
                 "matchedLabel": "Nguyễn Tất Thành",
                 "kind": "road",
-                "lat": 10.7456145,
-                "lng": 106.8669758,
+                "lat": 10.7579,
+                "lng": 106.7162,
                 "confidence": 0.95,
                 "cleared": False,
                 "quote": "va chạm trên nguyễn tất thành",

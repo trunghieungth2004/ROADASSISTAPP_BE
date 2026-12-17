@@ -3,14 +3,21 @@ import * as routingCacheRepository from
 import * as activeRouteRepository from
   "../repository/activeRouteRepository";
 import * as userRepository from "../repository/userRepository";
+import * as routingActivityRepository from
+  "../repository/routingActivityRepository";
 import * as closureService from "./closureService";
-import {postRoutes, dedupeRoutes, costingForMode} from
+import * as hotspotService from "./hotspotService";
+import * as tollService from "./toll/tollService";
+import {TollProviderError} from "./toll/errors";
+import type {TollGeometry, TollQuote} from "./toll/types";
+import {postRoutes, dedupeRoutes, costingForMode, circleToRing} from
   "../utils/valhalla";
-import type {LatLng} from "../utils/valhalla";
+import type {LatLng, Ring} from "../utils/valhalla";
 import {
   NotFoundError,
   RouteBlockedError,
   WidthBlockedError,
+  AvoidBlockedError,
   isConflictError,
 } from "./routing/errors";
 import type {BaseRoute, RouteList, RouteOption} from "./routing/types";
@@ -21,6 +28,7 @@ import {
 } from "./routing/detour";
 import {probeWidth, toWidthZone, withTightZones} from "./routing/widthGate";
 import {logWarn} from "../utils/logger";
+import {extractLineCoords} from "../utils/geo";
 
 const MAX_ROUTE_OPTIONS = 5;
 
@@ -59,18 +67,24 @@ const buildKey = (
   stops: LatLng[],
   widthBucket: string,
   costing: string,
+  avoid: string[] = [],
+  avoidTolls: boolean = false,
 ): string => {
+  const avoidSuffix = avoid.length > 0 ?
+    `:avoid=${[...avoid].sort().join(",")}` :
+    "";
+  const suffix = `${avoidSuffix}${avoidTolls ? ":avoidTolls=1" : ""}`;
   if (stops.length === 0) {
     const origin = pointKey(originLat, originLng);
     const dest = pointKey(destLat, destLng);
-    return `${origin}:${dest}:${widthBucket}:${costing}`;
+    return `${origin}:${dest}:${widthBucket}:${costing}${suffix}`;
   }
   const legs = [
     pointKey(originLat, originLng),
     ...stops.map((s) => pointKey(s.lat, s.lng)),
     pointKey(destLat, destLng),
   ];
-  return `${legs.join(";")}:${widthBucket}:${costing}`;
+  return `${legs.join(";")}:${widthBucket}:${costing}${suffix}`;
 };
 
 const parseGeometry = (stored: unknown): unknown => {
@@ -176,6 +190,10 @@ const buildPrimary = async ({
   key,
   userId,
   source,
+  avoidRings,
+  avoidZones,
+  avoidKeys,
+  avoidTolls,
 }: {
   base: BaseRoute;
   originLat: number;
@@ -188,6 +206,10 @@ const buildPrimary = async ({
   key: string;
   userId: string;
   source: string;
+  avoidRings: Ring[];
+  avoidZones: hotspotService.Hotspot[];
+  avoidKeys: string[];
+  avoidTolls?: boolean;
 }): Promise<RouteOption> => {
   const {blocking: zones, warnings} = await closureService.analyzeRoute(
     base.geometry,
@@ -220,6 +242,10 @@ const buildPrimary = async ({
     baseSteps: base.steps,
     blocking: zones,
     warnings,
+    avoidRings,
+    avoidZones,
+    avoidKeys,
+    avoidTolls,
   });
 };
 
@@ -235,6 +261,10 @@ const buildAlternative = async ({
   key,
   userId,
   source,
+  avoidRings,
+  avoidZones,
+  avoidKeys,
+  avoidTolls,
 }: {
   base: BaseRoute;
   originLat: number;
@@ -247,6 +277,10 @@ const buildAlternative = async ({
   key: string;
   userId: string;
   source: string;
+  avoidRings: Ring[];
+  avoidZones: hotspotService.Hotspot[];
+  avoidKeys: string[];
+  avoidTolls?: boolean;
 }): Promise<RouteOption | null> => {
   const {blocking: zones, warnings} = await closureService.analyzeRoute(
     base.geometry,
@@ -299,8 +333,15 @@ const buildAlternative = async ({
       baseSteps: base.steps,
       blocking: zones,
       warnings,
+      avoidRings,
+      avoidZones,
+      avoidKeys,
+      avoidTolls,
     });
   } catch (err) {
+    if (err instanceof AvoidBlockedError) {
+      return null;
+    }
     if (err instanceof RouteBlockedError) {
       logBlocked("alt-detour-failed", {key, userId, zones: err.errors});
       return {
@@ -317,6 +358,97 @@ const buildAlternative = async ({
   }
 };
 
+const resolveAvoid = async (
+  avoidHotspots?: string[],
+): Promise<{
+  avoid: string[];
+  avoidZones: hotspotService.Hotspot[];
+  avoidRings: Ring[];
+}> => {
+  const avoid = [...new Set(
+    (avoidHotspots ?? []).filter(
+      (item): item is string => typeof item === "string" && item !== "",
+    ),
+  )].slice(0, 10);
+  const avoidZones = avoid.length > 0 ?
+    await hotspotService.avoidZones(avoid) :
+    [];
+  if (avoid.length > 0 && avoidZones.length !== avoid.length) {
+    throw new AvoidBlockedError(avoid);
+  }
+  return {
+    avoid,
+    avoidZones,
+    avoidRings: avoidZones.map((zone) =>
+      circleToRing(zone.lat, zone.lng, zone.radiusMeters),
+    ),
+  };
+};
+
+const attachTolls = async ({
+  routes,
+  points,
+  mode,
+  vehicleType,
+  avoidTolls,
+  includeTolls,
+  key,
+  userId,
+}: {
+  routes: RouteOption[];
+  points: LatLng[];
+  mode?: string;
+  vehicleType?: string;
+  avoidTolls?: boolean;
+  includeTolls?: boolean;
+  key: string;
+  userId: string;
+}): Promise<RouteOption[]> => {
+  if (includeTolls === false) return routes;
+  try {
+    const quote = await tollService.quoteForRoute({
+      points,
+      mode,
+      vehicleType,
+      avoidTolls,
+    });
+    if (!quote || !routes[0]) return routes;
+    return routes.map((route, index) =>
+      index === 0 ? {...route, tolls: quote} : route,
+    );
+  } catch (error) {
+    logWarn("routing", "toll-quote-failed", {
+      key,
+      userId,
+      status: (error as {statusCode?: unknown})?.statusCode,
+    });
+    return routes;
+  }
+};
+
+const attachRouteHotspots = async (
+  routes: RouteOption[],
+  avoid: string[],
+  avoidZones: hotspotService.Hotspot[],
+): Promise<RouteOption[]> => {
+  let next = await Promise.all(routes.map(async (route) => ({
+    ...route,
+    hotspots: await hotspotService
+      .routeHotspots(route.geometry, {days: 30, minCount: 2})
+      .catch(() => []),
+  })));
+  if (avoid.length === 0) return next;
+  if (avoidZones.length !== avoid.length) {
+    throw new AvoidBlockedError(avoid);
+  }
+  const selected = new Set(avoid);
+  next = next.filter((route) =>
+    !(route.hotspots ?? []).some((hotspot) => selected.has(hotspot.key)),
+  );
+  if (next.length === 0) throw new AvoidBlockedError(avoid);
+  return next;
+};
+
 const getRoute = async ({
   userId,
   originLat,
@@ -327,6 +459,9 @@ const getRoute = async ({
   width,
   vehicleType,
   mode,
+  avoidHotspots,
+  avoidTolls,
+  includeTolls,
 }: {
   userId: string;
   originLat: number;
@@ -337,15 +472,24 @@ const getRoute = async ({
   width?: number;
   vehicleType?: string;
   mode?: string;
+  avoidHotspots?: string[];
+  avoidTolls?: boolean;
+  includeTolls?: boolean;
 }): Promise<RouteList> => {
   const user = await userRepository.findById(userId);
   if (!user) throw new NotFoundError("User not found");
 
   const stopList = stops ?? [];
+  const controls: LatLng[] = [
+    {lat: originLat, lng: originLng},
+    ...stopList,
+    {lat: destLat, lng: destLng},
+  ];
   const foot = mode === "foot";
   const effectiveWidth = foot ? undefined : width;
   const widthBucket = foot ? "FOOT" : widthToBucket(effectiveWidth);
   const costing = costingForMode(mode, vehicleType);
+  const {avoid, avoidZones, avoidRings} = await resolveAvoid(avoidHotspots);
   const key = buildKey(
     originLat,
     originLng,
@@ -354,6 +498,8 @@ const getRoute = async ({
     stopList,
     widthBucket,
     costing,
+    avoid,
+    avoidTolls === true,
   );
 
   const existing = await routingCacheRepository.findExisting(key);
@@ -372,15 +518,30 @@ const getRoute = async ({
     }
   }
   if (!cached) {
-    const controls: LatLng[] = [
-      {lat: originLat, lng: originLng},
-      ...stopList,
-      {lat: destLat, lng: destLng},
-    ];
-    const raw =
-      stopList.length === 0 ?
-        await postRoutes(controls, [], MAX_ROUTE_OPTIONS, costing) :
-        await postRoutes(controls, [], 1, costing);
+    let raw;
+    try {
+      raw =
+        stopList.length === 0 ?
+          await postRoutes(
+            controls,
+            avoidRings,
+            MAX_ROUTE_OPTIONS,
+            costing,
+            {avoidTolls},
+          ) :
+          await postRoutes(
+            controls,
+            avoidRings,
+            1,
+            costing,
+            {avoidTolls},
+          );
+    } catch (error) {
+      if (avoidRings.length > 0) {
+        throw new AvoidBlockedError(avoid);
+      }
+      throw error;
+    }
     bases = raw.map((r) => ({
       geometry: r.geometry,
       distanceMeters: r.distanceMeters,
@@ -414,6 +575,10 @@ const getRoute = async ({
     key,
     userId,
     source,
+    avoidRings,
+    avoidZones,
+    avoidKeys: avoid,
+    avoidTolls,
   }).catch((err: unknown) => {
     if (!isConflictError(err)) throw err;
 
@@ -438,6 +603,10 @@ const getRoute = async ({
       key,
       userId,
       source,
+      avoidRings,
+      avoidZones,
+      avoidKeys: avoid,
+      avoidTolls,
     });
     if (option) options.push(option);
   }
@@ -468,8 +637,110 @@ const getRoute = async ({
       throw new RouteBlockedError([]);
     }
   }
-  await recordActiveRoute(key, userId, options[0].geometry);
-  return {cached, routes: dedupeRoutes<RouteOption>(options)};
+  let routes = dedupeRoutes<RouteOption>(options);
+  routes = await attachRouteHotspots(routes, avoid, avoidZones);
+  if (routes.length === 0) throw new RouteBlockedError([]);
+  routes = await attachTolls({
+    routes,
+    points: controls,
+    mode,
+    vehicleType,
+    avoidTolls,
+    includeTolls,
+    key,
+    userId,
+  });
+  await recordActiveRoute(key, userId, routes[0].geometry);
+  const topRoute = routes[0];
+  if (topRoute) {
+    const coords = extractLineCoords(topRoute.geometry);
+    let bounds: Record<string, number> | null = null;
+    if (coords.length > 0) {
+      const lngs = coords.map(([lng]) => lng);
+      const lats = coords.map(([, lat]) => lat);
+      bounds = {
+        south: Math.min(...lats),
+        west: Math.min(...lngs),
+        north: Math.max(...lats),
+        east: Math.max(...lngs),
+      };
+    }
+    await routingActivityRepository.record({
+      origin: {lat: originLat, lng: originLng},
+      destination: {lat: destLat, lng: destLng},
+      stops: stopList,
+      width: effectiveWidth ?? null,
+      costing,
+      cached,
+      routeCount: routes.length,
+      primary: {
+        distanceMeters: topRoute.distanceMeters ?? null,
+        durationSeconds: topRoute.durationSeconds ?? null,
+        source: topRoute.source,
+        hazards: Array.isArray(topRoute.hazards) ? topRoute.hazards.length : 0,
+        warnings: Array.isArray(topRoute.warnings) ? topRoute.warnings.length : 0,
+        hotspots: Array.isArray(topRoute.hotspots) ? topRoute.hotspots.length : 0,
+        steps: Array.isArray(topRoute.steps) ? topRoute.steps.slice(0, 60) : [],
+        bounds,
+      },
+    }).catch(() => undefined);
+  }
+  return {cached, routes};
+};
+
+const quoteTolls = async ({
+  originLat,
+  originLng,
+  destLat,
+  destLng,
+  stops,
+  geometry,
+  vehicleType,
+  mode,
+  avoidTolls,
+}: {
+  originLat: number;
+  originLng: number;
+  destLat: number;
+  destLng: number;
+  stops?: LatLng[];
+  geometry?: TollGeometry;
+  vehicleType?: string;
+  mode?: string;
+  avoidTolls?: boolean;
+}): Promise<TollQuote> => {
+  if (!tollService.isTollApplicable(mode, vehicleType)) {
+    return tollService.policyQuote(mode, vehicleType);
+  }
+  if (geometry) {
+    const quote = await tollService.quoteForGeometry({
+      geometry,
+      originLat,
+      originLng,
+      destLat,
+      destLng,
+      stops,
+      mode,
+      vehicleType,
+      avoidTolls,
+    });
+    if (quote) return quote;
+  }
+  const points: LatLng[] = [
+    {lat: originLat, lng: originLng},
+    ...(stops ?? []),
+    {lat: destLat, lng: destLng},
+  ];
+  const quote = await tollService.quoteForRoute({
+    points,
+    mode,
+    vehicleType,
+    avoidTolls,
+  });
+  if (!quote) {
+    throw new TollProviderError("Toll service unavailable", 503, false);
+  }
+  return quote;
 };
 
 const sweepActiveRoutes = async (): Promise<number> => {
@@ -478,6 +749,7 @@ const sweepActiveRoutes = async (): Promise<number> => {
 
 export {
   getRoute,
+  quoteTolls,
   sweepActiveRoutes,
   widthToBucket,
   MAX_EXTRA_DISTANCE_METERS,

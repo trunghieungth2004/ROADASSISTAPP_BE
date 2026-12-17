@@ -22,7 +22,7 @@ npm run build               # tsc
 
 `firebase.json` predeploy runs `lint` + `build` + `test:all`, so `firebase deploy --only functions` aborts if any test is red. See [Testing](./documentation/operations/TESTING.md) for the harness layout.
 
-Local emulators: Firestore `localhost:8080`, Auth `localhost:9099`, Storage `localhost:9199` (see `firebase.json`).
+Local emulators: Firestore `localhost:8081`, Auth `localhost:9099`, Storage `localhost:9199` (see `firebase.json`). Integration tests run through `firebase emulators:exec`, which starts and tears down the emulators around Jest.
 
 ## Base URL
 

@@ -17,6 +17,13 @@ export default (
     routingController.getRoute,
   );
   app.post(
+    "/routes/tolls",
+    requireAuth,
+    requireService(SERVICE_ROLE.RIDER),
+    validate({body: schemas.tollQuote}),
+    routingController.getTollQuote,
+  );
+  app.post(
     "/routes/sweep",
     writeLimited,
     requireAuth,

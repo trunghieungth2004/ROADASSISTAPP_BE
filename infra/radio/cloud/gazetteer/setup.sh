@@ -15,7 +15,7 @@ SCHEDULER="${RADIO_GAZETTEER_SCHEDULER:-radio-gazetteer-refresh}"
 CRON="${RADIO_GAZETTEER_CRON:-30 0 * * 0}"
 TIMEZONE="${RADIO_GAZETTEER_TIMEZONE:-Asia/Ho_Chi_Minh}"
 OSM_URL="${RADIO_GAZETTEER_OSM_URL:-https://download.geofabrik.de/asia/vietnam-latest.osm.pbf}"
-TAG="builder-$(sha256sum "$ROOT/cloud/gazetteer/Dockerfile" "$ROOT/cloud/gazetteer/refresh.py" "$ROOT/cloud/gazetteer/requirements.txt" "$ROOT/cloud/gazetteer/setup.sh" "$ROOT/scripts/build_gazetteer.py" "$ROOT/scripts/validate_gazetteer.py" "$ROOT/scripts/requirements-gazetteer.txt" "$ROOT/app/geocode.py" | sha256sum | cut -c1-12)"
+TAG="builder-$(sha256sum "$ROOT/cloud/gazetteer/Dockerfile" "$ROOT/cloud/gazetteer/refresh.py" "$ROOT/cloud/gazetteer/requirements.txt" "$ROOT/cloud/gazetteer/setup.sh" "$ROOT/scripts/build_gazetteer.py" "$ROOT/scripts/validate_gazetteer.py" "$ROOT/scripts/requirements-gazetteer.txt" "$ROOT/app/geocode.py" "$ROOT/app/validation.py" "$ROOT/data/hcmc_boundary.json" | sha256sum | cut -c1-12)"
 IMAGE="${RADIO_GAZETTEER_IMAGE:-${LOCATION}-docker.pkg.dev/${PROJECT}/${REPO}/radio-gazetteer-${TAG}}"
 
 run() {

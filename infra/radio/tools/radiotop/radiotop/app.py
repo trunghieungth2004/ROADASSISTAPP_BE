@@ -1,15 +1,17 @@
+import sys
+import threading
+import time
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from rich.text import Text
 from textual import work
 from textual.content import Content
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
+from textual.containers import Horizontal
 from textual.widgets import (
-    Button,
     DataTable,
     Footer,
     RichLog,
@@ -18,75 +20,44 @@ from textual.widgets import (
     TabPane,
 )
 
+for parent in Path(__file__).resolve().parents:
+    if (parent / "tui_common").is_dir():
+        if str(parent) not in sys.path:
+            sys.path.insert(0, str(parent))
+        break
+
+from tui_common import (
+    APP_THEME,
+    BASE_CSS,
+    ConfirmScreen,
+    DialogScreen,
+    HelpScreen,
+    age_seconds,
+    coral_resources_text,
+    duration_text,
+    fetch_fan_status,
+    format_timestamp,
+    human_bytes,
+    pi_resources_text,
+    radio_service_text,
+    relative_age,
+    should_stack_resources,
+    sparkline,
+    tz_label,
+)
+
 from .client import RadioClient, RadioError
 
 
-BLOCKS = "▁▂▃▄▅▆▇█"
-
-
-def tz_label(offset_hours: float) -> str:
-    if offset_hours == 0:
-        return "UTC"
-    sign = "+" if offset_hours > 0 else "-"
-    value = abs(offset_hours)
-    text = f"{value:g}"
-    return f"UTC{sign}{text}"
-
-
-def format_timestamp(value, offset_hours: float) -> str:
-    if not isinstance(value, str) or not value:
-        return ""
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return value
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    moment = moment + timedelta(hours=offset_hours)
-    return f"{moment.strftime('%Y-%m-%d %H:%M:%S')} {tz_label(offset_hours)}"
-
-
-def sparkline(values: list[float], width: int = 24) -> str:
-    if not values:
-        return "·" * min(width, 8)
-    recent = values[-width:]
-    peak = max(recent) or 1
-    return "".join(
-        BLOCKS[min(len(BLOCKS) - 1, int(value / peak * (len(BLOCKS) - 1)))]
-        for value in recent
-    )
-
-
-def human_bytes(value: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} GB"
-
-
 def segment_age_seconds(value) -> int | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return max(
-        0,
-        int((datetime.now(timezone.utc) - moment).total_seconds()),
-    )
+    return age_seconds(value)
 
 
 def segment_age(value) -> str:
     seconds = segment_age_seconds(value)
     if seconds is None:
         return "never"
-    if seconds < 60:
-        return f"{seconds}s"
-    if seconds < 3600:
-        return f"{seconds // 60}m"
-    return f"{seconds // 3600}h"
+    return duration_text(seconds)
 
 
 def is_fallback(record: dict) -> bool:
@@ -111,15 +82,24 @@ class HeaderBar(Static):
         health: dict,
         error: str | None = None,
         tz_offset: float = 0,
+        updated_seconds: float | None = None,
     ) -> None:
-        if error:
-            self.update(Content.assemble(
-                (" RADIO ", "bold reverse"),
-                ("  ", ""),
-                (error, "bold red"),
+        if not health:
+            parts: list[tuple[str, str]] = [
+                (" RADIOTOP ", "bold reverse"),
+            ]
+            if error:
+                parts.extend([
+                    ("  error:", "dim"),
+                    (str(error)[:100], "bold red"),
+                ])
+            else:
+                parts.append(("  waiting for health", "dim"))
+            parts.extend([
                 ("  tz:", "dim"),
                 (tz_label(tz_offset), "bold"),
-            ))
+            ])
+            self.update(Content.assemble(*parts))
             return
         gate = (health.get("extractor") or {}).get("gate") or {}
         queue = health.get("queue") or {}
@@ -156,8 +136,8 @@ class HeaderBar(Static):
                 )
             elif int(cadence.get("gapsLastHour", 0)) > 0:
                 alerts.append(f"{label} {cadence.get('gapsLastHour')} gaps/h")
-        parts: list[tuple[str, str]] = [
-            (" RADIO ", "bold reverse"),
+        parts = [
+            (" RADIOTOP ", "bold reverse"),
             ("  gate:", "dim"),
             (str(gate.get("mode", "?")), "bold"),
             ("  publish:", "dim"),
@@ -171,17 +151,24 @@ class HeaderBar(Static):
                 "bold",
             ),
         ]
-        publish = health.get("publishQueue") or {}
+        publish_queue = health.get("publishQueue") or {}
+        publish = health.get("publish") or {}
         if publish:
-            publish_text = (
-                f"{publish.get('pending', 0)}p/"
-                f"{publish.get('failed', 0)}f"
-            )
             parts.extend([
                 ("  pub:", "dim"),
                 (
-                    publish_text,
-                    "bold yellow" if int(publish.get("failed") or 0) else "bold",
+                    f"{publish.get('published', 0)} ok/"
+                    f"{publish.get('apiErrors', 0)} err",
+                    "bold yellow" if int(publish.get("apiErrors") or 0) else "bold",
+                ),
+            ])
+        elif publish_queue:
+            parts.extend([
+                ("  pubq:", "dim"),
+                (
+                    f"{publish_queue.get('pending', 0)}p/"
+                    f"{publish_queue.get('failed', 0)}f",
+                    "bold yellow" if int(publish_queue.get("failed") or 0) else "bold",
                 ),
             ])
         if alerts:
@@ -194,73 +181,39 @@ class HeaderBar(Static):
             ])
         host = health.get("host") or {}
         uptime = float(host.get("uptimeSeconds") or 0)
-        fallback = int((health.get("today") or {}).get("fallback") or 0)
+        today = health.get("today") or {}
+        fallback = int(today.get("fallback") or 0)
+        rate = today.get("fallbackRate")
         parts.extend([
             ("  up:", "dim"),
             (f"{uptime / 3600:.1f}h", "bold"),
         ])
-        if fallback:
+        if today:
+            rate_text = (
+                f"{fallback} ({float(rate) * 100:.0f}%)"
+                if isinstance(rate, (int, float)) else str(fallback)
+            )
             parts.extend([
                 ("  fb:", "dim"),
-                (str(fallback), "bold yellow"),
+                (rate_text, "bold yellow" if fallback else "bold green"),
             ])
         parts.extend([
             ("  tz:", "dim"),
             (tz_label(tz_offset), "bold"),
         ])
-        self.update(Content.assemble(*parts))
-
-
-class ResourceBar(Static):
-    def update_health(self, health: dict, error: str | None = None) -> None:
-        if error:
-            self.update(Content.assemble((" RESOURCES ", "bold reverse"), ("  ", ""), (error, "bold red")))
-            return
-        host = health.get("host") or {}
-        res = host.get("resources") or {}
-        if not res:
-            self.update(Content.assemble((" RESOURCES ", "bold reverse"), ("  waiting for host metrics", "dim")))
-            return
-        cpu = res.get("cpuPercent")
-        load = res.get("load") or {}
-        memory = res.get("memory") or {}
-        data = res.get("dataDisk") or {}
-        temp = res.get("temperatureC")
-        fan = res.get("fan") or {}
-        throttled = str(res.get("throttled") or "")
-        queue = health.get("queue") or {}
-        oldest = segment_age_seconds(queue.get("oldestPending"))
-        cpu_style = "bold red" if isinstance(cpu, (int, float)) and cpu >= 90 else "bold"
-        mem_pct = memory.get("usedPercent")
-        mem_style = "bold red" if isinstance(mem_pct, (int, float)) and mem_pct >= 85 else "bold"
-        disk_pct = data.get("usedPercent")
-        disk_style = "bold red" if isinstance(disk_pct, (int, float)) and disk_pct >= 85 else "bold"
-        temp_style = "bold red" if isinstance(temp, (int, float)) and temp >= 80 else "bold yellow" if isinstance(temp, (int, float)) and temp >= 70 else "bold"
-        queue_style = "bold red" if oldest is not None and oldest >= 900 else "bold yellow" if oldest is not None and oldest >= 300 else "bold"
-        parts: list[tuple[str, str]] = [
-            (" RESOURCES ", "bold reverse"),
-            ("  cpu:", "dim"),
-            (f"{cpu:.1f}%" if isinstance(cpu, (int, float)) else "?", cpu_style),
-            ("  load:", "dim"),
-            (f"{load.get('one', 0):.2f}/{load.get('five', 0):.2f}/{load.get('fifteen', 0):.2f}", "bold"),
-            ("  ram:", "dim"),
-            (f"{mem_pct:.0f}%" if isinstance(mem_pct, (int, float)) else "?", mem_style),
-            ("  disk:", "dim"),
-            (f"{disk_pct:.0f}%" if isinstance(disk_pct, (int, float)) else "?", disk_style),
-        ]
-        if temp is not None:
-            parts.extend([("  temp:", "dim"), (f"{temp:.1f}C", temp_style)])
-        if fan.get("rpm") is not None:
-            parts.extend([("  fan:", "dim"), (f"{fan['rpm']}rpm", "bold")])
-        if throttled:
+        if updated_seconds is not None:
+            freshness = "bold red" if error else (
+                "bold yellow" if updated_seconds > 15 else "dim"
+            )
             parts.extend([
-                ("  throttle:", "dim"),
-                (throttled, "bold red" if throttled not in ("0x0", "0") else "bold green"),
+                ("  updated:", "dim"),
+                (duration_text(updated_seconds), freshness),
             ])
-        parts.extend([
-            ("  queue:", "dim"),
-            (segment_age(queue.get("oldestPending")), queue_style),
-        ])
+        if error:
+            parts.extend([
+                ("  error:", "dim"),
+                (str(error)[:80], "bold red"),
+            ])
         self.update(Content.assemble(*parts))
 
 
@@ -327,13 +280,19 @@ class ProviderBar(Static):
             cloudflare.get("calls") or 0,
         )
         incident_count = int(today.get("incidents", 0) or 0)
-        today_text = (
-            f"{incident_count} "
-            f"{'incident' if incident_count == 1 else 'incidents'}"
-            f"  ACC {today.get('accident', 0)}"
-            f"  CON {today.get('congestion', 0)}"
-            f"  FLOOD {today.get('flood', 0)}"
-            f"  OBS {today.get('obstruction', 0)}"
+        fallback_rate = today.get("fallbackRate")
+        fallback_reasons = today.get("fallbackReasons") or {}
+        fallback_text = (
+            f"{float(fallback_rate) * 100:.1f}%"
+            if isinstance(fallback_rate, (int, float)) else "-"
+        )
+        reason_text = " ".join(
+            f"{key}:{value}" for key, value in fallback_reasons.items()
+        )
+        fallback_style = (
+            "bold yellow"
+            if isinstance(fallback_rate, (int, float)) and fallback_rate > 0.25
+            else "bold green"
         )
         self.update(Content.assemble(
             (" LLM ", "bold reverse"),
@@ -341,25 +300,35 @@ class ProviderBar(Static):
             (gemini_text, gemini_style),
             ("   ", ""),
             (cloudflare_text, cloudflare_style),
-            ("   ", ""),
-            ("engine ", "dim"),
+            ("   engine ", "dim"),
             (
                 str((health.get("extractor") or {}).get("engine") or "-"),
                 "bold",
             ),
             ("\n TODAY ", "bold reverse"),
-            (f" {today_text}", "bold" if today.get("incidents") else "dim"),
-            ("   session ", "dim"),
-            (f"{calls} LLM calls", ""),
+            (
+                f" {incident_count} "
+                f"{'incident' if incident_count == 1 else 'incidents'}",
+                "bold" if today.get("incidents") else "dim",
+            ),
+            ("  ACC ", "dim"),
+            (str(today.get("accident", 0)), "bold"),
+            ("  CON ", "dim"),
+            (str(today.get("congestion", 0)), "bold"),
+            ("  FLOOD ", "dim"),
+            (str(today.get("flood", 0)), "bold"),
+            ("  OBS ", "dim"),
+            (str(today.get("obstruction", 0)), "bold"),
+            ("  calls ", "dim"),
+            (str(calls), "bold"),
+            ("  fb ", "dim"),
+            (fallback_text, fallback_style),
+            (" ", ""),
+            (reason_text, "dim"),
         ))
 
 
-class ProviderScreen(ModalScreen[None]):
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("q", "close", "Close"),
-    ]
-
+class ProviderScreen(DialogScreen):
     def __init__(self, health: dict, tz_offset: float = 0):
         super().__init__()
         self.health = health
@@ -393,23 +362,21 @@ class ProviderScreen(ModalScreen[None]):
             f"  engines     {today.get('engines') or {}}",
             f"  precision   {today.get('precision') or {}}",
             "",
-            "Esc / q close",
         ])
         return "\n".join(lines)
 
-    def compose(self) -> ComposeResult:
-        yield Static(self._body(), id="provider-dialog")
+    def render_header(self):
+        return Text.assemble(
+            (" PROVIDERS ", "bold reverse"),
+            ("  ", ""),
+            ("Gemini / Cloudflare / rules", "dim"),
+        )
 
-    def action_close(self) -> None:
-        self.dismiss(None)
+    def compose_body(self) -> ComposeResult:
+        yield Static(self._body(), classes="dialog-content")
 
 
-class HotspotScreen(ModalScreen[None]):
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("q", "close", "Close"),
-    ]
-
+class HotspotScreen(DialogScreen):
     def __init__(self, report: dict):
         super().__init__()
         self.report = report
@@ -427,7 +394,7 @@ class HotspotScreen(ModalScreen[None]):
             ),
             "",
             (
-                f"{'road':34} {'inc':>4} {'acc':>4} {'con':>4} "
+                f"{'road':26} {'inc':>4} {'acc':>4} {'con':>4} "
                 f"{'cf':>3} {'peak':>7} {'seg':>3} {'flag':>10}"
             ),
         ]
@@ -443,7 +410,7 @@ class HotspotScreen(ModalScreen[None]):
                 if peak_hour >= 0 else "-"
             )
             lines.append(
-                f"{str(item.get('road') or '?')[:34]:34} "
+                f"{str(item.get('road') or '?')[:26]:26} "
                 f"{int(item.get('incidents') or 0):>4} "
                 f"{int(item.get('accident') or 0):>4} "
                 f"{int(item.get('congestion') or 0):>4} "
@@ -455,11 +422,15 @@ class HotspotScreen(ModalScreen[None]):
         lines.extend(["", "Esc / q close"])
         return "\n".join(lines)
 
-    def compose(self) -> ComposeResult:
-        yield Static(self._body(), id="hotspot-dialog")
+    def render_header(self):
+        return Text.assemble(
+            (" HOTSPOTS ", "bold reverse"),
+            ("  ", ""),
+            ("7-day road report", "dim"),
+        )
 
-    def action_close(self) -> None:
-        self.dismiss(None)
+    def compose_body(self) -> ComposeResult:
+        yield Static(self._body(), classes="dialog-content")
 
 
 class SourcePanel(Static):
@@ -550,37 +521,32 @@ class SourcePanel(Static):
         ):
             self.remove_class(class_name)
         self.add_class(state_class)
+        failed = int(queue.get("failed", 0) or 0)
         parts: list[tuple[str, str]] = [
             (state, f"bold {color}"),
         ]
         if alert == "empty":
             parts.append((f" empty×{empty_streak}", "yellow"))
-        if frequency:
-            parts.append((f"  {frequency}", "dim"))
         parts.extend([
             ("\nlast ", "dim"),
             (segment_age(source.get("last_segment_at")), "bold"),
-            ("   segments ", "dim"),
+            ("  queue ", "dim"),
             (
                 f"{queue.get('pending', 0)}/{queue.get('running', 0)}/"
-                f"{queue.get('done', 0)}/{queue.get('failed', 0)}",
-                "",
+                f"{queue.get('done', 0)}/{failed}",
+                "bold red" if failed else "bold",
             ),
             ("\ngate ", "dim"),
-            (
-                f"{gate.get('calls', 0)} call / {gate.get('skips', 0)} skip",
-                "",
-            ),
+            (f"{gate.get('calls', 0)}/{gate.get('skips', 0)}", "bold"),
         ])
         if gate.get("hot"):
             parts.append((f"  hot {len(gate['hot'])}", "bold yellow"))
-        cadence = source.get("cadence") or {}
         gap = cadence.get("lastGapSeconds")
         gap_text = f"{float(gap):.0f}s" if isinstance(gap, (int, float)) else "-"
         streak = int(cadence.get("emptyStreak", 0) or 0)
         cadence_style = "bold yellow" if cadence.get("alert") else ""
         parts.extend([
-            ("\ncadence gap ", "dim"),
+            ("  gap ", "dim"),
             (gap_text, cadence_style),
             ("  empty ", "dim"),
             (str(streak), cadence_style),
@@ -588,16 +554,15 @@ class SourcePanel(Static):
             (str(cadence.get("gapsLastHour", 0)), ""),
             ("\ndedupe ", "dim"),
             (
-                f"{dedupe.get('duplicates', 0)} dup / "
-                f"{dedupe.get('repeats', 0)} repeat / "
-                f"{dedupe.get('updates', 0)} update",
-                "",
+                f"{dedupe.get('duplicates', 0)}d/"
+                f"{dedupe.get('repeats', 0)}r/{dedupe.get('updates', 0)}u",
+                "bold",
             ),
-            ("\nstorage ", "dim"),
+            ("  storage ", "dim"),
             (
                 f"{human_bytes(float(storage.get('bytes', 0)))} "
-                f"({storage.get('count', 0)} files)",
-                "",
+                f"({storage.get('count', 0)})",
+                "bold",
             ),
             ("\nincidents ", "dim"),
             (
@@ -606,152 +571,21 @@ class SourcePanel(Static):
                 f"{self.incident_counts.get('duplicates', 0)}D",
                 "bold green",
             ),
-            ("\n", ""),
+            ("  ", ""),
             (sparkline(list(self.history)), color),
         ])
         if error:
             parts.append((f"\n{str(error)[:80]}", "red"))
-        elif source.get("last_segment_at") is None:
-            parts.append(("\nno segments", "dim"))
         self.border_title = name
         self.border_subtitle = frequency
         return Content.assemble(*parts)
 
 
-class ConfirmScreen(ModalScreen[bool]):
-    BINDINGS = [
-        Binding("y", "confirm", "Yes"),
-        Binding("n", "cancel", "No"),
-        Binding("escape", "cancel", "No"),
-    ]
-
-    DEFAULT_CSS = """
-    ConfirmScreen {
-        align: center middle;
-    }
-    #dialog {
-        width: 60;
-        height: auto;
-        border: solid $warning;
-        padding: 1 2;
-        background: $surface;
-    }
-    #buttons {
-        height: auto;
-        align: center middle;
-        margin-top: 1;
-    }
-    """
-
-    def __init__(self, message: str):
-        super().__init__()
-        self.message = message
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="dialog"):
-            yield Static(self.message)
-            with Horizontal(id="buttons"):
-                yield Button("Yes (y)", variant="warning", id="yes")
-                yield Button("No (n)", variant="default", id="no")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "yes")
-
-    def action_confirm(self) -> None:
-        self.dismiss(True)
-
-    def action_cancel(self) -> None:
-        self.dismiss(False)
-
-
-class HelpScreen(ModalScreen[None]):
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("q", "close", "Close"),
-    ]
-
-    DEFAULT_CSS = """
-    HelpScreen {
-        align: center middle;
-    }
-    #help {
-        width: 72;
-        height: auto;
-        border: solid $accent;
-        padding: 1 2;
-        background: $surface;
-    }
-    """
-
-    def compose(self) -> ComposeResult:
-        yield Static(
-            "radiotop\n\n"
-            "tab / left / right   select source\n"
-            "space                enable or disable source\n"
-            "p                    pause or resume publishing\n"
-            "R                    restart selected source capture\n"
-            "P                    provider status and today totals\n"
-            "H                    hotspot report\n"
-            "i                    focus incidents\n"
-            "e                    focus event log\n"
-            "f                    filter incidents by source\n"
-            "g                    toggle grouped / raw incidents\n"
-            "c                    cycle all / confirmed / watch / support / clear / reject / out / dup / stale\n"
-            "w                    toggle all / warning events\n"
-            "enter                open incident detail\n"
-            "z / Z                increase / decrease display timezone\n"
-            "r                    refresh now\n"
-            "?                    this help\n"
-            "q                    quit\n",
-            id="help",
-        )
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class IncidentScreen(ModalScreen[None]):
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("q", "close", "Close"),
-    ]
-
-    DEFAULT_CSS = """
-    IncidentScreen {
-        align: center middle;
-    }
-    #incident-dialog {
-        width: 92%;
-        height: 96%;
-        border: solid $accent;
-        padding: 1 2;
-        background: $surface;
-    }
-    #detail-header {
-        height: 2;
-    }
-    #detail-summary {
-        height: auto;
-    }
-    #detail-evidence {
-        height: auto;
-        border: solid $secondary;
-        padding: 0 1;
-        margin: 1 0;
-    }
-    #detail-transcript {
-        height: 1fr;
-        border: solid $primary;
-        padding: 0 1;
-    }
-    #detail-hint {
-        height: 1;
-        color: $text-muted;
-    }
-    """
-
+class IncidentScreen(DialogScreen):
     def __init__(self, record: dict, tz_offset: float = 0):
-        super().__init__()
+        super().__init__(
+            hint="Esc / q close    arrows / page keys scroll evidence and transcript",
+        )
         self.record = record
         self.tz_offset = tz_offset
 
@@ -783,8 +617,15 @@ class IncidentScreen(ModalScreen[None]):
         override_action = str(record.get("overrideAction") or "")
         override_reason = str(record.get("overrideReason") or "")
         override_style = "bold red" if override_action == "reject" else ""
+        state = str(record.get("candidateState") or "unknown")
+        state_style = (
+            "bold green" if state == "confirmed"
+            else "bold yellow" if state == "watch"
+            else "bold red" if state == "rejected"
+            else "dim"
+        )
         return Content.assemble(
-            ("aired    ", "dim"),
+            ("aired      ", "dim"),
             (
                 format_timestamp(
                     record.get("segmentStart") or record.get("ts"),
@@ -792,7 +633,7 @@ class IncidentScreen(ModalScreen[None]):
                 ),
                 "bold",
             ),
-            ("\nprocessed ", "dim"),
+            ("\nprocessed  ", "dim"),
             (
                 format_timestamp(
                     record.get("processedAt") or record.get("ts"),
@@ -802,45 +643,36 @@ class IncidentScreen(ModalScreen[None]):
             ),
             ("  duration ", "dim"),
             (duration_text, ""),
-            ("  gap before ", "dim"),
+            ("  gap ", "dim"),
             (gap_text, ""),
-            ("\nsource   ", "dim"),
+            ("\nsource     ", "dim"),
             (str(record.get("source") or "-"), "bold"),
             ("  ", ""),
             (str(record.get("station") or ""), ""),
-            ("  confidence ", "dim"),
+            ("\nconfidence ", "dim"),
             (str(record.get("confidence") or "-"), "bold"),
             ("  provider ", "dim"),
             (engine_label(record), "bold"),
-            ("  fallback ", "dim"),
+            ("  severity ", "dim"),
+            (str(record.get("severity") or "-"), ""),
+            ("\nfallback   ", "dim"),
             (
                 "yes" if is_fallback(record) else "no",
                 "bold yellow" if is_fallback(record) else "",
             ),
             ("  raw ", "dim"),
             (str(record.get("providerConfidence") or "-"), ""),
-            ("  fallback why ", "dim"),
+            ("  why ", "dim"),
             (str(record.get("fallbackReason") or "-"), ""),
-            ("  severity ", "dim"),
-            (str(record.get("severity") or "-"), ""),
-            ("\nstate    ", "dim"),
-            (
-                str(record.get("candidateState") or "unknown").upper(),
-                (
-                    "bold green"
-                    if record.get("candidateState") == "confirmed"
-                    else "bold yellow"
-                    if record.get("candidateState") == "watch"
-                    else "dim"
-                ),
-            ),
+            ("\nstate      ", "dim"),
+            (state.upper(), state_style),
             ("  reason ", "dim"),
             (str(record.get("candidateReason") or "-"), ""),
-            ("  mentions ", "dim"),
+            ("\nmentions   ", "dim"),
             (str(record.get("watchMentionCount") or "-"), ""),
             ("  priority ", "dim"),
             (str(record.get("watchPriority") or "-"), ""),
-            ("\nquality  ", "dim"),
+            ("\nquality    ", "dim"),
             (str(record.get("locationQuality") or "-"), ""),
             ("  scope ", "dim"),
             (
@@ -849,27 +681,29 @@ class IncidentScreen(ModalScreen[None]):
             ),
             ("  cluster ", "dim"),
             (str(record.get("clusterId") or "-"), ""),
-            ("  duplicate of ", "dim"),
+            ("  duplicate ", "dim"),
             (str(record.get("duplicateOf") or "-"), ""),
-            ("\nsegment  ", "dim"),
+            ("\npublish    ", "dim"),
+            (
+                "publishable" if record.get("publishable") else "not publishable",
+                "bold green" if record.get("publishable") else "dim",
+            ),
+            ("  cleared ", "dim"),
+            (str(record.get("cleared") or "-"), ""),
+            ("\nsegment    ", "dim"),
             (str(record.get("segment") or "-"), ""),
-            ("\ngate     ", "dim"),
+            ("\ngate       ", "dim"),
             (str(record.get("gate") or "-"), ""),
             ("  engine ", "dim"),
             (str(record.get("engine") or "-"), ""),
-            ("  cleared ", "dim"),
-            (str(record.get("cleared") or "-"), ""),
-            ("\noverride ", "dim"),
+            ("\noverride   ", "dim"),
             (override_action or "-", override_style),
             ("  note ", "dim"),
             (override_reason or "-", ""),
-            ("\nalso     ", "dim"),
+            ("\nalso       ", "dim"),
             (", ".join(record.get("alsoLabels") or []) or "-", ""),
-            ("\nlat/lng  ", "dim"),
-            (
-                f"{record.get('lat')}, {record.get('lng')}",
-                "",
-            ),
+            ("\nlat/lng    ", "dim"),
+            (f"{record.get('lat')}, {record.get('lng')}", ""),
         )
 
     def _evidence(self) -> Content:
@@ -882,162 +716,100 @@ class IncidentScreen(ModalScreen[None]):
     def _transcript(self) -> str:
         return str(self.record.get("transcript") or "(empty transcript)")
 
-    def compose(self) -> ComposeResult:
-        with Vertical(id="incident-dialog"):
-            yield Static(self._header(), id="detail-header")
-            yield Static(self._summary(), id="detail-summary")
-            yield Static(self._evidence(), id="detail-evidence")
-            with VerticalScroll(id="detail-transcript"):
-                yield Static(self._transcript())
-            yield Static(
-                "Esc / q close    arrows / page keys scroll transcript",
-                id="detail-hint",
-            )
+    def render_header(self):
+        return self._header()
 
-    def action_close(self) -> None:
-        self.dismiss(None)
+    def compose_body(self) -> ComposeResult:
+        yield Static(self._summary(), id="detail-summary", classes="dialog-content")
+        yield Static(self._evidence(), id="detail-evidence", classes="dialog-content")
+        yield Static(self._transcript(), id="detail-transcript", classes="dialog-content")
 
 
 class RadiotopApp(App[None]):
-    CSS = """
-    Screen {
-        layout: vertical;
-        background: $surface;
-    }
-    #header {
-        height: auto;
-        min-height: 1;
-        padding: 0 1;
-        background: $panel;
-    }
-    #providers {
-        height: auto;
-        min-height: 2;
-        padding: 0 1;
-        background: $panel;
-    }
-    #resources {
-        height: 6;
-        layout: horizontal;
-        margin: 1 1 0 1;
-        border: solid $accent;
-        background: $panel;
-    }
-    #host-resources, #coral-resources {
-        width: 1fr;
-        height: 1fr;
-        padding: 0 1;
-    }
-    #coral-resources {
-        border-left: solid $accent;
-    }
-    #resources.local #coral-resources {
-        display: none;
-    }
-    ProviderScreen {
-        align: center middle;
-    }
-    #provider-dialog {
-        width: 72;
-        height: auto;
-        padding: 1 2;
-        border: solid $accent;
-        background: $surface;
-    }
-    #hotspot-dialog {
-        width: 96;
-        height: auto;
-        max-height: 34;
-        padding: 1 2;
-        border: solid $accent;
-        background: $surface;
-    }
+    CSS = BASE_CSS + """
     #sources {
-        height: 2fr;
+        height: auto;
+        min-height: 8;
         layout: horizontal;
         overflow-x: auto;
         padding: 0 1;
+        margin: 0 1;
     }
     SourcePanel {
         width: 1fr;
         min-width: 38;
-        height: 1fr;
+        height: auto;
         margin: 0 1;
         padding: 0 1;
-        border: solid $panel;
+        border: round $panel;
     }
     SourcePanel.capture {
-        border: solid green;
+        border: round green;
     }
     SourcePanel.stopped {
-        border: solid yellow;
+        border: round yellow;
     }
     SourcePanel.error {
-        border: solid red;
+        border: round red;
     }
     SourcePanel.disabled {
-        border: solid gray;
+        border: round gray;
     }
     SourcePanel.offhours {
-        border: solid gray;
+        border: round gray;
     }
     SourcePanel.offair {
-        border: solid gray;
+        border: round gray;
     }
     SourcePanel.quiet {
-        border: solid gray;
+        border: round gray;
     }
     SourcePanel.degraded {
-        border: solid yellow;
+        border: round yellow;
     }
     #bottom {
         height: 1fr;
-        min-height: 9;
-        border-top: solid $accent;
-    }
-    TabbedContent > ContentSwitcher {
-        height: 1fr;
-    }
-    TabPane {
-        height: 1fr;
+        min-height: 12;
+        border-top: solid $panel;
     }
     #incidents, #events {
         height: 1fr;
     }
     #incidents-header {
-        height: 2;
+        height: auto;
         padding: 0 1;
         color: $text;
+        background: $panel;
     }
     #incidents-table {
         height: 1fr;
     }
     #events-log {
-        height: 100%;
+        height: 1fr;
         padding: 0 1;
     }
-    Footer {
-        background: $panel;
+    .dialog-content {
+        height: auto;
     }
     """
 
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("r", "refresh", "Refresh"),
-        Binding("space", "toggle_source", "Toggle"),
+        Binding("space", "toggle_source", "Toggle", show=False),
         Binding("p", "toggle_publish", "Pause"),
-        Binding("R", "restart_source", "Restart"),
-        Binding("P", "provider_details", "Providers"),
-        Binding("H", "hotspot_details", "Hotspots"),
-        Binding("i", "focus_incidents", "Incidents"),
-        Binding("e", "focus_events", "Events"),
+        Binding("R", "restart_source", "Restart", show=False),
+        Binding("P", "provider_details", "Providers", show=False),
+        Binding("H", "hotspot_details", "Hotspots", show=False),
+        Binding("i", "focus_incidents", "Incidents", show=False),
+        Binding("e", "focus_events", "Events", show=False),
         Binding("f", "cycle_source_filter", "Filter"),
-        Binding("g", "toggle_incident_view", "Grouped"),
+        Binding("g", "toggle_incident_view", "Grouped", show=False),
         Binding("c", "cycle_state_filter", "State"),
-        Binding("w", "cycle_event_filter", "Warn"),
-        Binding("l", "focus_events", "Events"),
-        Binding("z", "timezone_up", "TZ+"),
-        Binding("Z", "timezone_down", "TZ-"),
+        Binding("w", "cycle_event_filter", "Warn", show=False),
+        Binding("l", "focus_events", "Events", show=False),
+        Binding("z", "timezone_up", "TZ+", show=False),
+        Binding("Z", "timezone_down", "TZ-", show=False),
         Binding("left", "prev_source", "Prev", show=False),
         Binding("right", "next_source", "Next", show=False),
         Binding("tab", "next_source", "Next", show=False),
@@ -1048,13 +820,19 @@ class RadiotopApp(App[None]):
     def __init__(
         self,
         client: RadioClient,
-        refresh_seconds: float = 2.0,
+        refresh_seconds: float = 5.0,
         tz_offset_hours: float = 0.0,
+        fan_url: str = "",
     ):
         super().__init__()
+        self.register_theme(APP_THEME)
+        self.theme = APP_THEME.name
         self.client = client
         self.refresh_seconds = max(0.5, refresh_seconds)
         self.tz_offset_hours = tz_offset_hours
+        self.fan_url = fan_url
+        self.fan_status: dict | None = None
+        self.fan_error: str | None = None
         self.health: dict = {}
         self.panels: dict[str, SourcePanel] = {}
         self.selected_id: str | None = None
@@ -1072,14 +850,18 @@ class RadiotopApp(App[None]):
         self.source_filter: str | None = None
         self._table_key = None
         self.error: str | None = None
+        self._audit_polled_at = 0.0
+        self._last_success_at: float | None = None
+        self._refresh_lock = threading.Lock()
 
     def compose(self) -> ComposeResult:
         yield HeaderBar(id="header")
         yield ProviderBar(id="providers")
         yield Horizontal(id="sources")
-        with Horizontal(id="resources"):
-            yield Static(id="host-resources")
-            yield Static(id="coral-resources")
+        with Horizontal(id="resources", classes="resource-grid"):
+            yield Static(id="host-resources", classes="resource-card")
+            yield Static(id="radio-resources", classes="resource-card")
+            yield Static(id="coral-resources", classes="resource-card")
         with TabbedContent(initial="incidents", id="bottom"):
             with TabPane("Incidents", id="incidents"):
                 yield Static(id="incidents-header")
@@ -1092,192 +874,126 @@ class RadiotopApp(App[None]):
         self.query_one(HeaderBar).update_health(
             {},
             tz_offset=self.tz_offset_hours,
+            updated_seconds=0,
         )
         self.query_one(ProviderBar).update_health({})
         self.update_resources({})
         table = self.query_one("#incidents-table", DataTable)
         table.cursor_type = "row"
-        table.add_columns(
-            "Aired",
-            "Source",
-            "Engine",
-            "Type",
-            "State",
-            "Reason",
-            "Location",
-            "Conf",
-            "Gap",
-        )
+        table.zebra_stripes = True
+        table.add_column("Aired", width=24)
+        table.add_column("Src", width=6)
+        table.add_column("Type", width=11)
+        table.add_column("State", width=10)
+        table.add_column("Location", width=44)
+        table.add_column("Conf", width=5)
+        table.add_column("Info", width=20)
         self.set_interval(self.refresh_seconds, self.refresh_data)
         self.refresh_data()
+
+    def update_resource_layout(self) -> None:
+        container = self.query_one("#resources", Horizontal)
+        coral_box = self.query_one("#coral-resources", Static)
+        visible = 3 if coral_box.display else 2
+        if (
+            should_stack_resources(self.size.width, visible)
+            and self.size.height >= 55
+        ):
+            container.add_class("stacked")
+        else:
+            container.remove_class("stacked")
+
+    def on_resize(self, event) -> None:
+        self.update_resource_layout()
 
     def update_resources(self, health: dict) -> None:
         host = health.get("host") or {}
         res = host.get("resources") or {}
-        queue = health.get("queue") or {}
         host_box = self.query_one("#host-resources", Static)
+        radio_box = self.query_one("#radio-resources", Static)
         coral_box = self.query_one("#coral-resources", Static)
         container = self.query_one("#resources", Horizontal)
-        coral = health.get("coral")
+        coral = health.get("coral") or health.get("music")
+        host_box.update(
+            pi_resources_text(
+                res,
+                self.fan_status,
+                self.fan_error,
+                include_uptime=False,
+            )
+        )
+        radio_box.update(radio_service_text(health))
         if coral is None:
             container.add_class("local")
             coral_box.display = False
         else:
             container.remove_class("local")
             coral_box.display = True
-
-        cpu = res.get("cpuPercent")
-        load = res.get("load") or {}
-        memory = res.get("memory") or {}
-        data = res.get("dataDisk") or {}
-        temp = res.get("temperatureC")
-        fan = res.get("fan") or {}
-        throttled = str(res.get("throttled") or "")
-        platform = str(res.get("platform") or "host").upper()
-        text = Text()
-        text.append(f" {platform} RESOURCES ", "bold reverse")
-        text.append("\n")
-        if not res:
-            text.append(" waiting for host metrics", "dim")
-        else:
-            cpu_style = "bold red" if isinstance(cpu, (int, float)) and cpu >= 90 else "bold"
-            mem_pct = memory.get("usedPercent")
-            disk_pct = data.get("usedPercent")
-            queue_oldest = segment_age(queue.get("oldestPending"))
-            text.append(" cpu ", "dim")
-            text.append(f"{cpu:.1f}%" if isinstance(cpu, (int, float)) else "?", cpu_style)
-            text.append("  load ", "dim")
-            text.append(
-                f"{load.get('one', 0):.2f}/{load.get('five', 0):.2f}/{load.get('fifteen', 0):.2f}",
-                "bold",
-            )
-            text.append("\n ram ", "dim")
-            text.append(
-                f"{human_bytes(memory.get('usedBytes', 0))}/{human_bytes(memory.get('totalBytes', 0))}"
-                f" ({mem_pct:.0f}%)" if isinstance(mem_pct, (int, float)) else "?",
-                "bold red" if isinstance(mem_pct, (int, float)) and mem_pct >= 85 else "bold",
-            )
-            text.append("  disk ", "dim")
-            text.append(
-                f"{disk_pct:.0f}%" if isinstance(disk_pct, (int, float)) else "?",
-                "bold red" if isinstance(disk_pct, (int, float)) and disk_pct >= 85 else "bold",
-            )
-            text.append("\n")
-            if temp is not None:
-                temp_style = "bold red" if temp >= 80 else "bold yellow" if temp >= 70 else "bold"
-                text.append(" temp ", "dim")
-                text.append(f"{temp:.1f}C", temp_style)
-                text.append("  ", "")
-            if fan.get("rpm") is not None and fan.get("rpm", 0) > 0:
-                text.append("fan ", "dim")
-                text.append(f"{fan['rpm']}rpm", "bold")
-                text.append("  ", "")
-            if throttled:
-                text.append("throttle ", "dim")
-                text.append(
-                    throttled,
-                    "bold green" if throttled in ("0x0", "0") else "bold red",
-                )
-                text.append("  ", "")
-            text.append("\n queue ", "dim")
-            text.append(f"{queue.get('pending', 0)} pending", "bold")
-            text.append("  oldest ", "dim")
-            text.append(
-                queue_oldest,
-                "bold red" if (segment_age_seconds(queue.get("oldestPending")) or 0) >= 900 else "bold yellow" if (segment_age_seconds(queue.get("oldestPending")) or 0) >= 300 else "bold",
-            )
-            music = health.get("music") or {}
-            if music:
-                text.append("\n music ", "dim")
-                text.append(str(music.get("mode") or "?"), "bold")
-                text.append("  scored ", "dim")
-                text.append(str(music.get("scored", 0)), "bold")
-                text.append("  music ", "dim")
-                text.append(str(music.get("musicOnly", 0)), "bold")
-                text.append("  skip ", "dim")
-                text.append(str(music.get("skipped", 0)), "bold")
-        host_box.update(text)
-
-        if coral is None:
-            return
-        status = str(coral.get("status") or "?")
-        model = str(coral.get("model") or "?")
-        latency = coral.get("latencyMs")
-        p95 = coral.get("p95LatencyMs")
-        runs = coral.get("runs")
-        device = coral.get("device") or {}
-        ctext = Text()
-        ctext.append(" CORAL TPU ", "bold reverse")
-        ctext.append("\n")
-        ctext.append(" status ", "dim")
-        ctext.append(
-            status,
-            "bold green" if status == "online" else "bold red",
-        )
-        if device.get("present"):
-            ctext.append("  USB ", "dim")
-            ctext.append(
-                f"{device.get('speed', '?')}M bus {device.get('bus', '?')}",
-                "bold",
-            )
-        ctext.append("\n model ", "dim")
-        ctext.append(model, "bold")
-        ctext.append("\n latency ", "dim")
-        ctext.append(
-            f"{latency:.1f}ms" if isinstance(latency, (int, float)) else "?",
-            "bold",
-        )
-        ctext.append("  p95 ", "dim")
-        ctext.append(
-            f"{p95:.1f}ms" if isinstance(p95, (int, float)) else "?",
-            "bold",
-        )
-        ctext.append("  runs ", "dim")
-        ctext.append(str(runs if runs is not None else "?"), "bold")
-        if coral.get("error"):
-            ctext.append("\n error ", "dim")
-            ctext.append(str(coral["error"])[:80], "bold red")
-        coral_box.update(ctext)
+            coral_box.update(coral_resources_text(coral))
+        self.update_resource_layout()
 
     @work(thread=True, exclusive=True, group="poll")
     def refresh_data(self) -> None:
-        try:
-            health = self.client.health()
-            revision = health.get("projection_built_at")
-            full = not (revision and revision == self.projection_revision)
-            if full:
-                incidents = self.client.incidents(
-                    0,
-                    view=self.incident_view,
-                )
-            else:
-                incidents = self.client.incidents(
-                    self.incident_seq,
-                    view=self.incident_view,
-                )
-            events = self.client.events(self.event_seq)
-        except RadioError as error:
-            self.call_from_thread(self.show_error, str(error))
+        if not self._refresh_lock.acquire(blocking=False):
             return
         try:
-            audit = self.client.audit()
-        except RadioError:
-            audit = {}
-        self.call_from_thread(
-            self.apply_snapshot,
-            health,
-            events,
-            incidents,
-            audit,
-            full,
-        )
+            try:
+                health = self.client.health()
+                revision = health.get("projection_built_at")
+                full = not (revision and revision == self.projection_revision)
+                now = time.monotonic()
+                audit_due = full or now - self._audit_polled_at >= 60.0
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    incidents_future = pool.submit(
+                        self.client.incidents,
+                        0 if full else self.incident_seq,
+                        view=self.incident_view,
+                    )
+                    events_future = pool.submit(
+                        self.client.events,
+                        self.event_seq,
+                    )
+                    audit_future = (
+                        pool.submit(self.client.audit) if audit_due else None
+                    )
+                    fan_future = pool.submit(fetch_fan_status, self.fan_url)
+                    incidents = incidents_future.result()
+                    events = events_future.result()
+                    audit = None
+                    if audit_future is not None:
+                        try:
+                            audit = audit_future.result()
+                            self._audit_polled_at = now
+                        except RadioError:
+                            audit = None
+                    fan_status, fan_error = fan_future.result()
+            except RadioError as error:
+                self.call_from_thread(self.show_error, str(error))
+                return
+            self.call_from_thread(
+                self.apply_snapshot,
+                health,
+                events,
+                incidents,
+                audit,
+                full,
+                fan_status,
+                fan_error,
+            )
+        finally:
+            self._refresh_lock.release()
 
     def show_error(self, message: str) -> None:
         self.error = message
+        updated = (
+            time.monotonic() - self._last_success_at
+            if self._last_success_at is not None else None
+        )
         self.query_one(HeaderBar).update_health(
-            {},
+            self.health,
             message,
             self.tz_offset_hours,
+            updated_seconds=updated,
         )
 
     def apply_snapshot(
@@ -1287,16 +1003,23 @@ class RadiotopApp(App[None]):
         incidents_payload: dict,
         audit: dict | None = None,
         full: bool = False,
+        fan_status: dict | None = None,
+        fan_error: str | None = None,
     ) -> None:
         self.error = None
         self.health = health
+        self.fan_status = fan_status
+        self.fan_error = fan_error
+        self._last_success_at = time.monotonic()
         self.projection_revision = (
             health.get("projection_built_at") or self.projection_revision
         )
-        self.audit = audit or {}
+        if audit is not None:
+            self.audit = audit
         self.query_one(HeaderBar).update_health(
             health,
             tz_offset=self.tz_offset_hours,
+            updated_seconds=0,
         )
         self.query_one(ProviderBar).update_health(health)
         self.update_resources(health)
@@ -1447,42 +1170,49 @@ class RadiotopApp(App[None]):
         self.visible_incidents = list(reversed(filtered[-200:]))
         summary = self.incident_summary
         report = self.audit.get("report") or {}
+        missed = report.get("missed", "-")
+        unlabeled = report.get("unlabeledSkips", "-")
+        errors = report.get("errors", "-")
+        audit_bad = bool(
+            isinstance(errors, (int, float)) and int(errors) > 0
+        ) or bool(isinstance(missed, (int, float)) and int(missed) > 0)
         header = self.query_one("#incidents-header", Static)
         header.update(Content.assemble(
-            ("confirmed ", "bold green"),
-            (str(summary.get("confirmed", 0)), "bold"),
+            (" INCIDENTS ", "bold reverse"),
+            ("  confirmed ", "dim"),
+            (str(summary.get("confirmed", 0)), "bold green"),
             ("  watch ", "dim"),
             (str(summary.get("watch", 0)), "yellow"),
             (" high ", "dim"),
             (str(summary.get("watchHigh", 0)), "bold yellow"),
             ("  support ", "dim"),
             (str(summary.get("supporting", 0)), "cyan"),
-            ("  clear ", "dim"),
+            ("  cleared ", "dim"),
             (str(summary.get("cleared", 0)), "blue"),
+            ("  rejected ", "dim"),
+            (str(summary.get("rejected", 0)), "dim red"),
             ("  out ", "dim"),
             (str(summary.get("outOfScope", 0)), "dim"),
-            ("  reject ", "dim"),
-            (str(summary.get("rejected", 0)), "dim"),
-            ("  dup ", "dim"),
+            ("  duplicate ", "dim"),
             (str(summary.get("duplicates", 0)), "dim"),
-            ("\nraw ", "dim"),
-            (str(summary.get("raw", 0)), "dim"),
-            ("  src ", "dim"),
-            (self.source_filter or "all", "bold"),
-            ("  view ", "dim"),
-            (self.incident_view, "bold"),
-            ("  state ", "dim"),
-            (self.state_filter, "bold"),
             ("  stale ", "dim"),
             (str(summary.get("stale", 0)), "bold red"),
-            ("  | audit ", "dim"),
+            ("\nshowing ", "dim"),
             (
-                f"missed {report.get('missed', '-')}  "
-                f"unlabeled {report.get('unlabeledSkips', '-')}  "
-                f"errors {report.get('errors', '-')}",
-                "dim",
+                f"{len(self.visible_incidents)}/{summary.get('raw', 0)}",
+                "bold",
             ),
-            ("  | showing last 200", "dim"),
+            ("  source ", "dim"),
+            (self.source_filter or "all", "bold"),
+            ("  state ", "dim"),
+            (self.state_filter, "bold"),
+            ("  view ", "dim"),
+            (self.incident_view, "bold"),
+            ("  |  audit ", "dim"),
+            (
+                f"missed {missed}  unlabeled {unlabeled}  errors {errors}",
+                "bold red" if audit_bad else "dim",
+            ),
         ))
         table.clear()
         for record in self.visible_incidents:
@@ -1524,30 +1254,35 @@ class RadiotopApp(App[None]):
                 state_style = "bold red"
             else:
                 state_style = state_styles.get(state_key, "")
-            reason_text = ""
+            label = str(record.get("matchedLabel") or "-")
+            also = len(record.get("alsoLabels") or [])
+            if also:
+                label = f"{label} +{also}"
             if state_key == "rejected":
-                reason_text = str(
+                info_text = str(
                     record.get("overrideReason") or
                     record.get("candidateReason") or ""
                 )[:48]
+                info_style = "red"
+            else:
+                bits = [engine_label(record)]
+                if also:
+                    bits.append(f"+{also}")
+                if gap_text:
+                    bits.append(gap_text)
+                info_text = " ".join(bits)
+                info_style = "dim"
             table.add_row(
                 format_timestamp(
                     record.get("segmentStart") or record.get("ts"),
                     self.tz_offset_hours,
                 ),
                 str(record.get("source") or "-"),
-                engine_label(record),
                 str(record.get("type") or "-"),
                 Text(state, style=state_style),
-                Text(reason_text, style="red" if reason_text else ""),
-                (
-                    f"{record.get('matchedLabel') or '-'}"
-                    f" +{len(record.get('alsoLabels') or [])}"
-                    if record.get("alsoLabels") else
-                    str(record.get("matchedLabel") or "-")
-                ),
+                label,
                 str(record.get("confidence") or "-"),
-                gap_text,
+                Text(info_text, style=info_style),
                 key=str(record.get("seq")),
             )
 
@@ -1668,9 +1403,14 @@ class RadiotopApp(App[None]):
         self.apply_timezone()
 
     def apply_timezone(self) -> None:
+        updated = (
+            time.monotonic() - self._last_success_at
+            if self._last_success_at is not None else None
+        )
         self.query_one(HeaderBar).update_health(
             self.health,
             tz_offset=self.tz_offset_hours,
+            updated_seconds=updated,
         )
         self.render_event_log()
         self.rebuild_incident_table()
@@ -1686,15 +1426,43 @@ class RadiotopApp(App[None]):
         ))
 
     def action_hotspot_details(self) -> None:
+        self.notify("Loading hotspot report", timeout=1)
+        self.load_hotspots()
+
+    @work(thread=True, exclusive=True, group="hotspots")
+    def load_hotspots(self) -> None:
         try:
             report = self.client.hotspots(7)
         except RadioError as error:
-            self.notify(f"hotspots: {error}", severity="error")
+            self.call_from_thread(
+                self.notify,
+                f"hotspots: {error}",
+                severity="error",
+            )
             return
-        self.push_screen(HotspotScreen(report))
+        self.call_from_thread(self.push_screen, HotspotScreen(report))
 
     def action_help(self) -> None:
-        self.push_screen(HelpScreen())
+        self.push_screen(HelpScreen(
+            "radiotop",
+            "tab / left / right   select source\n"
+            "space                enable or disable source\n"
+            "p                    pause or resume publishing\n"
+            "R                    restart selected source capture\n"
+            "P                    provider status and today totals\n"
+            "H                    hotspot report\n"
+            "i                    focus incidents\n"
+            "e / l                focus event log\n"
+            "f                    filter incidents by source\n"
+            "g                    toggle grouped / raw incidents\n"
+            "c                    cycle incident state filter\n"
+            "w                    toggle all / warning events\n"
+            "enter                open incident detail\n"
+            "z / Z                increase / decrease display timezone\n"
+            "r                    refresh now\n"
+            "?                    this help\n"
+            "q                    quit\n",
+        ))
 
     def action_toggle_source(self) -> None:
         panel = self.selected_panel()

@@ -1,6 +1,6 @@
 [Unit]
 Description=RoadAssist radio health probe every 5 minutes
-Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/RADIO.md
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/MONITORING.md
 
 [Timer]
 OnBootSec=2min

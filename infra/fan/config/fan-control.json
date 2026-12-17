@@ -1,0 +1,40 @@
+{
+  "poll_seconds": 1.0,
+  "temp_file": "/sys/class/thermal/thermal_zone0/temp",
+  "temp_divisor": 1000.0,
+  "temp_offset_c": 0.0,
+  "pwm": {
+    "pin": 18,
+    "channel": 2,
+    "frequency_hz": 25000,
+    "device_name": "1f00098000.pwm",
+    "pwmchip": "auto",
+    "inverted": true
+  },
+  "tach": {
+    "pin": 23,
+    "gpiochip": 0,
+    "pulses_per_revolution": 2,
+    "required": true
+  },
+  "curve": [
+    {"temp_c": 25.0, "duty_percent": 30.0},
+    {"temp_c": 40.0, "duty_percent": 40.0},
+    {"temp_c": 45.0, "duty_percent": 60.0},
+    {"temp_c": 50.0, "duty_percent": 70.0},
+    {"temp_c": 60.0, "duty_percent": 85.0},
+    {"temp_c": 70.0, "duty_percent": 100.0},
+    {"temp_c": 75.0, "duty_percent": 100.0}
+  ],
+  "hysteresis_c": 0.0,
+  "off_below_c": 25.0,
+  "interpolation": "step",
+  "mode": "curve",
+  "fixed_duty_percent": 40.0,
+  "min_running_duty_percent": 30.0,
+  "ramp_step_percent": 5.0,
+  "critical_temp_c": 78.0,
+  "startup_test_seconds": 3.0,
+  "stall_grace_seconds": 5.0,
+  "fail_safe_duty_percent": 100.0
+}

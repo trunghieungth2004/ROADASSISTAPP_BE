@@ -1,0 +1,10 @@
+FROM ghcr.io/valhalla/valhalla@sha256:4a38dd974ea9bfa993a8c5e3e60aec677c4f2690c34872aedc24ac5f4540c627
+
+WORKDIR /data
+
+COPY entrypoint.pi.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+EXPOSE 8002
+
+ENTRYPOINT ["/entrypoint.sh"]

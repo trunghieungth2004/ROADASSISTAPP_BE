@@ -83,6 +83,10 @@ export const radioSchemas = {
           quote: Joi.string().max(500).allow("").optional(),
           matchedLabel: Joi.string().max(200).allow(null, "").optional(),
           kind: Joi.string().max(40).allow(null, "").optional(),
+          locationPrecision: Joi.string()
+            .max(40)
+            .allow(null, "")
+            .optional(),
           radiusMeters: Joi.number().min(25).max(3000).optional(),
         }),
       )

@@ -20,20 +20,41 @@ def sample(health: dict) -> dict:
         if not isinstance(item, dict):
             continue
         cadence = item.get("cadence") or {}
+        metrics = item.get("metrics") or {}
         sources[item.get("id")] = {
             "run": item.get("capture_running"),
             "last": item.get("last_segment_at"),
             "alert": cadence.get("alert"),
             "gaps": cadence.get("gapsLastHour"),
+            "exits": item.get("capture_exits_last_hour"),
+            "stalls": item.get("capture_stalls_last_hour"),
+            "lastExit": item.get("last_capture_exit_at"),
+            "queueWait": metrics.get("queueWaitSeconds"),
+            "asrLatency": metrics.get("asrLatencySeconds"),
+            "extractLatency": metrics.get("extractionLatencySeconds"),
+            "publishLatency": metrics.get("publishLatencySeconds"),
+            "lag": metrics.get("processingLagSeconds"),
         }
     host = (health.get("host") or {}).get("resources") or {}
+    today = health.get("today") or {}
     return {
         "ts": datetime.now(timezone.utc).isoformat(),
         "queue": health.get("queue"),
         "publish": health.get("publishQueue"),
+        "publishStats": health.get("publish"),
+        "coral": health.get("coral"),
+        "music": health.get("music"),
+        "workerMusic": health.get("workerMusic"),
+        "fallback": {
+            "incidents": today.get("incidents"),
+            "count": today.get("fallback"),
+            "rate": today.get("fallbackRate"),
+        },
         "cpu": host.get("cpuPercent"),
         "temp": host.get("temperatureC"),
         "throttled": host.get("throttled"),
+        "diskWriteBytesPerSecond": host.get("diskWriteBytesPerSecond"),
+        "process": host.get("process"),
         "sources": sources,
     }
 

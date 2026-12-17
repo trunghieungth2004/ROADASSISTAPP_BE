@@ -43,7 +43,7 @@ const hotspots = async (req: Request, res: Response) => {
       1,
       Math.min(Number(req.query.minCount) || 1, 50),
     );
-    const result = await hotspotService.buildHotspots({days, minCount});
+    const result = await hotspotService.buildHotspotsCached({days, minCount});
     sendSuccess(res, result);
   } catch (error) {
     handleServiceError(res, error as Error);

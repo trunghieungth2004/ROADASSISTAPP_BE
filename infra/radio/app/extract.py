@@ -493,10 +493,18 @@ def usable_matches(
     matches: list[GazetteerMatch],
     limit: int = 3,
 ) -> list[GazetteerMatch]:
+    from .validation import is_non_location_label
+
     matches = _prefer_canonical(matches)
     selected: list[GazetteerMatch] = []
     seen_aliases: set[str] = set()
     for match in matches:
+        if is_non_location_label(
+            match.entry.name,
+            match.entry.kind,
+            match.entry.manual,
+        ):
+            continue
         covered = any(
             match.alias != other.alias
             and match.score < other.score
@@ -573,8 +581,10 @@ def _nearest_pair(
 ) -> tuple[float, tuple[float, float]]:
     best_distance = float("inf")
     best_point = (anchor.lat, anchor.lng)
-    for anchor_point in anchor.points:
-        for primary_point in primary.points:
+    anchor_points = anchor.points
+    primary_points = primary.points
+    for anchor_point in anchor_points:
+        for primary_point in primary_points:
             distance = haversine_meters(
                 primary_point[0],
                 primary_point[1],
@@ -732,7 +742,7 @@ def _entry_point(
     resolved = _segment_point(primary, anchors)
     if resolved is not None:
         return resolved
-    if len(primary.entry.points) <= 1 or not anchors:
+    if primary.entry.point_count() <= 1 or not anchors:
         if primary.entry.ambiguous or primary.entry.generic:
             return None, None
         return primary.entry.lat, primary.entry.lng

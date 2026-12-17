@@ -245,6 +245,7 @@ The backend applies the HCMC bounds, confidence, dedupe, rate-limit, flag creati
 | `POST /admin/engines/routing/refresh` | `{}` |
 | `POST /admin/engines/routing/logs` | `{lines?, severity?}` |
 | `POST /admin/engines/routing/restart` | `{}` |
+| `POST /admin/engines/routing/sync` | `{}` |
 | `POST /admin/engines/routing/smoke` | `{url?}` |
 | `POST /admin/engines/routing/cache/clear` | `{}` |
 

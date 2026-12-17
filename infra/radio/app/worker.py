@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import httpx
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,31 @@ from .sources import SourceConfig, save_source_state
 
 
 LOGGER = logging.getLogger("radio.worker")
+
+
+def cleanup_temp_wavs(directory: str = "/tmp", max_age_seconds: float = 0) -> int:
+    removed = 0
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    now = time.time()
+    for name in names:
+        if not name.lower().endswith(".wav"):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if max_age_seconds > 0 and now - os.path.getmtime(path) < max_age_seconds:
+                continue
+            if not os.path.isfile(path):
+                continue
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        LOGGER.info("removed %d stale temp wav files from %s", removed, directory)
+    return removed
 
 
 class RadioWorker:
@@ -58,6 +84,18 @@ class RadioWorker:
         }
         self.queue = JobQueue(settings.queue_db)
         self.queue.recover()
+        self._music_url = self._resolve_music_url()
+        self._music_timeout = float(
+            os.getenv("RADIO_MUSIC_TIMEOUT_SECONDS", "8") or 8
+        )
+        self._music_errors = 0
+        self._music_checked = 0
+        self._music_skips = 0
+        self._metrics: dict[str, dict[str, object]] = {
+            source.id: {} for source in sources
+        }
+        if settings.data_dir == "/data":
+            cleanup_temp_wavs("/tmp")
         self._previous_segment: dict[str, str | None] = {
             source.id: None for source in sources
         }
@@ -200,10 +238,16 @@ class RadioWorker:
             "offAirState": off_air_state(self.settings, source),
             "capture_running": segmenter.running(),
             "capture_failures": segmenter.failures(),
+            "capture_exits_last_hour": segmenter.exits_last_hour(),
+            "capture_stalls_last_hour": segmenter.stalls_last_hour(),
+            "last_capture_exit_at": segmenter.last_exit_at(),
+            "last_capture_exit_reason": segmenter.last_exit_reason(),
+            "stream_url_candidates": len(segmenter.urls()),
             "last_segment_at": segmenter.last_segment_at(),
             "last_error": segmenter.last_error(),
             "queue": self.queue.stats(source.id),
             "cadence": self._cadence_status(source.id),
+            "metrics": dict(self._metrics.get(source.id) or {}),
             "storage": {
                 "segments": directory_stats(source.segments_dir),
                 "failed": directory_stats(
@@ -292,6 +336,109 @@ class RadioWorker:
             )
         return {"segments": segments, "failed": failed}
 
+    @staticmethod
+    def _resolve_music_url() -> str:
+        enabled = os.getenv("RADIO_MUSIC_GATE", "").strip().lower()
+        if enabled not in {"1", "true", "on", "yes"}:
+            return ""
+        url = os.getenv("RADIO_MUSIC_URL", "").strip()
+        if url:
+            return url
+        health = os.getenv("RADIO_MUSIC_HEALTH_URL", "").strip()
+        if health.endswith("/health"):
+            return health[:-7] + "/score"
+        return ""
+
+    def music_health(self) -> dict:
+        return {
+            "enabled": bool(self._music_url),
+            "url": self._music_url,
+            "timeoutSeconds": self._music_timeout,
+            "checked": self._music_checked,
+            "skipped": self._music_skips,
+            "errors": self._music_errors,
+        }
+
+    def _skip_music(self, path: str, source_id: str, job_id: int) -> bool:
+        if not self._music_url:
+            return False
+        self._music_checked += 1
+        try:
+            response = httpx.post(
+                self._music_url,
+                json={
+                    "path": path,
+                    "source_id": source_id,
+                },
+                timeout=self._music_timeout,
+            )
+        except httpx.HTTPError as error:
+            self._music_errors += 1
+            LOGGER.warning(
+                "music gate unavailable source=%s error=%s",
+                source_id,
+                error,
+            )
+            return False
+        if response.status_code >= 400:
+            self._music_errors += 1
+            LOGGER.warning(
+                "music gate rejected source=%s status=%s",
+                source_id,
+                response.status_code,
+            )
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            self._music_errors += 1
+            LOGGER.warning("music gate returned invalid JSON source=%s", source_id)
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("musicOnly") is not True or payload.get("mode") != "skip":
+            return False
+        timing = segment_timing(path, self.settings.segment_seconds)
+        start_value = timing.get("segmentStart")
+        if isinstance(start_value, str):
+            try:
+                start = datetime.fromisoformat(start_value)
+            except ValueError:
+                start = None
+            if start is not None:
+                previous = self._previous_start(source_id, start)
+                if previous is not None:
+                    gap = (start - previous).total_seconds()
+                    if gap > 0:
+                        timing["gapBeforeSeconds"] = round(gap, 3)
+                self._last_segment_start[source_id] = start
+        self._cadence[source_id] = {
+            "segmentStart": timing.get("segmentStart"),
+            "segmentEnd": timing.get("segmentEnd"),
+            "processedAt": timing.get("processedAt"),
+            "durationSeconds": timing.get("durationSeconds"),
+            "gapBeforeSeconds": timing.get("gapBeforeSeconds"),
+            "lastGapSeconds": timing.get("gapBeforeSeconds"),
+        }
+        self._music_skips += 1
+        self.queue.skip(job_id)
+        self._remove(path)
+        self.events.emit(
+            source_id,
+            "decision",
+            "music gate skipped",
+            "muted",
+            segment=os.path.basename(path),
+            incidents=0,
+            gate="music_skip",
+        )
+        LOGGER.info(
+            "segment %s source=%s skipped=music",
+            os.path.basename(path),
+            source_id,
+        )
+        return True
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -315,6 +462,8 @@ class RadioWorker:
                 try:
                     if not os.path.exists(path):
                         raise FileNotFoundError(path)
+                    if self._skip_music(path, source_id, int(job["id"])):
+                        continue
                     self.process_file(path, source_id, keep=True)
                     self.queue.complete(int(job["id"]))
                     previous = self._previous_segment.get(source_id)
@@ -657,12 +806,21 @@ class RadioWorker:
             "1",
             target,
         ]
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            LOGGER.warning(
+                "overlap audio concat failed source=%s",
+                source_id,
+                exc_info=True,
+            )
+            self._remove(target)
+            return path
         if completed.returncode != 0:
             self._remove(target)
             return path
@@ -704,6 +862,31 @@ class RadioWorker:
         except OSError:
             pass
 
+    def _publishable_record(self, record: dict) -> bool:
+        if record.get("publishable"):
+            return True
+        if not record.get("cleared"):
+            return False
+        if str(record.get("type") or "").upper() not in {
+            "ACCIDENT",
+            "FLOOD",
+            "OBSTRUCTION",
+            "CONGESTION",
+        }:
+            return False
+        if record.get("outOfScope") or record.get("overrideReject"):
+            return False
+        if record.get("outsideRegionCue"):
+            return False
+        if record.get("locationQuality") == "generic":
+            return False
+        try:
+            if float(record.get("confidence") or 0) < self.settings.min_confidence:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return True
+
     def process_file(
         self,
         path: str,
@@ -713,6 +896,11 @@ class RadioWorker:
         if not active_now(self.settings, self.sources.get(source_id)):
             self._finish(path, self.settings.keep_audio or keep)
             return {"skipped": "inactive_window", "file": path}
+        process_started = time.monotonic()
+        try:
+            queue_wait = max(0.0, time.time() - os.path.getmtime(path))
+        except OSError:
+            queue_wait = 0.0
         timing = segment_timing(path, self.settings.segment_seconds)
         timing["file"] = os.path.basename(path)
         start_value = timing.get("segmentStart")
@@ -730,24 +918,30 @@ class RadioWorker:
         self._retain_recent(path, source_id)
         audio_path = self._overlap_path(path, source_id)
         try:
+            asr_started = time.monotonic()
             asr_result = self.asr.transcribe(audio_path)
+            asr_latency = time.monotonic() - asr_started
             timing["processedAt"] = datetime.now(timezone.utc).isoformat()
             source = self._source(path, source_id)
             extractor = self.extractors.get(source_id)
             if extractor is None:
                 raise RuntimeError(f"no extractor for source {source_id}")
             text = str(asr_result.get("text", ""))
+            extract_started = time.monotonic()
             extraction = extractor.extract(
                 text,
                 source=source,
                 timing=timing,
             )
+            extraction_latency = time.monotonic() - extract_started
+            publish_latency = 0.0
             empty_streak = self._note_cadence(
                 source_id,
                 timing,
                 text,
                 extraction,
             )
+            recorded = []
             if not extraction.get("shadow") and not extraction.get("repeat"):
                 recorded = self.incidents.record(
                     source_id,
@@ -777,7 +971,34 @@ class RadioWorker:
                     "shadow": True,
                 }
             else:
-                publish_result = self.publisher.publish(extraction, source)
+                raw_incidents = [
+                    item
+                    for item in extraction.get("incidents") or []
+                    if isinstance(item, dict)
+                ]
+                if extraction.get("repeat") or not raw_incidents:
+                    publish_incidents = raw_incidents if extraction.get("repeat") else []
+                elif recorded:
+                    publish_incidents = [
+                        raw
+                        for raw, record in zip(raw_incidents, recorded)
+                        if self._publishable_record(record)
+                    ]
+                else:
+                    publish_incidents = []
+                filtered = dict(extraction)
+                filtered["incidents"] = publish_incidents
+                if publish_incidents:
+                    publish_started = time.monotonic()
+                    publish_result = self.publisher.publish(filtered, source)
+                    publish_latency = time.monotonic() - publish_started
+                else:
+                    publish_result = {
+                        "published": 0,
+                        "queued": 0,
+                        "cleared": 0,
+                        "filtered": len(raw_incidents),
+                    }
             decision = extraction.get("decision") or {}
             incidents = extraction.get("incidents") or []
             reason = ""
@@ -805,6 +1026,38 @@ class RadioWorker:
                 gapSeconds=timing.get("gapBeforeSeconds"),
                 emptyStreak=empty_streak,
             )
+            processing_lag = None
+            end_value = timing.get("segmentEnd")
+            if isinstance(end_value, str):
+                try:
+                    end_moment = datetime.fromisoformat(
+                        end_value.replace("Z", "+00:00")
+                    )
+                    if end_moment.tzinfo is None:
+                        end_moment = end_moment.replace(tzinfo=timezone.utc)
+                    processing_lag = max(
+                        0.0,
+                        (
+                            datetime.now(timezone.utc) - end_moment
+                        ).total_seconds(),
+                    )
+                except ValueError:
+                    processing_lag = None
+            metrics = {
+                "queueWaitSeconds": round(queue_wait, 3),
+                "asrLatencySeconds": round(asr_latency, 3),
+                "extractionLatencySeconds": round(extraction_latency, 3),
+                "publishLatencySeconds": round(publish_latency, 3),
+                "processingLagSeconds": (
+                    round(processing_lag, 3)
+                    if processing_lag is not None else None
+                ),
+                "totalProcessingSeconds": round(
+                    time.monotonic() - process_started,
+                    3,
+                ),
+            }
+            self._metrics[source_id] = metrics
             result = {
                 "file": os.path.basename(path),
                 "asr": asr_result,
@@ -812,6 +1065,7 @@ class RadioWorker:
                 "publish": publish_result,
                 "source": source,
                 "timing": timing,
+                "metrics": metrics,
             }
             LOGGER.info(
                 "segment %s source=%s decision=%s incidents=%d",

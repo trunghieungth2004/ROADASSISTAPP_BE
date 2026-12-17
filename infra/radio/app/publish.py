@@ -6,7 +6,6 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -84,11 +83,7 @@ class Publisher:
             )
         except ValueError:
             return None
-        try:
-            zone = ZoneInfo(self.settings.timezone)
-        except Exception:
-            zone = timezone.utc
-        return heard.replace(tzinfo=zone).astimezone(timezone.utc)
+        return heard.replace(tzinfo=timezone.utc)
 
     def _stale(self, source: dict[str, Any]) -> bool:
         max_age = int(
@@ -110,6 +105,36 @@ class Publisher:
             self._sent.popleft()
         return len(self._sent) < limit
 
+    def _account_result(self, result: dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.queue.bump_stat("published", int(result.get("published", 0) or 0))
+        self.queue.bump_stat(
+            "duplicates",
+            int(result.get("duplicates", 0) or 0),
+        )
+        self.queue.bump_stat("skipped", int(result.get("skipped", 0) or 0))
+        self.queue.bump_stat("cleared", int(result.get("cleared", 0) or 0))
+        self.queue.bump_stat("touched", int(result.get("touched", 0) or 0))
+        self.queue.set_stat("last_success_at", now)
+        self.queue.set_stat(
+            "last_result",
+            json.dumps({
+                "published": int(result.get("published", 0) or 0),
+                "duplicates": int(result.get("duplicates", 0) or 0),
+                "cleared": int(result.get("cleared", 0) or 0),
+                "skipped": int(result.get("skipped", 0) or 0),
+                "touched": int(result.get("touched", 0) or 0),
+            }),
+        )
+
+    def _account_error(self, error: BaseException | str) -> None:
+        self.queue.bump_stat("api_errors")
+        self.queue.set_stat(
+            "last_attempt_at",
+            datetime.now(timezone.utc).isoformat(),
+        )
+        self.queue.set_stat("last_error", str(error)[:500])
+
     def _publish_remote(
         self,
         incidents: list[dict[str, Any]],
@@ -117,6 +142,11 @@ class Publisher:
         source: dict[str, Any],
         repeat: bool = False,
     ) -> dict[str, Any]:
+        self.queue.bump_stat("api_calls")
+        self.queue.set_stat(
+            "last_attempt_at",
+            datetime.now(timezone.utc).isoformat(),
+        )
         body = {
             "source": source,
             "transcript": transcript,
@@ -134,22 +164,35 @@ class Publisher:
                 timeout=float(self.settings.radio_api_timeout_seconds),
             )
         except httpx.HTTPError as error:
+            self._account_error(error)
             raise PublishError(str(error), True) from error
         if response.status_code >= 400:
-            retryable = response.status_code == 429 or response.status_code >= 500
-            raise PublishError(
+            message = (
                 f"radio API returned {response.status_code}: "
-                f"{response.text[:300]}",
-                retryable,
+                f"{response.text[:300]}"
             )
+            self._account_error(message)
+            retryable = response.status_code == 429 or response.status_code >= 500
+            raise PublishError(message, retryable)
         try:
             payload = response.json()
         except ValueError as error:
+            self._account_error("radio API returned invalid JSON")
             raise PublishError("radio API returned invalid JSON", True) from error
         data = payload.get("data", payload)
         if not isinstance(data, dict):
-            return {"published": 0, "duplicates": 0, "cleared": 0, "skipped": 0}
-        return data
+            result = {
+                "published": 0,
+                "duplicates": 0,
+                "cleared": 0,
+                "skipped": 0,
+                "touched": 0,
+            }
+            self._account_result(result)
+            return result
+        result = data
+        self._account_result(result)
+        return result
 
     def _source_id(self, source: dict[str, Any]) -> str:
         return str(source.get("id") or source.get("sourceId") or "voh3")
@@ -212,6 +255,7 @@ class Publisher:
                         "createdAt": datetime.now(timezone.utc).isoformat(),
                     }
                 )
+            self.queue.bump_stat("stale_dropped", len(incidents))
             return {
                 "published": 0,
                 "queued": 0,
@@ -286,7 +330,6 @@ class Publisher:
                 "repeat": int(result.get("touched", 0)) if repeat else 0,
             }
         except PublishError as error:
-            self._sent.append(time.time())
             queued = 0
             if error.retryable:
                 queued = self._enqueue(
@@ -311,87 +354,156 @@ class Publisher:
                 "cleared": 0,
             }
 
-    def flush_queue(self, limit: int = 5) -> dict[str, int]:
+    def flush_queue(self, limit: int = 100) -> dict[str, int]:
         if not self._live():
             return {"sent": 0, "failed": 0}
         sent = 0
         failed = 0
-        while sent < limit and self._allow_send():
-            item = self.queue.claim_due()
-            if item is None:
+        processed = 0
+        while processed < limit and self._allow_send():
+            groups = self.queue.claim_due_batch(
+                limit=max(1, limit - processed),
+            )
+            if not groups:
                 break
-            source = {
-                "id": item.get("source_id"),
-                "station": item.get("station"),
-                "frequency": item.get("frequency"),
-                "segment": item.get("segment"),
-            }
-            try:
-                incident = json.loads(item["incident"])
-                if self._stale(source):
-                    self.queue.complete(int(item["id"]))
+            for group in groups:
+                items = group["items"]
+                processed += len(items)
+                group_source = {
+                    "id": group.get("source_id"),
+                    "station": group.get("station"),
+                    "frequency": group.get("frequency"),
+                    "segment": group.get("segment"),
+                }
+                if group.get("heard_at"):
+                    group_source["heardAt"] = group.get("heard_at")
+                stale_items = []
+                live_items = []
+                for item in items:
+                    incident = None
+                    try:
+                        incident = json.loads(item["incident"])
+                    except (TypeError, ValueError):
+                        stale_items.append((item, None))
+                        continue
+                    source = dict(group_source)
+                    if item.get("heard_at"):
+                        source["heardAt"] = item.get("heard_at")
+                    if self._stale(source):
+                        stale_items.append((item, incident))
+                    elif not isinstance(incident, dict) or not self._valid(incident):
+                        stale_items.append((item, incident))
+                    else:
+                        live_items.append((item, incident, source))
+                if stale_items:
+                    stale_ids = [int(item["id"]) for item, _ in stale_items]
+                    self.queue.expire(stale_ids, "stale queue item")
+                    self.queue.bump_stat("stale_dropped", len(stale_ids))
+                    for item, incident in stale_items:
+                        self._write_outbox(
+                            {
+                                "decision": "stale_queue",
+                                "incident": incident,
+                                "source": dict(
+                                    group_source,
+                                    itemId=int(item["id"]),
+                                ),
+                                "createdAt": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+                if not live_items:
+                    continue
+                try:
+                    valid_incidents = [incident for _, incident, _ in live_items]
+                    first_source = live_items[0][2]
+                    result = self._publish_remote(
+                        valid_incidents,
+                        str(group.get("transcript") or ""),
+                        first_source,
+                        repeat=bool(group.get("repeat")),
+                    )
+                    self._sent.append(time.time())
+                    live_ids = [int(item["id"]) for item, _, _ in live_items]
+                    self.queue.complete_many(live_ids)
+                    self.queue.bump_stat("queue_sent", len(live_ids))
                     self._write_outbox(
                         {
-                            "decision": "stale_queue",
-                            "incident": incident,
-                            "source": source,
+                            "decision": "queue_api",
+                            "incident": valid_incidents[0] if len(valid_incidents) == 1 else None,
+                            "incidents": valid_incidents,
+                            "source": first_source,
+                            "result": result,
                             "createdAt": datetime.now(timezone.utc).isoformat(),
                         }
                     )
-                    continue
-                result = self._publish_remote(
-                    [incident],
-                    str(item.get("transcript") or ""),
-                    source,
-                    repeat=bool(item.get("repeat")),
-                )
-                self._sent.append(time.time())
-                self.queue.complete(int(item["id"]))
-                self._write_outbox(
-                    {
-                        "decision": "queue_api",
-                        "incident": incident,
-                        "source": source,
-                        "result": result,
-                        "createdAt": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
-                sent += 1
-            except PublishError as error:
-                self._sent.append(time.time())
-                status = self.queue.fail(
-                    int(item["id"]),
-                    str(error),
-                    error.retryable,
-                )
-                self._write_outbox(
-                    {
-                        "decision": "queue_api_error" if error.retryable
-                        else "queue_api_rejected",
-                        "item": item.get("id"),
-                        "status": status,
-                        "error": str(error),
-                        "createdAt": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
-                failed += 1
-            except (ValueError, TypeError, KeyError) as error:
-                status = self.queue.fail(
-                    int(item["id"]),
-                    str(error),
-                    False,
-                )
-                self._write_outbox(
-                    {
-                        "decision": "queue_api_rejected",
-                        "item": item.get("id"),
-                        "status": status,
-                        "error": str(error),
-                        "createdAt": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
-                failed += 1
+                    sent += len(live_ids)
+                except PublishError as error:
+                    statuses = []
+                    for item, incident, source in live_items:
+                        status = self.queue.fail(
+                            int(item["id"]),
+                            str(error),
+                            error.retryable,
+                        )
+                        statuses.append(status)
+                    self.queue.bump_stat("queue_failed", len(live_items))
+                    failed += len(live_items)
+                    self._write_outbox(
+                        {
+                            "decision": "queue_api_error" if error.retryable
+                            else "queue_api_rejected",
+                            "items": [
+                                int(item["id"]) for item, _, _ in live_items
+                            ],
+                            "statuses": statuses,
+                            "error": str(error),
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                except (ValueError, TypeError, KeyError) as error:
+                    for item, incident, source in live_items:
+                        self.queue.fail(int(item["id"]), str(error), False)
+                    self.queue.bump_stat("queue_failed", len(live_items))
+                    failed += len(live_items)
+                    self._write_outbox(
+                        {
+                            "decision": "queue_api_rejected",
+                            "items": [
+                                int(item["id"]) for item, _, _ in live_items
+                            ],
+                            "error": str(error),
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
         return {"sent": sent, "failed": failed}
 
     def queue_stats(self) -> dict:
         return self.queue.stats()
+
+    def publish_stats(self) -> dict:
+        raw = self.queue.get_stats()
+        last_result = None
+        if raw.get("last_result"):
+            try:
+                last_result = json.loads(raw["last_result"])
+            except (TypeError, ValueError):
+                last_result = None
+        result = {
+            "apiCalls": int(float(raw.get("api_calls", 0) or 0)),
+            "apiErrors": int(float(raw.get("api_errors", 0) or 0)),
+            "published": int(float(raw.get("published", 0) or 0)),
+            "duplicates": int(float(raw.get("duplicates", 0) or 0)),
+            "skipped": int(float(raw.get("skipped", 0) or 0)),
+            "cleared": int(float(raw.get("cleared", 0) or 0)),
+            "touched": int(float(raw.get("touched", 0) or 0)),
+            "queued": int(float(raw.get("queued", 0) or 0)),
+            "queueSent": int(float(raw.get("queue_sent", 0) or 0)),
+            "queueFailed": int(float(raw.get("queue_failed", 0) or 0)),
+            "staleDropped": int(float(raw.get("stale_dropped", 0) or 0)),
+            "expired": int(float(raw.get("expired", 0) or 0)),
+            "lastAttemptAt": raw.get("last_attempt_at"),
+            "lastSuccessAt": raw.get("last_success_at"),
+            "lastError": raw.get("last_error"),
+            "lastResult": last_result,
+        }
+        return result

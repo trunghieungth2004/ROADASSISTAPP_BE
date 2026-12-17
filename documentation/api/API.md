@@ -392,7 +392,7 @@ Daily drill-down behind the mobile activity chart. Pass `date` (`YYYY-MM-DD`) an
 
 ### `GET /analytics/hotspots` **(Auth)**
 
-Combined road hotspot report over the `flags` collection, covering radio-published flags (`source=RADIO`) and user reports. Query `days` (1–90, default 30) and `minCount` (1–50, default 1). Each flag is snapped to the nearest HCMC segment within 300 m; flags that do not snap fall back to a geohash cell. Only confirmed and locked flags are counted; suggested, expired and rejected flags are skipped. Returns `totals` (`flags`, `counted`, `hotspots`, `radio`, `user`, `blackspots`, `bottlenecks`) and `hotspots` with `segmentId`, `road`, `lat`, `lng`, `radio`, `user`, `total`, `types`, `statuses`, `confirmedAccidents`, `confirmedCongestion`, `firstSeen`, `lastSeen`, `peakHour`, `peakShare`, `blackspot`, and `bottleneck`. A blackspot requires at least two confirmed accidents; a bottleneck requires at least three confirmed congestion flags with at least half in a two-hour window.
+Combined road hotspot report over the `flags` collection, covering radio-published flags (`source=RADIO`) and user reports. Query `days` (1–90, default 30) and `minCount` (1–50, default 1). Each flag is snapped to the nearest HCMC segment within 300 m; flags that do not snap fall back to a geohash cell. Confirmed, locked and expired flags are counted for historical risk; suggested and rejected flags are skipped. The report is cached in memory for 5 minutes (`HOTSPOT_CACHE_SECONDS`). Returns `totals` (`flags`, `counted`, `hotspots`, `radio`, `user`, `blackspots`, `bottlenecks`) and `hotspots` with `segmentId`, `road`, `lat`, `lng`, `radio`, `user`, `total`, `types`, `statuses`, `confirmedAccidents`, `confirmedCongestion`, `firstSeen`, `lastSeen`, `peakHour`, `peakShare`, `blackspot`, `bottleneck`, `kind` (`blackspot`/`bottleneck`/`hotspot`) and `radiusMeters` (100/120/90). A blackspot requires at least two confirmed accidents; a bottleneck requires at least three confirmed congestion flags with at least half in a two-hour window.
 
 **Query:** `?days=30&minCount=3`
 
@@ -677,7 +677,7 @@ Attach a ride configuration (solo/passenger/cargo with estimated footprint) to a
 
 ### `POST /flags` **(Auth + `RIDER` license)**
 
-Submit a road flag. Starts at `"1"` (Suggested) with `voteCount: 0` and a per-type TTL (`ACCIDENT` 1h, `FLOOD` 6h, `OBSTRUCTION` 3h). The reporter is the authenticated caller.
+Submit a road flag. Starts at `"1"` (Suggested) with `voteCount: 0` and a per-type TTL (`ACCIDENT` 1h, `FLOOD` 6h, `OBSTRUCTION` 3h, `CONGESTION` 10/20/30m by severity). The reporter is the authenticated caller.
 
 **Request:**
 ```json
@@ -686,10 +686,12 @@ Submit a road flag. Starts at `"1"` (Suggested) with `voteCount: 0` and a per-ty
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `type` | string | yes | One of `ACCIDENT`, `FLOOD`, `OBSTRUCTION` |
+| `type` | string | yes | One of `ACCIDENT`, `FLOOD`, `OBSTRUCTION`, `CONGESTION` |
+| `severity` | string | no | `LOW`, `MEDIUM`, `HIGH`; used for `CONGESTION` (defaults to `MEDIUM`) |
 | `lat` / `lng` | number | yes | Coordinates |
 | `note` | string | no | May be `""`/`null` |
-| `radiusMeters` | number | no | Impact radius 25–3000 m (routing block zone for `FLOOD`); defaults to 200 when omitted |
+| `radiusMeters` | number | no | Impact radius 25–3000 m (routing block zone for `FLOOD`); defaults to 200 when omitted. For `CONGESTION` the severity default is used when omitted |
+| `ttlMinutes` | number | no | 15–10080; for `CONGESTION` omit to use the severity default |
 
 **Response `201`:**
 ```json
@@ -754,7 +756,7 @@ Retract your own report (hard delete). Only the reporter may unflag; `"3"` (Lock
 
 ### `POST /flags/near` **(Auth)**
 
-List active flags near a point (`"4"` Expired and `"5"` Rejected are excluded). Responses include the requester's own `voteDirection` (`"up"` / `"down"` / `null`) for each flag.
+List active flags near a point (`"4"` Expired and `"5"` Rejected are excluded). Responses include the requester's own `voteDirection` (`"up"` / `"down"` / `null`) for each flag. Radio-published flags include `source: "RADIO"`, `severity`, `confidence`, `lastSeenAt`, `mentionCount` and a public `sourceDetail` (`station`, `frequency`, `heardAt`, `quote`); they never expose a rider handle or the raw transcript.
 
 **Request:**
 ```json
@@ -875,7 +877,8 @@ Route between two points for the caller's vehicle width and type (`vehicleType`,
   "destLat": 10.7758,
   "destLng": 106.7019,
   "stops": [{ "lat": 10.77, "lng": 106.68 }],
-  "width": 0.9
+  "width": 0.9,
+  "avoidHotspots": ["seg:cong-hoa#0"]
 }
 ```
 
@@ -885,6 +888,9 @@ Route between two points for the caller's vehicle width and type (`vehicleType`,
 | `destLat` / `destLng` | number | yes | Destination |
 | `stops` | array of `{lat, lng}` (max 10) | no | Via points, visited in order; part of the cache key |
 | `width` | number | no | Vehicle width in meters → bucket `<0.8` NARROW, `≤1.0` MEDIUM, else WIDE |
+| `avoidHotspots` | string[] (max 10) | no | Historical hotspot/blackspot keys from `/analytics/hotspots`; the route is solved with a buffer around each selected area. If no route avoids them all, the request returns `409` with `errors.avoidFailed: true`. |
+| `avoidTolls` | boolean | no | Car-class only; asks Valhalla to strongly avoid tolls (`use_tolls: 0`, `toll_booth_penalty: 1800`). Avoidance is soft: if no toll-free route exists, the route is returned with `tolls.warning`. |
+| `includeTolls` | boolean | no | Defaults to `true`. Adds a `tolls` object to the primary route. Bike/foot get `applicable: false` without calling the toll provider. |
 
 **Response `200` (fresh):**
 ```json
@@ -899,6 +905,39 @@ Route between two points for the caller's vehicle width and type (`vehicleType`,
         "durationSeconds": 512.3,
         "geometry": { "type": "LineString", "coordinates": [[106.6602, 10.7626], [106.68, 10.77], [106.7019, 10.7758]] },
         "source": "valhalla",
+        "hotspots": [
+          {
+            "key": "seg:cong-hoa#0",
+            "kind": "bottleneck",
+            "road": "Cộng Hòa",
+            "lat": 10.801,
+            "lng": 106.646,
+            "total": 6,
+            "confirmedAccidents": 0,
+            "confirmedCongestion": 6,
+            "radiusMeters": 120,
+            "distanceMeters": 840
+          }
+        ],
+        "tolls": {
+          "applicable": true,
+          "currency": "VND",
+          "total": 113000,
+          "estimated": true,
+          "source": "vietmap",
+          "fetchedAt": "2026-12-15T08:00:00.000Z",
+          "stations": [
+            {
+              "id": "222",
+              "name": "Trạm Thu Phí Dầu Giây",
+              "address": "Cao Tốc Hồ Chí Minh Long Thành Dầu Giây",
+              "type": "exit",
+              "price": 113000,
+              "lat": 10.918171,
+              "lng": 107.164082
+            }
+          ]
+        },
         "steps": [
           {
             "at": [106.68, 10.77],
@@ -920,7 +959,9 @@ Stop-less requests return up to 5 options in `routes` (same per-option shape, Va
 
 A trip whose geometry collapses to fewer than two points — origin and destination at the same spot — is refused with `404` `"No route found"`; nothing is returned or cached. The same bar applies on cache reads: a stored entry whose geometry has fewer than two coordinates is treated as a miss and re-solved, so a previously poisoned key self-heals instead of replaying a one-point `LineString`.
 
-Every option — primary first, then each alternative — is re-validated against active hazard flags — `FLOOD`, `OBSTRUCTION`, and `ACCIDENT` in `"2"` Confirmed / `"3"` Locked status, plus the caller's own `"1"` Suggested flags (a reporter is never routed through their own report; other riders see Suggested flags as non-blocking warnings only). If the geometry crosses a flag's impact circle (`radiusMeters`, per-type default: `FLOOD` 200 m, `OBSTRUCTION`/`ACCIDENT` 100 m), the service re-solves through Valhalla with every blocking circle passed as `exclude_polygons`, so the detour grows natively around the closure; when that re-solve threads between other flags and discovers 2+ new zones on a two-point request, up to 3 anchored corridor solves are tried and the shortest clean one wins (anchor stays server-side — `via` is absent and `source` stays `"detour"`); stops are sent as Valhalla `locations` in order, so every stop is preserved. See `200 (detour)` below. A blocked primary falls back to the first safe alternative; blocked alternatives get their own detour attempt. When an option still cannot be cleared, it is returned soft-blocked — raw geometry with `hazards` (same shape as the detour response below) — so a route is always shown when the engine has one.
+Every option — primary first, then each alternative — is re-validated against active hazard flags — `FLOOD`, `OBSTRUCTION`, `ACCIDENT`, and `CONGESTION` in `"2"` Confirmed / `"3"` Locked status, plus the caller's own `"1"` Suggested flags (a reporter is never routed through their own report; other riders see Suggested flags as non-blocking warnings only). If the geometry crosses a flag's impact circle (`radiusMeters`, per-type default: `FLOOD` 200 m, `OBSTRUCTION`/`ACCIDENT` 100 m), the service re-solves through Valhalla with every blocking circle passed as `exclude_polygons`, so the detour grows natively around the closure; when that re-solve threads between other flags and discovers 2+ new zones on a two-point request, up to 3 anchored corridor solves are tried and the shortest clean one wins (anchor stays server-side — `via` is absent and `source` stays `"detour"`); stops are sent as Valhalla `locations` in order, so every stop is preserved. See `200 (detour)` below. A blocked primary falls back to the first safe alternative; blocked alternatives get their own detour attempt. When an option still cannot be cleared, it is returned soft-blocked — raw geometry with `hazards` (same shape as the detour response below) — so a route is always shown when the engine has one.
+
+After a route is solved, each option is matched against the cached 30-day hotspot report. Matching hotspots are returned in `hotspots` with `key`, `kind` (`blackspot`/`bottleneck`/`hotspot`), road, coordinates, report counts, radio/user split, peak window, `radiusMeters` and `distanceMeters` along the route. The client can show a pre-route risk sheet and call `/routes` again with the selected `avoidHotspots` keys. Avoidance is strict for the selected keys: routes that still cross a selected buffer are discarded, and if none remain the endpoint returns `409` `"No route avoids the selected risk areas"` with `errors = {avoidFailed: true, hotspots: [...]}`.
 
 **Response `200` (detour):**
 ```json
@@ -973,6 +1014,63 @@ Detours are never written to `routing_cache`. If the re-solve still crosses a ha
 ```
 
 Removing the blocking flag (`POST /flags/unflag` by its reporter, or expiry) unblocks the next request automatically — no cache invalidation needed.
+
+### `POST /routes/tolls` **(Auth + `RIDER` license)**
+
+Quote tolls for a selected route alternative or an already-solved route. The server first samples the supplied geometry through VietMap `match-tolls`; if that fails, it falls back to a Route v4 origin/destination quote. Bike/foot return a policy quote with `applicable: false` and never call the provider. Results are cached for `TOLL_CACHE_SECONDS` (default 24 h). Provider disabled or unreachable returns `503`/`502`.
+
+**Request:**
+```json
+{
+  "originLat": 10.776,
+  "originLng": 106.700,
+  "destLat": 10.970,
+  "destLng": 107.180,
+  "stops": [],
+  "geometry": {
+    "type": "LineString",
+    "coordinates": [[106.700211, 10.776099], [107.164082, 10.918171], [107.178246, 10.974673]]
+  },
+  "vehicleType": "CAR",
+  "avoidTolls": false
+}
+```
+
+**Response `200`:**
+```json
+{
+  "statusCode": 200,
+  "status": "SUCCESS",
+  "data": {
+    "tolls": {
+      "applicable": true,
+      "currency": "VND",
+      "total": 113000,
+      "estimated": true,
+      "source": "vietmap",
+      "fetchedAt": "2026-12-15T08:00:00.000Z",
+      "stations": [
+        {
+          "id": "232",
+          "name": "Trạm Thu Phí Long Phước",
+          "address": "Cao Tốc Hồ Chí Minh Long Thành Dầu Giây",
+          "type": "entry",
+          "price": 0
+        },
+        {
+          "id": "222",
+          "name": "Trạm Thu Phí Dầu Giây",
+          "address": "Cao Tốc Hồ Chí Minh Long Thành Dầu Giây",
+          "type": "exit",
+          "price": 113000
+        }
+      ]
+    }
+  }
+}
+```
+
+`match-tolls` does not return station coordinates; the backend merges what it knows from Route v4 responses only when available. The route-level `tolls` object on the primary route is the primary source for map positions.
 
 ### `POST /routes/save` **(Auth + `RIDER` license)**
 
@@ -1186,9 +1284,9 @@ The backend now uses the gazetteer flags universally:
 - multiple components are selected only when a strong anchor exists
 - a point more than 5 km from the nearest anchor is rejected
 - non-ambiguous multi-component names may still use MapTiler, snapped within
-  2 km; otherwise the location is rejected
+  1.2 km; otherwise the location is rejected
 
-**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." }, "provider": "gemini" } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring. When Gemini returns a `checks` entry for a congested or hazardous candidate but omits it from `incidents`, the backend treats the result as incomplete and returns the Cloudflare fallback with `provider: "cloudflare"`, `fallbackReason: "incomplete"`, and `fallback: true` on each incident. Provider failures use `fallbackReason: "provider_error"`.
+**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." }, "provider": "gemini" } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring. When Gemini returns a `checks` entry for a congested or hazardous candidate but omits it from `incidents`, the backend logs `radio_extract_incomplete` and returns the partial Gemini result with `Thiếu địa điểm: ...` in `decision.reason` by default (`RADIO_INCOMPLETE_FALLBACK=off`). Set `RADIO_INCOMPLETE_FALLBACK=cloudflare` to restore the fallback, which returns `provider: "cloudflare"`, `fallbackReason: "incomplete"`, and `fallback: true` on each incident. Provider failures (429/5xx/timeout) still use `fallbackReason: "provider_error"`, with structured `radio_gemini_error` / `radio_extract_error` logs carrying cause, status, body slice and latency. The total extraction deadline (`RADIO_EXTRACT_DEADLINE_MS`, default 25000) stays below the radio client timeout; Gemini uses `RADIO_GEMINI_TIMEOUT_MS` (15000) and Cloudflare `RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Fallback confidence is capped at `RADIO_FALLBACK_CONFIDENCE` (default 0.85) while `providerConfidence` preserves the raw value. Ward or generic labels are rejected during extraction and publishing.
 
 ### `POST /radio/geocode` (radio pipeline only)
 
@@ -1205,12 +1303,17 @@ Internal service-to-service endpoint for the PhoWhisper pipeline. Requires
 `X-Radio-Secret` matching `RADIO_INGEST_SECRET`; not a rider endpoint and not
 rate-limited by the public limiter.
 
-The backend validates the three hazard types, HCMC bounds (`10.3–11.2` lat,
-`106.3–107.2` lng), confidence, deduplication (300 m, same type, 90 minutes)
-and a 10-per-hour radio cap. It creates a `status: "2"` flag with
-`source: "RADIO"`, `sourceDetail`, `confidence`, `lastSeenAt` and
-`mentionCount`, enqueues the existing hazard push and invalidates the flag
-cache. `cleared: true` expires matching active radio flags within 300 m.
+The backend validates the four hazard types (`ACCIDENT`, `FLOOD`,
+`OBSTRUCTION`, `CONGESTION`), HCMC bounds (`10.3–11.2` lat, `106.3–107.2`
+lng), confidence, and rejects ward/generic labels (`kind: "ward"`, `Phường…`,
+`vòng xoay`, etc.) as defense in depth alongside the radio-side publish
+filter. `locationPrecision` is optional and recorded in `sourceDetail`.
+It applies deduplication (300 m, same type, 90 minutes) and the configured
+hourly radio cap (10 hazards / 20 congestion). It creates a `status: "2"` flag
+with `source: "RADIO"`, `sourceDetail`, `confidence`, `lastSeenAt` and
+`mentionCount`; congestion also carries `severity` (`LOW`/`MEDIUM`/`HIGH`).
+It enqueues the existing hazard push and invalidates the flag cache.
+`cleared: true` expires matching active radio flags within 300 m.
 
 **Request:**
 ```json
@@ -1232,6 +1335,7 @@ cache. `cleared: true` expires matching active radio flags within 300 m.
       "quote": "Ngập nặng ở Cầu Sài Gòn",
       "matchedLabel": "Cầu Sài Gòn",
       "kind": "bridge",
+      "locationPrecision": "intersection",
       "radiusMeters": 200
     }
   ]
@@ -1244,6 +1348,7 @@ cache. `cleared: true` expires matching active radio flags within 300 m.
 
 Internal engine registration and node-agent endpoints:
 
+- `POST /internal/routing/routes` — `X-Routing-TUI-Secret: ROUTING_TUI_SECRET`; returns the recent live route feed (newest first, max 30) for the routing TUI.
 - `POST /engines/register` — `X-Engine-Secret: ENGINE_REGISTRY_SECRET`; upserts a Cloud Run or hosted engine record.
 - `POST /engines/deregister` — `X-Engine-Secret: ENGINE_REGISTRY_SECRET`; removes an engine record during teardown.
 - `POST /nodes/register` — registers or updates a node; a new node starts `PENDING`.
@@ -1265,10 +1370,11 @@ Admin endpoints (`role "1"`):
 - `POST /admin/engines/routing/refresh`
 - `POST /admin/engines/routing/logs`
 - `POST /admin/engines/routing/restart`
+- `POST /admin/engines/routing/sync`
 - `POST /admin/engines/routing/smoke`
 - `POST /admin/engines/routing/cache/clear`
 
-Node registration is one-time approved by an admin. `RADIO_LOGS`/`VALHALLA_LOGS` commands return the last N lines; the backend stores the result in `engine_logs` with a 30-day expiry. Cloud Run restart creates a new revision with the same image (`RESTARTED_AT` env); refresh starts the `valhalla-tiles-refresh` Cloud Run Job; logs come from Cloud Logging; cache clear wipes `routing_cache`.
+Node registration is one-time approved by an admin. `RADIO_LOGS`/`VALHALLA_LOGS` commands return the last N lines; the backend stores the result in `engine_logs` with a 30-day expiry. Pi routing restart and tile sync are queued through the node agent (`VALHALLA_RESTART`, `VALHALLA_SYNC`); refresh starts the `valhalla-tiles-refresh` Cloud Run Job; logs come from the Pi agent; cache clear wipes `routing_cache`.
 
 ---
 

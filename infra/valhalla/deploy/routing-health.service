@@ -1,13 +1,14 @@
 [Unit]
 Description=RoadAssist routing health probe
-Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/ENGINES.md
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/routing/MONITORING.md
 After=network-online.target docker.service
-Wants=network-online.target
+Wants=network-online.target docker.service
 
 [Service]
 TimeoutStartSec=45
 Type=oneshot
 User=archlinux
 WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/valhalla
+EnvironmentFile=-/home/archlinux/roadassist-radio/.valhalla.env
 Environment=ROUTING_ALERT_WEBHOOK=
-ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/valhalla/tools/routing_health.py --root /home/archlinux/ROADASSISTAPP_BE/infra/valhalla
+ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/valhalla/tools/routing_health.py --root /home/archlinux/ROADASSISTAPP_BE/infra/valhalla --url https://routing-pi.tail6d9e76.ts.net --retain-days 30

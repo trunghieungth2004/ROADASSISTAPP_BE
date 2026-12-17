@@ -709,6 +709,52 @@ describe("flagService.getNear", () => {
     expect(other.reporterUid).toBeUndefined();
     expect(other.reporterHandle).toBe("rider-u2");
   });
+  it("keeps radio provenance without a rider handle", async () => {
+    jest.mocked(flagRepository.findByGeohashPrefixes).mockResolvedValue([
+      {
+        id: "radio",
+        status: "2",
+        source: "RADIO",
+        reporterUid: "system-radio",
+        severity: "HIGH",
+        confidence: 0.94,
+        mentionCount: 3,
+        sourceDetail: {
+          station: "VOH3 FM 95.6",
+          frequency: "FM 95.6",
+          heardAt: "2026-12-13T14:00:00Z",
+          segment: "segment.mp3",
+          transcript: "raw transcript should stay internal",
+          mentions: [{
+            quote: "Kẹt xe nặng",
+            confidence: 0.94,
+            severity: "HIGH",
+          }],
+        },
+      },
+    ] as never);
+    const [radio] = await getNear({
+      lat: 10.72,
+      lng: 106.62,
+      requesterUid: "u1",
+    }) as Array<Record<string, unknown>>;
+    expect(radio).toMatchObject({
+      source: "RADIO",
+      severity: "HIGH",
+      confidence: 0.94,
+      mentionCount: 3,
+      sourceDetail: {
+        station: "VOH3 FM 95.6",
+        frequency: "FM 95.6",
+        quote: "Kẹt xe nặng",
+      },
+    });
+    expect(radio.reporterUid).toBeUndefined();
+    expect(radio.reporterHandle).toBeUndefined();
+    const detail = radio.sourceDetail as Record<string, unknown>;
+    expect(detail.transcript).toBeUndefined();
+    expect(detail.segment).toBeUndefined();
+  });
 });
 
 describe("flagService.reconcilePoints", () => {

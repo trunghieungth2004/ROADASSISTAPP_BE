@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from __future__ import annotations
 import argparse
 import json
 import re
@@ -6,7 +7,12 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-import osmium
+try:
+    import osmium
+    _HANDLER_BASE = osmium.SimpleHandler
+except ModuleNotFoundError:
+    osmium = None
+    _HANDLER_BASE = object
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -17,8 +23,13 @@ from app.geocode import (
     normalise,
     split_components,
 )
+from app.validation import (
+    NON_LOCATION_LABELS,
+    ROAD_LIKE_KINDS,
+    is_non_location_label,
+)
 
-DEFAULT_BOUNDS = (10.3, 106.3, 11.2, 107.2)
+DEFAULT_BOUNDS = (8.62, 106.32, 11.51, 107.58)
 DEFAULT_BOUNDARY = ROOT / "data" / "hcmc_boundary.json"
 MAX_COMPONENT_POINTS = 100
 MAX_ENTRY_POINTS = 300
@@ -128,21 +139,41 @@ def tags_of(item: object) -> dict[str, str]:
 def split_values(value: str) -> list[str]:
     return [
         part.strip()
-        for chunk in re.split(r"[;]", value or "")
-        for part in re.split(r"\s*/\s*", chunk)
+        for part in re.split(r"[;]", value or "")
         if part.strip()
     ]
 
 
-def classify(tags: dict[str, str]) -> str | None:
-    if tags.get("bridge") in {"yes", "viaduct", "boardwalk"} or tags.get("man_made") == "bridge":
-        return "bridge"
-    if tags.get("tunnel") == "yes":
-        return "tunnel"
-    if tags.get("highway") == "motorway_junction":
+def classify(
+    tags: dict[str, str],
+    name: str | None = None,
+) -> str | None:
+    source_name = name or display_name(tags)
+    norm_name = normalise(source_name)
+    highway = tags.get("highway") or ""
+    if highway == "motorway_junction":
         return "junction"
-    if tags.get("highway") in ROAD_CLASSES:
+    if highway.endswith("_link"):
+        if norm_name.startswith("cau "):
+            return "bridge"
+        if norm_name.startswith(("ham ", "duong ham ")):
+            return "tunnel"
+        return None
+    bridge_tag = (
+        tags.get("bridge") in {"yes", "viaduct", "boardwalk"}
+        or tags.get("man_made") == "bridge"
+    )
+    tunnel_tag = tags.get("tunnel") == "yes"
+    if highway in ROAD_CLASSES:
+        if norm_name.startswith("cau "):
+            return "bridge"
+        if norm_name.startswith(("ham ", "duong ham ")):
+            return "tunnel"
         return "road"
+    if bridge_tag:
+        return "bridge"
+    if tunnel_tag:
+        return "tunnel"
     if tags.get("boundary") == "administrative":
         admin_level = str(tags.get("admin_level", ""))
         if admin_level in {"9", "10"}:
@@ -182,7 +213,7 @@ def sample_way_points(
 
 def generic_name(name: str) -> bool:
     value = normalise(name)
-    if value in GENERIC_NAMES:
+    if value in GENERIC_NAMES or value in NON_LOCATION_LABELS:
         return True
     return any(re.match(pattern, value) for pattern in GENERIC_PATTERNS)
 
@@ -269,7 +300,7 @@ def aliases_for(tags: dict[str, str], name: str) -> set[str]:
     }
 
 
-class GazetteerBuilder(osmium.SimpleHandler):
+class GazetteerBuilder(_HANDLER_BASE):
     def __init__(
         self,
         bounds: tuple[float, float, float, float],
@@ -298,11 +329,16 @@ class GazetteerBuilder(osmium.SimpleHandler):
         osm_id: int,
         points: list[tuple[float, float]] | None = None,
     ) -> None:
-        kind = classify(tags)
-        if kind is None:
-            return
         name = display_name(tags)
         if not name:
+            return
+        kind = classify(tags, name)
+        if kind is None:
+            return
+        if (
+            kind in ROAD_LIKE_KINDS
+            and is_non_location_label(name, kind)
+        ):
             return
         key = normalise(name)
         if len(key) < 4 or key in EXCLUDED_NAMES:
@@ -478,6 +514,8 @@ class GazetteerBuilder(osmium.SimpleHandler):
 
 
 def main() -> None:
+    if osmium is None:
+        raise SystemExit("pyosmium is required: pip install osmium")
     parser = argparse.ArgumentParser()
     parser.add_argument("--pbf", required=True)
     parser.add_argument("--output", required=True)

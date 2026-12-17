@@ -7,7 +7,7 @@ const getRoute = async (req: Request, res: Response) => {
   try {
     const {uid: userId} = req as AuthedRequest;
     const {originLat, originLng, destLat, destLng, stops, width,
-      vehicleType, mode} = req.body;
+      vehicleType, mode, avoidHotspots, avoidTolls, includeTolls} = req.body;
     const result = await routingService.getRoute({
       userId,
       originLat,
@@ -18,8 +18,32 @@ const getRoute = async (req: Request, res: Response) => {
       width,
       vehicleType,
       mode,
+      avoidHotspots,
+      avoidTolls,
+      includeTolls,
     });
     sendSuccess(res, result);
+  } catch (error) {
+    handleServiceError(res, error as Error);
+  }
+};
+
+const getTollQuote = async (req: Request, res: Response) => {
+  try {
+    const {originLat, originLng, destLat, destLng, stops, geometry,
+      vehicleType, mode, avoidTolls} = req.body;
+    const result = await routingService.quoteTolls({
+      originLat,
+      originLng,
+      destLat,
+      destLng,
+      stops,
+      geometry,
+      vehicleType,
+      mode,
+      avoidTolls,
+    });
+    sendSuccess(res, {tolls: result});
   } catch (error) {
     handleServiceError(res, error as Error);
   }
@@ -38,4 +62,4 @@ const sweepRoutes = async (_req: Request, res: Response) => {
   }
 };
 
-export {getRoute, sweepRoutes};
+export {getRoute, getTollQuote, sweepRoutes};

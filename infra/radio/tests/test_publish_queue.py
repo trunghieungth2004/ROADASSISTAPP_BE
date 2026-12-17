@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -78,6 +79,18 @@ class PublishQueueTests(unittest.TestCase):
         status = self.queue.fail(int(item["id"]), "invalid", False)
         self.assertEqual(status, "FAILED")
         self.assertEqual(self.queue.stats()["failed"], 1)
+
+    def test_enqueue_persists_heard_at(self):
+        source = dict(
+            self.source,
+            heardAt="2026-12-15T12:00:00+00:00",
+        )
+        self.queue.enqueue("voh3", source, "text", self.incident)
+        with sqlite3.connect(self.path) as conn:
+            row = conn.execute(
+                "SELECT heard_at FROM publish_queue LIMIT 1"
+            ).fetchone()
+        self.assertEqual(row[0], "2026-12-15T12:00:00+00:00")
 
 
 class PublisherQueueTests(unittest.TestCase):
@@ -194,7 +207,7 @@ class PublisherQueueTests(unittest.TestCase):
         self.assertEqual(self.publisher.queue_stats()["pending"], 0)
         post.assert_not_called()
 
-    def test_stale_queued_item_is_completed(self):
+    def test_stale_queued_item_is_expired(self):
         source = dict(
             self.source,
             segment="segment-20200101-000000.mp3",
@@ -208,8 +221,120 @@ class PublisherQueueTests(unittest.TestCase):
         with patch("app.publish.httpx.post") as post:
             result = self.publisher.flush_queue()
         self.assertEqual(result, {"sent": 0, "failed": 0})
-        self.assertEqual(self.publisher.queue_stats()["done"], 1)
+        self.assertEqual(self.publisher.queue_stats()["expired"], 1)
+        self.assertEqual(self.publisher.queue_stats()["done"], 0)
+        stats = self.publisher.publish_stats()
+        self.assertEqual(stats["expired"], 1)
+        self.assertGreaterEqual(stats["staleDropped"], 1)
         post.assert_not_called()
+
+    def test_recent_heard_at_round_trip_is_not_stale(self):
+        from datetime import datetime, timezone
+
+        source = dict(
+            self.source,
+            segment="segment-20200101-000000.mp3",
+            heardAt=datetime.now(timezone.utc).isoformat(),
+        )
+        self.publisher.queue.enqueue(
+            "voh3",
+            source,
+            "kẹt xe trường chinh",
+            self.extraction["incidents"][0],
+        )
+        with patch("app.publish.httpx.post") as post:
+            post.return_value = SimpleNamespace(
+                status_code=200,
+                text="ok",
+                json=lambda: {"data": {"published": 1}},
+            )
+            result = self.publisher.flush_queue()
+        self.assertEqual(result, {"sent": 1, "failed": 0})
+        self.assertEqual(self.publisher.publish_stats()["queueSent"], 1)
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["source"]["heardAt"], source["heardAt"])
+
+    def test_queue_batches_incidents_for_same_segment(self):
+        second = dict(
+            self.extraction["incidents"][0],
+            matchedLabel="Nguyễn Văn Linh",
+            quote="kẹt xe nguyễn văn linh",
+        )
+        with patch("app.publish.httpx.post") as post:
+            post.return_value = SimpleNamespace(
+                status_code=503,
+                text="busy",
+                json=lambda: {},
+            )
+            self.publisher.publish(
+                {
+                    **self.extraction,
+                    "incidents": [self.extraction["incidents"][0], second],
+                },
+                self.source,
+            )
+        self.assertEqual(self.publisher.queue_stats()["pending"], 2)
+        with patch("app.publish.httpx.post") as post:
+            post.return_value = SimpleNamespace(
+                status_code=200,
+                text="ok",
+                json=lambda: {"data": {"published": 2}},
+            )
+            result = self.publisher.flush_queue()
+        self.assertEqual(result, {"sent": 2, "failed": 0})
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(len(post.call_args.kwargs["json"]["incidents"]), 2)
+        self.assertEqual(self.publisher.queue_stats()["done"], 2)
+        outbox = sorted(os.listdir(self.settings.outbox_dir))
+        decisions = []
+        for name in outbox:
+            with open(
+                os.path.join(self.settings.outbox_dir, name),
+                encoding="utf-8",
+            ) as handle:
+                decisions.append(json.load(handle)["decision"])
+        self.assertIn("queue_api", decisions)
+
+    def test_retryable_429_keeps_item_pending(self):
+        with patch("app.publish.httpx.post") as post:
+            post.return_value = SimpleNamespace(
+                status_code=429,
+                text="slow down",
+                json=lambda: {},
+            )
+            result = self.publisher.publish(self.extraction, self.source)
+        self.assertEqual(result["queued"], 1)
+        with patch("app.publish.httpx.post") as post:
+            post.return_value = SimpleNamespace(
+                status_code=429,
+                text="slow down",
+                json=lambda: {},
+            )
+            flush = self.publisher.flush_queue()
+        self.assertEqual(flush, {"sent": 0, "failed": 1})
+        self.assertEqual(self.publisher.queue_stats()["pending"], 1)
+        self.assertEqual(self.publisher.publish_stats()["queueFailed"], 1)
+
+    def test_client_cap_zero_passes_through(self):
+        self.settings.max_publish_per_hour = 0
+        publisher = Publisher(self.settings)
+        for index in range(12):
+            incident = dict(
+                self.extraction["incidents"][0],
+                quote=f"kẹt xe trường chinh {index}",
+            )
+            with patch("app.publish.httpx.post") as post:
+                post.return_value = SimpleNamespace(
+                    status_code=200,
+                    text="ok",
+                    json=lambda: {"data": {"published": 1}},
+                )
+                result = publisher.publish(
+                    {**self.extraction, "incidents": [incident]},
+                    self.source,
+                )
+            self.assertEqual(result["published"], 1)
+            self.assertEqual(publisher.queue_stats()["pending"], 0)
 
 
 if __name__ == "__main__":

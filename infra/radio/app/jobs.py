@@ -129,6 +129,20 @@ class JobQueue:
                 ),
             )
 
+    def skip(self, job_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'SKIPPED', finished_at = ?, error = NULL
+                WHERE id = ?
+                """,
+                (
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    job_id,
+                ),
+            )
+
     def fail(self, job_id: int, error: str, max_attempts: int = 3) -> bool:
         with self._lock, self._connect() as conn:
             row = conn.execute(

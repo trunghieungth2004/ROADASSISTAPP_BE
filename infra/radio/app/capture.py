@@ -1,9 +1,13 @@
+import json
 import logging
 import os
+import random
 import re
 import subprocess
 import threading
 import time
+from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from .config import Settings
@@ -73,17 +77,19 @@ def _reconnect_flags(url: str) -> list[str]:
 def _capture_command(
     settings: Settings,
     source: SourceConfig,
+    url: str | None = None,
 ) -> list[str]:
+    target_url = url or source.url
     return [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
         "warning",
-        *_reconnect_flags(source.url),
+        *_reconnect_flags(target_url),
         "-user_agent",
         settings.stream_user_agent,
         "-i",
-        source.url,
+        target_url,
         "-vn",
         "-ac",
         "1",
@@ -117,7 +123,60 @@ class Segmenter:
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
         self._failures = 0
+        self._urls = [source.url, *source.fallback_urls]
+        self._url_index = 0
+        self._exit_times: deque[float] = deque(maxlen=100)
+        self._stall_times: deque[float] = deque(maxlen=100)
+        self._last_exit_at: str | None = None
+        self._last_exit_reason: str | None = None
         os.makedirs(source.segments_dir, exist_ok=True)
+
+    def _refresh_source_urls(self) -> None:
+        path = getattr(self.settings, "sources_config_path", "")
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        raw_sources = payload.get("sources") if isinstance(payload, dict) else None
+        if not isinstance(raw_sources, list):
+            return
+        for raw in raw_sources:
+            if not isinstance(raw, dict):
+                continue
+            if str(raw.get("id", "")).strip().lower() != self.source.id:
+                continue
+            urls: list[str] = []
+            primary = str(raw.get("url", "")).strip()
+            if primary.startswith(("http://", "https://")):
+                urls.append(primary)
+            fallback = raw.get("fallback_urls")
+            if isinstance(fallback, str):
+                urls.extend(
+                    item.strip()
+                    for item in fallback.split(",")
+                    if item.strip().startswith(("http://", "https://"))
+                )
+            elif isinstance(fallback, list):
+                urls.extend(
+                    str(item).strip()
+                    for item in fallback
+                    if str(item).strip().startswith(("http://", "https://"))
+                )
+            single = str(raw.get("fallback_url", "")).strip()
+            if single.startswith(("http://", "https://")):
+                urls.insert(1 if urls and urls[0] == primary else 0, single)
+            urls = list(dict.fromkeys(urls))
+            if urls and urls != self._urls:
+                self._urls = urls
+                self.source = replace(
+                    self.source,
+                    url=urls[0],
+                    fallback_urls=tuple(urls[1:]),
+                )
+            return
 
     def start(self) -> None:
         if not self.source.url:
@@ -130,8 +189,18 @@ class Segmenter:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            command = _capture_command(self.settings, self.source)
-            LOGGER.info("starting stream capture source=%s", self.source.id)
+            self._refresh_source_urls()
+            if not self._urls:
+                time.sleep(5)
+                continue
+            url = self._urls[self._url_index % len(self._urls)]
+            command = _capture_command(self.settings, self.source, url)
+            LOGGER.info(
+                "starting stream capture source=%s url_index=%d",
+                self.source.id,
+                self._url_index % len(self._urls),
+            )
+            stalled = False
             log_path = self.source.capture_log
             try:
                 if os.path.getsize(log_path) > 5 * 1024 * 1024:
@@ -146,6 +215,7 @@ class Segmenter:
                         stderr=capture_log,
                     )
                 self._last_error = None
+                self._last_exit_reason = None
                 last_progress = time.time()
                 last_size = self._segment_bytes()
                 while not self._stop.is_set() and self._process.poll() is None:
@@ -162,6 +232,12 @@ class Segmenter:
                             "stream capture stalled; reconnecting source=%s",
                             self.source.id,
                         )
+                        stalled = True
+                        self._stall_times.append(time.time())
+                        self._last_exit_at = datetime.now(
+                            timezone.utc
+                        ).isoformat()
+                        self._last_exit_reason = "capture stalled; reconnecting"
                         self._process.terminate()
                         break
             except OSError as error:
@@ -177,22 +253,43 @@ class Segmenter:
                         self._process.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         self._process.kill()
+                if self._process is not None and not stalled:
+                    code = self._process.poll()
+                    if not self._stop.is_set():
+                        self._last_exit_reason = (
+                            f"capture exited with code {code}"
+                        )
                 self._process = None
             if not self._stop.is_set():
                 self._failures += 1
-                delay = min(
+                self._url_index += 1
+                self._exit_times.append(time.time())
+                if not stalled:
+                    self._last_exit_at = datetime.now(
+                        timezone.utc
+                    ).isoformat()
+                    if not self._last_exit_reason:
+                        self._last_exit_reason = "capture exited"
+                base_delay = min(
                     60,
                     5 * (2 ** min(self._failures - 1, 4)),
                 )
+                jitter = random.uniform(0.0, min(2.0, base_delay * 0.2))
+                delay = round(base_delay + jitter, 1)
                 self._last_error = (
                     f"capture exited; retrying in {delay}s"
                 )
                 LOGGER.warning(
-                    "stream capture exited, retrying in %ss source=%s",
+                    "stream capture exited, retrying in %.1fs source=%s",
                     delay,
                     self.source.id,
                 )
                 self._stop.wait(delay)
+
+    def _process_code(self) -> int | None:
+        if self._process is None:
+            return None
+        return self._process.poll()
 
     def _segment_bytes(self) -> int:
         try:
@@ -225,6 +322,23 @@ class Segmenter:
 
     def failures(self) -> int:
         return self._failures
+
+    def exits_last_hour(self) -> int:
+        cutoff = time.time() - 3600
+        return sum(1 for moment in self._exit_times if moment >= cutoff)
+
+    def stalls_last_hour(self) -> int:
+        cutoff = time.time() - 3600
+        return sum(1 for moment in self._stall_times if moment >= cutoff)
+
+    def last_exit_at(self) -> str | None:
+        return self._last_exit_at
+
+    def last_exit_reason(self) -> str | None:
+        return self._last_exit_reason
+
+    def urls(self) -> tuple[str, ...]:
+        return tuple(self._urls)
 
     def stop(self) -> None:
         self._stop.set()

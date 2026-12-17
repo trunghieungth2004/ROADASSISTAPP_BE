@@ -1,3 +1,6 @@
+import type {RouteHotspot} from "../hotspotService";
+import type {TollQuote} from "../toll/types";
+
 interface RouteOption {
   distanceMeters?: number;
   durationSeconds?: number;
@@ -6,6 +9,8 @@ interface RouteOption {
   via?: {lat: number; lng: number};
   hazards?: unknown;
   warnings?: unknown;
+  hotspots?: RouteHotspot[];
+  tolls?: TollQuote;
   steps?: Array<{
     at: [number, number];
     kind: string;

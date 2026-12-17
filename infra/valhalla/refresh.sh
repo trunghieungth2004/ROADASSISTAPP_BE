@@ -9,7 +9,9 @@ PROJECT="${GCLOUD_PROJECT:-$(node -p "JSON.parse(require('fs').readFileSync('$RO
 LOCATION="${TASK_QUEUE_LOCATION:-asia-southeast1}"
 REPO="${VALHALLA_REPO:-valhalla}"
 BUCKET="${VALHALLA_TILES_BUCKET:-${PROJECT}-valhalla-tiles}"
+PUBLIC_BUCKET="${VALHALLA_PUBLIC_BUCKET:-${BUCKET}-public}"
 PREFIX="${VALHALLA_TILES_PREFIX:-tiles}"
+PUBLIC_PREFIX="${VALHALLA_PUBLIC_PREFIX:-current}"
 JOB="${VALHALLA_REFRESH_JOB:-valhalla-tiles-refresh}"
 SCHEDULER="${VALHALLA_REFRESH_SCHEDULER:-valhalla-tiles-refresh}"
 CRON="${VALHALLA_REFRESH_CRON:-0 3 * * 0}"
@@ -30,17 +32,22 @@ ensure_repo() {
 }
 
 ensure_bucket() {
-  if ! gcloud storage buckets describe "gs://$BUCKET" --project="$PROJECT" >/dev/null 2>&1; then
-    gcloud storage buckets create "gs://$BUCKET" \
-      --project="$PROJECT" --location="$LOCATION" --uniform-bucket-level-access
-  fi
-  gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
-    --member="serviceAccount:$RUNTIME_SA" \
-    --role="roles/storage.objectAdmin" --project="$PROJECT" >/dev/null
+  for bucket in "$BUCKET" "$PUBLIC_BUCKET"; do
+    if ! gcloud storage buckets describe "gs://$bucket" --project="$PROJECT" >/dev/null 2>&1; then
+      gcloud storage buckets create "gs://$bucket" \
+        --project="$PROJECT" --location="$LOCATION" --uniform-bucket-level-access
+    fi
+    gcloud storage buckets add-iam-policy-binding "gs://$bucket" \
+      --member="serviceAccount:$RUNTIME_SA" \
+      --role="roles/storage.objectAdmin" --project="$PROJECT" >/dev/null
+  done
+  gcloud storage buckets add-iam-policy-binding "gs://$PUBLIC_BUCKET" \
+    --member="allUsers" --role="roles/storage.objectViewer" \
+    --project="$PROJECT" >/dev/null
 }
 
 ensure_job() {
-  local env="VALHALLA_OSM_URL=$OSM_URL,VALHALLA_TILES_BUCKET=$BUCKET,VALHALLA_TILES_PREFIX=$PREFIX"
+  local env="VALHALLA_OSM_URL=$OSM_URL,VALHALLA_TILES_BUCKET=$BUCKET,VALHALLA_PUBLIC_BUCKET=$PUBLIC_BUCKET,VALHALLA_TILES_PREFIX=$PREFIX,VALHALLA_PUBLIC_PREFIX=$PUBLIC_PREFIX"
   if gcloud run jobs describe "$JOB" --region="$LOCATION" --project="$PROJECT" >/dev/null 2>&1; then
     gcloud run jobs update "$JOB" --image="$BUILDER_IMAGE" --region="$LOCATION" \
       --project="$PROJECT" --service-account="$RUNTIME_SA" \
@@ -103,3 +110,4 @@ case "$MODE" in
 esac
 
 echo "valhalla tiles bucket: gs://$BUCKET/$PREFIX/current/tiles.tar"
+echo "valhalla public current: https://storage.googleapis.com/$PUBLIC_BUCKET/$PUBLIC_PREFIX/manifest.json"

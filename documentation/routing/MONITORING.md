@@ -12,23 +12,70 @@ cd /home/archlinux/ROADASSISTAPP_BE/infra/valhalla
 ./tools/routetop/run --once
 ```
 
+Local Pi view with hardware, routing telemetry and logs:
+
+```bash
+cd /home/archlinux/ROADASSISTAPP_BE/infra/valhalla/tools/routetop
+./pi-tui.sh
+```
+
+This tunnels Valhalla, the radio `/health` endpoint, and the fan API
+(`18093 -> Pi:8095`) over SSH and probes the Pi over SSH for container stats,
+tile sync state, health-probe history and logs. `routetop` and `radiotop`
+share the same Textual theme, header/status strip, resource cards, tabbed
+table, scrollable dialogs, help screen and key conventions.
+
 The TUI shows:
 
 ```text
 Valhalla status, version and tiles age
-Cloud Run revision, image and instance bounds when --cloud is used
-last smoke status, latency, distance and duration
-recent Cloud Run logs
+last smoke status, latency, distance, duration and age
+recent live POST /routes requests, newest first: origin/destination, distance,
+  duration, source, hazards/warnings/stops flags, cache state and options
+  (enter opens a fully scrollable detail view with stop coordinates)
+Pi CPU, load, RAM, disk, temperature, custom 12V fan duty/RPM/mode, official
+  Pi fan PWM/RPM, throttle and model (hardware only; no radio service fields)
+Valhalla/Caddy container status, health, memory/limit, CPU and restarts
+tile version, sync age, current symlink, manifest presence and retained sizes
+24-hour probe availability, smoke p95, latest probe age and max gap
+Valhalla or Caddy logs from the Pi, with warn/error filtering and auto-refresh
+legacy Cloud Run revision when --cloud is used
 ```
+
+The Routes tab reads `/internal/routing/routes` with
+`X-Routing-TUI-Secret`; the secret comes from the git-crypt protected
+`functions/config/routingTui.json`. The feed keeps the 30 most recent routes;
+a repeated cached request bumps the matching entry instead of adding a new
+row. The Logs tab auto-loads when activated, pulls `docker logs` from the Pi
+over SSH and refreshes while active.
+
+Direct mode reads `VALHALLA_URL` and `VALHALLA_AUTH_TOKEN` from the environment
+or `functions/.env`. The bearer token is only attached to Valhalla requests,
+never to the radio health endpoint or the routing API.
 
 Keys:
 
 ```text
-r   refresh status
-s   run route smoke
-l   load recent Cloud Run logs
-q   quit
+r                    refresh status, hardware, routes and telemetry
+s                    run route smoke
+l / 2                open Logs and load recent Pi logs
+v                    cycle log service (valhalla / caddy)
+f                    cycle log filter (all / warn+error)
+1                    open Routes
+enter                open route detail
+question mark        help
+q                    quit
 ```
+
+### Pi health probes
+
+The Pi runs `routing-health.service` every five minutes through the
+`routing-health.timer` systemd unit against
+`https://routing-pi.tail6d9e76.ts.net`, loading the bearer token from
+`/home/archlinux/roadassist-radio/.valhalla.env`. History is written to
+`/home/archlinux/valhalla/runtime/routing-health/` and retained for 30 days.
+The smoke probe validates route status, distance and duration bounds. A local
+`http://127.0.0.1:8002/status` probe is available for engine-only checks.
 
 ### Health probes
 
@@ -74,7 +121,15 @@ Installed units:
 routing-health.timer    every 5 minutes
 routing-audit.timer     daily 06:20
 routing-coverage.timer  daily 06:25
+routing-sync.timer      Sunday 03:30 and 06:00 (idempotent retry)
 ```
+
+The sync timer runs `valhalla_sync.py`, verifies manifests and checksums,
+writes `manifest.json` into the new version, atomically switches the version
+and state, restarts Valhalla, verifies `/status` and rolls back on failure.
+The health unit loads `.valhalla.env` for the bearer token. Duplicate user
+crontab entries for routing health and tile sync are not needed once these
+timers are installed.
 
 Remove them with:
 
@@ -82,9 +137,9 @@ Remove them with:
 sudo tools/install_monitoring.sh --uninstall
 ```
 
-Cloud Run is scale-to-zero, so zero idle instances is normal. Use Cloud
-Monitoring uptime checks and alert policies for host-independent alerts,
-5xx rate, cold starts and p95 latency.
+The Pi routing engine stays warm; Cloud Run scale-to-zero is legacy only. Use
+the Pi health timer plus an external Funnel probe for availability, and alert
+on 5xx rate, route smoke failures and missing heartbeats.
 
 ### Admin UI
 
@@ -94,13 +149,15 @@ Engines section:
 - Node cards with heartbeat, host, metrics and revoke
 - Engine cards for `routing-cloud` and `radio-dev`
 - Radio start/stop/restart, pause/resume publish, diagnostics, logs
-- Routing smoke test, restart, diagnostics, logs
+- Routing smoke test, restart, tile sync, diagnostics, logs
 - Log dialog with raw text and download
 - 15-second overview refresh
 
-Cloud Run routing actions use the GCP adapter: restart the same image as a
-new revision, trigger tile refresh, read Cloud Logging, run a smoke test and
-clear the routing cache. Agent commands are only used for local hosts.
+Pi routing restart, tile sync, logs and smoke use the node agent. Tile
+build refresh (`/admin/engines/routing/refresh`) still triggers the Cloud Run
+tile-build job; `/admin/engines/routing/sync` queues `VALHALLA_SYNC` on the Pi
+to pull the current manifest immediately. Cloud Run legacy actions retain the
+GCP adapter.
 
 ### Security
 

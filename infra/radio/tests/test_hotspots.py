@@ -146,7 +146,7 @@ class HotspotReportTest(unittest.TestCase):
                 "ts": stamp(1),
                 "type": "CONGESTION",
                 "matchedLabel": "Dầu Giây",
-                "candidateState": "confirmed",
+                "candidateState": "out_of_scope",
                 "lat": 10.94,
                 "lng": 107.14,
             },

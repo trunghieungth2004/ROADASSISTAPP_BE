@@ -29,27 +29,33 @@ def _normalise_chunks(chunks: Any) -> list[dict[str, Any]]:
     return result
 
 
-def prepare_audio(path: str) -> str:
+def prepare_audio(path: str, timeout: float = 120.0) -> str:
     handle, target = tempfile.mkstemp(suffix=".wav")
     os.close(handle)
-    completed = subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            path,
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            target,
-        ],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                path,
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                target,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        if os.path.exists(target):
+            os.unlink(target)
+        raise
     if completed.returncode != 0:
         if os.path.exists(target):
             os.unlink(target)
@@ -127,6 +133,68 @@ def _chunk_bounds(
     return padded
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _sherpa_chunk_config() -> tuple[float, float, float]:
+    maximum = _env_float("ASR_SHERPA_MAX_CHUNK_SECONDS", 20.0)
+    minimum = _env_float("ASR_SHERPA_MIN_CHUNK_SECONDS", 6.0)
+    pad = _env_float("ASR_SHERPA_CHUNK_PAD_SECONDS", 0.0)
+    if maximum <= 0:
+        return 0.0, max(1.0, minimum), max(0.0, pad)
+    maximum = max(1.0, maximum)
+    minimum = max(0.5, min(minimum, maximum))
+    return maximum, minimum, max(0.0, pad)
+
+
+def _decode_sherpa_chunks(
+    recognizer: Any,
+    samples: np.ndarray,
+    sample_rate: int,
+    max_chunk_seconds: float = 20.0,
+    min_chunk_seconds: float = 6.0,
+    pad_seconds: float = 0.0,
+) -> tuple[str, list[dict[str, Any]]]:
+    duration = len(samples) / sample_rate if sample_rate > 0 else 0.0
+    if duration <= 0:
+        return "", []
+    if max_chunk_seconds <= 0 or duration <= max_chunk_seconds:
+        bounds = [(0.0, duration)]
+    else:
+        bounds = _chunk_bounds(
+            samples,
+            sample_rate,
+            max_chunk_seconds=max_chunk_seconds,
+            min_chunk_seconds=min_chunk_seconds,
+            pad_seconds=pad_seconds,
+        )
+    parts: list[str] = []
+    chunks: list[dict[str, Any]] = []
+    for start, end in bounds:
+        clip = samples[
+            max(0, int(start * sample_rate)):
+            max(0, int(end * sample_rate))
+        ]
+        if len(clip) == 0:
+            continue
+        stream = recognizer.create_stream()
+        stream.accept_waveform(sample_rate, clip)
+        recognizer.decode_stream(stream)
+        text = str(stream.result.text or "").strip().lower()
+        if not text:
+            continue
+        parts.append(text)
+        chunks.append({
+            "text": text,
+            "timestamp": [round(start, 3), round(end, 3)],
+        })
+    return " ".join(parts).strip(), chunks
+
+
 class AsrEngine:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -200,18 +268,19 @@ class AsrEngine:
                     self._load()
                 if self._sherpa is not None:
                     samples, sample_rate = _read_wav(wav_path)
-                    stream = self._sherpa.create_stream()
-                    stream.accept_waveform(sample_rate, samples)
-                    self._sherpa.decode_stream(stream)
-                    text = stream.result.text.strip().lower()
+                    maximum, minimum, pad = _sherpa_chunk_config()
+                    text, chunks = _decode_sherpa_chunks(
+                        self._sherpa,
+                        samples,
+                        sample_rate,
+                        max_chunk_seconds=maximum,
+                        min_chunk_seconds=minimum,
+                        pad_seconds=pad,
+                    )
                     duration = len(samples) / sample_rate
                     return {
                         "text": text,
-                        "chunks": (
-                            [{"text": text, "timestamp": [0, duration]}]
-                            if text
-                            else []
-                        ),
+                        "chunks": chunks,
                         "backend": "sherpa",
                         "model": self.settings.asr_model,
                         "language": self.settings.asr_language,

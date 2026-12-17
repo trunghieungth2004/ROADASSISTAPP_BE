@@ -337,6 +337,7 @@ write_env() {
   set_env_value "$target" RADIO_HOST_PLATFORM "${RADIO_HOST_PLATFORM:-local}"
   set_env_value "$target" RADIO_MUSIC_MODE "${RADIO_MUSIC_MODE:-skip}"
   set_env_value "$target" RADIO_MUSIC_INTERVAL "${RADIO_MUSIC_INTERVAL:-1}"
+  set_env_value "$target" RADIO_MAX_PUBLISH_PER_HOUR "${RADIO_MAX_PUBLISH_PER_HOUR:-0}"
   set_env_value "$target" RADIO_JOB_CLAIM_GRACE_SECONDS "${RADIO_JOB_CLAIM_GRACE_SECONDS:-8}"
   set_env_value "$target" RADIO_MUSIC_HEALTH_URL "${RADIO_MUSIC_HEALTH_URL:-}"
   set_env_value "$target" RADIO_NODE_ID "${NODE_ID:-}"
@@ -975,10 +976,10 @@ prepare_pi() {
   local segment="${RADIO_SEGMENT_SECONDS:-${RADIO_PI_SEGMENT_SECONDS:-60}}"
   RADIO_SOURCE="$source"
   RADIO_SEGMENT_SECONDS="$segment"
-  NODE_ID="${NODE_ID:-node-pi-${source//,/-}}"
-  NODE_LABEL="${NODE_LABEL:-Pi radio ${source}}"
+  NODE_ID="${NODE_ID:-node-pi}"
+  NODE_LABEL="${NODE_LABEL:-Pi radio host}"
   NODE_HOSTING="${NODE_HOSTING:-LOCAL_PI}"
-  RADIO_ENGINE_ID="${RADIO_ENGINE_ID:-radio-pi-${source//,/-}}"
+  RADIO_ENGINE_ID="${RADIO_ENGINE_ID:-radio-pi}"
   ensure_sources_full
   write_sources "$source" "$TMP_DIR/sources.json"
   remote_root="$(remote_compose_dir)"
@@ -1047,14 +1048,28 @@ prepare_pi() {
   set_env_value "$TMP_ENV" RADIO_MUSIC_GATE "$music_gate"
   set_env_value "$TMP_ENV" RADIO_MUSIC_MODE "${RADIO_MUSIC_MODE:-skip}"
   set_env_value "$TMP_ENV" RADIO_MUSIC_INTERVAL "${RADIO_MUSIC_INTERVAL:-1}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_RETRY_SECONDS "${RADIO_MUSIC_RETRY_SECONDS:-5}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_QUEUE_CACHE_SECONDS "${RADIO_MUSIC_QUEUE_CACHE_SECONDS:-5}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_TIMEOUT_SECONDS "${RADIO_MUSIC_TIMEOUT_SECONDS:-8}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_STALE_SECONDS "${RADIO_MUSIC_STALE_SECONDS:-600}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_WATCHDOG_SECONDS "${RADIO_MUSIC_WATCHDOG_SECONDS:-120}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS "${RADIO_MUSIC_FFMPEG_TIMEOUT_SECONDS:-60}"
+  set_env_value "$TMP_ENV" RADIO_MUSIC_URL "${RADIO_MUSIC_URL:-}"
+  if [ -z "$(sed -n 's/^RADIO_MAX_PUBLISH_PER_HOUR=//p' "$TMP_ENV" | tail -1)" ]; then
+    set_env_value "$TMP_ENV" RADIO_MAX_PUBLISH_PER_HOUR "0"
+  fi
   set_env_value "$TMP_ENV" RADIO_JOB_CLAIM_GRACE_SECONDS "${RADIO_JOB_CLAIM_GRACE_SECONDS:-8}"
+  set_env_value "$TMP_ENV" RADIO_CLUSTER_DIAMETER_METERS "${RADIO_CLUSTER_DIAMETER_METERS:-1500}"
+  set_env_value "$TMP_ENV" RADIO_HEALTH_CACHE_SECONDS "${RADIO_HEALTH_CACHE_SECONDS:-5}"
+  set_env_value "$TMP_ENV" RADIO_EXTRACT_RETRY_ATTEMPTS "${RADIO_EXTRACT_RETRY_ATTEMPTS:-1}"
+  set_env_value "$TMP_ENV" RADIO_CAPTURE_EXIT_ALERT_PER_HOUR "${RADIO_CAPTURE_EXIT_ALERT_PER_HOUR:-2}"
   set_env_value "$TMP_ENV" RADIO_HOST_PLATFORM "pi"
   set_env_value "$TMP_ENV" RADIO_GAZETTEER_PATH "$(gazetteer_path)"
   set_env_value "$TMP_ENV" RADIO_GAZETTEER_MANIFEST_URL "$(gazetteer_manifest_url)"
   set_env_value "$TMP_ENV" RADIO_CORAL_MONITOR_MODEL "/models/kws/yamnet_edgetpu.tflite"
   set_env_value "$TMP_ENV" RADIO_CORAL_MONITOR_INTERVAL "5"
   if [ "$music_gate" = "on" ]; then
-    set_env_value "$TMP_ENV" RADIO_CORAL_HEALTH_URL "http://music-gate:8093/health"
+    set_env_value "$TMP_ENV" RADIO_CORAL_HEALTH_URL ""
     set_env_value "$TMP_ENV" RADIO_MUSIC_HEALTH_URL "http://music-gate:8093/health"
   elif [ "$coral_monitor" = "on" ]; then
     set_env_value "$TMP_ENV" RADIO_CORAL_HEALTH_URL "http://coral-monitor:8092/health"
@@ -1080,6 +1095,14 @@ prepare_pi() {
   echo "[radio] multi-node:  $(basename "$0") -multi"
 }
 
+wait_for_coral() {
+  if ssh_pi 'for _ in $(seq 1 60); do for d in /sys/bus/usb/devices/*; do [ -f "$d/idVendor" ] || continue; if [ "$(cat "$d/idVendor" 2>/dev/null)" = "18d1" ] && [ "$(cat "$d/idProduct" 2>/dev/null)" = "9302" ]; then exit 0; fi; done; sleep 1; done; exit 1' >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "[radio] warning: Coral 18d1:9302 not detected; music-gate will retry" >&2
+  return 0
+}
+
 cutover_pi() {
   DEVICE=pi
   ask_ssh_target
@@ -1103,6 +1126,7 @@ cutover_pi() {
   if [ "$kws_enabled" = "on" ] && ssh_pi "test -f '$remote_root/models/kws/model_edgetpu.tflite'"; then
     ssh_pi "cd '$remote_root' && docker compose --profile coral up -d --force-recreate radio coral-kws"
   elif [ "$music_gate" = "on" ] && ssh_pi "test -f '$remote_root/models/kws/yamnet_edgetpu.tflite'"; then
+    wait_for_coral
     ssh_pi "cd '$remote_root' && docker compose --profile music-gate up -d --force-recreate radio music-gate"
   elif [ "$coral_monitor" = "on" ] && ssh_pi "test -f '$remote_root/models/kws/yamnet_edgetpu.tflite'"; then
     ssh_pi "cd '$remote_root' && docker compose --profile coral-monitor up -d --force-recreate radio coral-monitor"
@@ -1163,6 +1187,7 @@ start_pi_live() {
   if [ "$kws_enabled" = "on" ] && ssh_pi "test -f '$remote_root/models/kws/model_edgetpu.tflite'"; then
     ssh_pi "cd '$remote_root' && docker compose --profile coral up -d --force-recreate radio coral-kws"
   elif [ "$music_gate" = "on" ] && ssh_pi "test -f '$remote_root/models/kws/yamnet_edgetpu.tflite'"; then
+    wait_for_coral
     ssh_pi "cd '$remote_root' && docker compose --profile music-gate up -d --force-recreate radio music-gate"
   elif [ "$coral_monitor" = "on" ] && ssh_pi "test -f '$remote_root/models/kws/yamnet_edgetpu.tflite'"; then
     ssh_pi "cd '$remote_root' && docker compose --profile coral-monitor up -d --force-recreate radio coral-monitor"

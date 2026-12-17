@@ -23,7 +23,9 @@ seeds). The push step also
 writes `PUSH_DELIVER_URL` / `DISPATCH_DELIVER_URL` into `functions/.env`
 when absent (never overwrites). Before the functions step it also syncs
 `functions/config/allowedOrigins.json` into `ALLOWED_ORIGINS` and validates
-the env. `npm run valhalla:remove` remains the only
+the env. Toll credentials live in `functions/config/toll.json` (git-crypt) and
+are synced by `scripts/lib/setup-secrets.sh` into `TOLL_PROVIDER`,
+`VIETMAP_API_KEY`, and `VIETMAP_BASE_URL`. `npm run valhalla:remove` remains the only
 manual op (engine teardown). Every script that shells out to
 `gcloud` (`deploy.sh`, `infra/valhalla/setup.sh`, `infra/valhalla/remove.sh`,
 `push:setup`, `setup-storage.sh`) first proves the credential works via
@@ -210,7 +212,13 @@ to 4 and `RADIO_SEGMENT_SECONDS` defaults to 60 on the Pi; override with
 `RADIO_PI_SEGMENT_SECONDS`. Root steps use `ssh -t` and the Pi sudo password;
 `RADIO_SUDO_NOPASSWD=1` is only for hosts with passwordless sudo. Use
 `RADIO_FAN_CURVE=off` to skip the fan change; `setup.sh -fan` and
-`setup.sh -fan-off` apply or revert it alone.
+`setup.sh -fan-off` apply or revert it alone. Pi setup defaults node/engine IDs
+to node-level `node-pi`/`radio-pi` (source-suffixed IDs remain aliases), writes
+the music-gate timeout/watchdog/stale and publish/cluster/health defaults, and
+keeps only `RADIO_MUSIC_HEALTH_URL` for the music gate. Backend radio deploys
+read `RADIO_INCOMPLETE_FALLBACK` (default off),
+`RADIO_FALLBACK_CONFIDENCE=0.85`, the extraction timeout budgets and
+`RADIO_GEOCODE_POLICY` from `functions/.env`.
 
 `LC` builds locally and deploys the GCE VM; `CC` builds with Cloud Build and
 deploys the same VM. Both install the node agent and monitoring timers by

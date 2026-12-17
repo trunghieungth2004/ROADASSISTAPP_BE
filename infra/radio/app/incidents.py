@@ -9,7 +9,8 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 
 from .config import Settings
-from .geocode import HCMC_BOUNDS, haversine_meters, load_hcmc_boundary
+from .geocode import HCMC_BOUNDS, boundary_path_for, haversine_meters, load_hcmc_boundary
+from .validation import is_non_location_label, outside_region_cue
 
 
 LOGGER = logging.getLogger("radio.incidents")
@@ -55,19 +56,6 @@ STRONG_WORDING = (
     "chan duong",
     "rao chan",
 )
-EXCLUDED_TERMS = (
-    "dau giay",
-    "cau phu cuong",
-    "long thanh",
-    "vung tau",
-    "dong nai",
-    "binh duong",
-    "ba ria",
-    "tay ninh",
-    "long an",
-    "tien giang",
-    "ben tre",
-)
 
 
 def _normalise(value: str) -> str:
@@ -87,6 +75,19 @@ def _quote_similarity(left: str, right: str) -> float:
     if not first or not second:
         return 0.0
     return len(first & second) / min(len(first), len(second))
+
+
+GENERIC_KINDS = {
+    "ward",
+    "generic",
+    "place",
+    "admin_area",
+    "locality",
+    "neighbourhood",
+    "city",
+    "district",
+    "region",
+}
 
 
 def _in_hcmc(lat, lng) -> bool:
@@ -175,8 +176,20 @@ class IncidentStore:
         max_records: int = 2000,
         ward_names: set[str] | None = None,
         overrides: dict[int, dict] | None = None,
+        cluster_max_diameter_meters: float | None = None,
     ):
         self.settings = settings
+        if cluster_max_diameter_meters is None:
+            try:
+                cluster_max_diameter_meters = float(
+                    os.getenv("RADIO_CLUSTER_DIAMETER_METERS", "1500")
+                )
+            except ValueError:
+                cluster_max_diameter_meters = 1500.0
+        self.max_cluster_diameter = max(
+            100.0,
+            float(cluster_max_diameter_meters),
+        )
         self.path = os.path.join(settings.data_dir, "incidents.jsonl")
         self._records: deque[dict] = deque(maxlen=max(100, max_records))
         self._lock = threading.Lock()
@@ -189,16 +202,7 @@ class IncidentStore:
         )
         self._overrides_mtime = self._overrides_file_mtime()
         self.on_change = None
-        boundary_path = os.path.join(
-            os.path.dirname(settings.gazetteer_path),
-            "hcmc_boundary.json",
-        )
-        if not os.path.exists(boundary_path):
-            boundary_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "data",
-                "hcmc_boundary.json",
-            )
+        boundary_path = boundary_path_for(settings.gazetteer_path)
         self.boundary = load_hcmc_boundary(boundary_path)
         self._load()
         if not self._records:
@@ -273,7 +277,11 @@ class IncidentStore:
         self._overrides_mtime = stamp
         return True
 
-    def _label_quality(self, label: str) -> str:
+    def _label_quality(self, label: str, kind: str = "") -> str:
+        if kind in GENERIC_KINDS:
+            return "generic"
+        if is_non_location_label(label, kind):
+            return "generic"
         normalised = _normalise(label)
         if normalised in {"vong xoay", "vanh dai", "duong dan sinh"}:
             return "generic"
@@ -287,9 +295,6 @@ class IncidentStore:
         return "specific"
 
     def _out_of_scope(self, record: dict) -> bool:
-        text = _normalise(str(record.get("matchedLabel") or ""))
-        if any(term in text for term in EXCLUDED_TERMS):
-            return True
         return not self._in_hcmc(record.get("lat"), record.get("lng"))
 
     def _in_hcmc(self, lat, lng) -> bool:
@@ -299,12 +304,98 @@ class IncidentStore:
             if not isinstance(lng, (int, float)):
                 return False
             return self.boundary.contains(float(lat), float(lng))
-        return _in_hcmc(lat, lng)
+        if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
+            return False
+        south, west, north, east = HCMC_BOUNDS
+        return south <= lat <= north and west <= lng <= east
+
+    @staticmethod
+    def _distance(left: dict, right: dict) -> float | None:
+        try:
+            return haversine_meters(
+                float(left.get("lat")),
+                float(left.get("lng")),
+                float(right.get("lat")),
+                float(right.get("lng")),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def _cluster_members(self, prior: dict) -> list[dict]:
+        root_seq = prior.get("duplicateOf")
+        if root_seq is None:
+            root_seq = prior.get("seq")
+        cluster_id = prior.get("clusterId")
+        members: list[dict] = []
+        seen: set[int] = set()
+        for record in self._records:
+            if record is prior:
+                continue
+            match = False
+            if root_seq is not None and (
+                record.get("seq") == root_seq
+                or record.get("duplicateOf") == root_seq
+            ):
+                match = True
+            if (
+                not match
+                and cluster_id
+                and record.get("clusterId") == cluster_id
+            ):
+                match = True
+            if not match:
+                continue
+            seq = int(record.get("seq") or 0)
+            if seq in seen:
+                continue
+            seen.add(seq)
+            members.append(record)
+        members.append(prior)
+        return members
+
+    def _cluster_fits(self, record: dict, prior: dict) -> bool:
+        members = self._cluster_members(prior)
+        for member in members:
+            if member is record:
+                continue
+            distance = self._distance(record, member)
+            if distance is not None and distance > self.max_cluster_diameter:
+                return False
+        coordinates = [
+            (member.get("lat"), member.get("lng"))
+            for member in members
+            if isinstance(member.get("lat"), (int, float))
+            and isinstance(member.get("lng"), (int, float))
+        ]
+        if isinstance(record.get("lat"), (int, float)) and isinstance(
+            record.get("lng"),
+            (int, float),
+        ):
+            coordinates.append((record.get("lat"), record.get("lng")))
+        for index, (lat, lng) in enumerate(coordinates):
+            for other_lat, other_lng in coordinates[index + 1:]:
+                distance = haversine_meters(
+                    float(lat),
+                    float(lng),
+                    float(other_lat),
+                    float(other_lng),
+                )
+                if distance > self.max_cluster_diameter:
+                    return False
+        return True
 
     def _cluster_match(self, record: dict, prior: dict) -> bool:
+        if not self._pair_match(record, prior):
+            return False
+        return self._cluster_fits(record, prior)
+
+    def _pair_match(self, record: dict, prior: dict) -> bool:
         incident_type = str(record.get("type") or "").upper()
         prior_type = str(prior.get("type") or "").upper()
-        hazard = {incident_type, prior_type} <= CROSS_TYPE_TYPES
+        hazard = (
+            incident_type != prior_type
+            and {incident_type, prior_type} <= CROSS_TYPE_TYPES
+        )
         if incident_type != prior_type and not hazard:
             return False
         moment = _moment(record.get("ts"))
@@ -414,6 +505,9 @@ class IncidentStore:
         if record.get("overrideReject"):
             reason = str(record.get("overrideReason") or "").strip()
             return "rejected", reason or "manual location review"
+        if record.get("outsideRegionCue"):
+            cue = str(record.get("outsideRegionCue"))
+            return "rejected", f"outside-region quote cue: {cue}"
         if record.get("duplicateOf") is not None:
             return "duplicate", f"duplicate of #{record.get('duplicateOf')}"
         if record.get("locationQuality") == "generic":
@@ -551,15 +645,16 @@ class IncidentStore:
         except (TypeError, ValueError):
             confidence_value = 0.0
         out_of_scope = self._out_of_scope(record)
-        quality = self._label_quality(label)
-        if str(record.get("kind") or "").lower() == "ward":
-            quality = "generic"
+        kind = str(record.get("kind") or "").strip().lower()
+        quality = self._label_quality(label, kind)
+        outside_cue = outside_region_cue(str(record.get("quote") or ""))
         publishable = (
             incident_type in PUBLISHABLE_TYPES
             and confidence_value >= self.settings.min_confidence
             and self._in_hcmc(record.get("lat"), record.get("lng"))
             and not out_of_scope
             and quality != "generic"
+            and outside_cue is None
             and not bool(record.get("cleared"))
             and not bool(record.get("overrideReject"))
         )
@@ -568,6 +663,7 @@ class IncidentStore:
             "confirmed" if publishable else "candidate"
         )
         record["locationQuality"] = quality
+        record["outsideRegionCue"] = outside_cue
         record["outOfScope"] = out_of_scope
         record["duplicateOf"] = None
         record["clusterId"] = f"incident-{record.get('seq')}"

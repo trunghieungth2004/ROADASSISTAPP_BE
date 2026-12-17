@@ -8,6 +8,14 @@ The backend used to route on a self-hosted OSRM instance with a custom
 This section is the usage-facing delta: what behaves differently in the app,
 and what the new limits are.
 
+Current production host: the Pi 5 runs `valhalla_service` on
+`127.0.0.1:8002`; Caddy on `127.0.0.1:8080` enforces a bearer token; Tailscale
+Funnel exposes `https://routing-pi.tail6d9e76.ts.net`. Tiles are built by the
+weekly Cloud Run job and pulled from the public GCS `current/` prefix. The
+Cloud Run `valhalla` service is no longer deployed. Local Pi route time is
+about 50–70 ms; API-to-Pi requests through Funnel measured about 0.6–1.3 s,
+so the Funnel relay is the main added latency.
+
 ### How a route is solved now
 
 1. Cache lookup by `origin:stops:dest:widthBucket` (unchanged).
@@ -183,6 +191,37 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
 `MAX_EXTRA_DISTANCE_METERS = 15000` over base, width pseudo-radius
 20 m (`WIDTH_PSEUDO_RADIUS_METERS`), hazard radii `FLOOD` 200 m /
 `OBSTRUCTION`+`ACCIDENT` 100 m with per-flag `radiusMeters` flooring up.
+
+### Historical risk and avoidance
+
+`/routes` also matches each solved geometry against the cached 30-day hotspot
+report from `/analytics/hotspots`. A hotspot is a cluster of confirmed,
+locked, or expired flags snapped to the same HCMC segment; rejected and
+suggested flags are excluded. Each match is returned as `hotspots[]` with
+`kind` (`blackspot`, `bottleneck`, or `hotspot`), type counts, radio/user
+split, peak window, `radiusMeters`, and `distanceMeters` along the route.
+
+Clients can ask for a risk-avoiding route with `avoidHotspots: [key, ...]`.
+The service loads the selected zones, adds a buffer ring around each one to
+the Valhalla `exclude_polygons` set, and rechecks the solved geometry. Routes
+that still touch a selected buffer are discarded; if none remain, the request
+returns `409` with `errors.avoidFailed: true` and the selected keys. Avoidance
+is a buffer around the snapped hotspot point, not a guaranteed exclusion of
+the entire named street. This is deliberate: it keeps the route legal while
+still steering around the known risk cluster.
+
+The hotspot report is cached in memory for `HOTSPOT_CACHE_SECONDS` (default
+300) so route requests do not rescan the flag history. The map endpoints use
+the same cached report. The app displays historical risks as dashed rings with
+count badges and leaves live hazard flags as solid circles with pins.
+
+### Tolls
+
+Toll pricing is a server-side sidecar, not a Valhalla feature. `POST /routes` prices only the primary route by calling VietMap Route v4 with `annotations=toll`; the response supplies `tolls[].price`, entry/exit type, and `lat`/`lng` for charged stations. `POST /routes/tolls` prices a selected alternative by sampling its geometry into VietMap `match-tolls`, falling back to a Route v4 OD quote if map matching fails. `match-tolls` does not return station coordinates, so the client only draws charged stations that already have coordinates from a Route v4 quote.
+
+Quotes are cached in `toll_quotes` for `TOLL_CACHE_SECONDS` (default 24 h). The cache key covers provider, vehicle class/capacity, and rounded OD points or geometry. `avoidTolls` maps to Valhalla `costing_options.auto.use_tolls = 0` and `toll_booth_penalty = 1800`; it is soft avoidance, and the response carries `tolls.warning` when the final route still has tolls. Bikes and pedestrians get `applicable: false` and never call VietMap.
+
+`VIETMAP_API_KEY` is injected from `functions/config/toll.json` through `scripts/lib/setup-secrets.sh`; the key never reaches FE or Mobile. Provider failure on `POST /routes` is non-fatal (route returns without tolls), while `POST /routes/tolls` returns `502`/`503`.
 
 ### Operational side-by-side
 

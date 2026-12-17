@@ -36,7 +36,14 @@ const SCHEMA = {
   required: ["isTrafficIncident", "reason", "incidents"],
 };
 const SYSTEM = `Bạn là bộ lọc sự cố giao thông radio TP.HCM. Trả về JSON theo schema.
-Chỉ true nếu có sự cố thực tế đang xảy ra tại TP.HCM với địa điểm cụ thể.
+Chỉ true nếu có sự cố thực tế đang xảy ra tại TP.HCM hiện tại với địa điểm cụ thể.
+Bản tin có thể xen kẽ Hà Nội hoặc tỉnh/thành khác; bỏ qua các đoạn nói về
+Hà Nội, Hải Phòng, Đà Nẵng, Cần Thơ hoặc mốc ngoài TP.HCM như Cầu Thăng Long,
+Cầu Thanh Trì, Cầu Chương Dương, Cầu Vĩnh Tuy, Sân bay Nội Bài, Sông Hồng,
+Hà Đông, Long Biên, Thạch Bàn, Cổ Linh, Đàm Quang Trung, Xã Đàn, Lĩnh Nam,
+kể cả khi tên đường trùng với đường ở TP.HCM.
+Không loại địa điểm chỉ vì tên tỉnh cũ Bình Dương, Bà Rịa–Vũng Tàu hoặc
+tên đường/cầu nằm trong hay cắt qua TP.HCM hiện tại.
 Nếu bản tin có tai nạn/ngập/chắn đường, chọn đúng loại gốc, không chọn CONGESTION phụ.
 Nếu chỉ ùn tắc, chọn CONGESTION.
 CONGESTION hợp lệ khi một địa điểm cụ thể được mô tả là xe đông, di chuyển chậm,
@@ -52,7 +59,12 @@ Không đặt tên đường chính vào fromText/toText.
 Nếu có danh sách ứng viên, chọn đúng tên ứng viên làm roadText.
 locationText là roadText kèm mốc giao lộ/hướng đi nếu có.
 evidenceQuote phải là đoạn nguyên văn trong bản tin, không diễn giải.
+evidenceQuote phải chứa tên đường hoặc mốc địa điểm cụ thể; không chọn ứng viên
+chỉ xuất hiện ở lời chào, quảng cáo hoặc cuối bản tin.
 confidence là số thực 0..1, ví dụ 0.95, không dùng 95.
+Chỉ dùng confidence từ 0.90 trở lên khi địa điểm và tình trạng đều rất rõ ràng;
+dùng 0.75 đến 0.89 khi thông tin còn mơ hồ, thiếu mốc hoặc chỉ suy đoán nhẹ.
+Không thổi phồng confidence; nêu lý do ngắn trong reason.
 Nếu không phải sự cố, isTrafficIncident=false và incidents=[].
 Nếu bản tin chỉ mô tả một địa điểm, incidents có đúng một object.`;
 
@@ -112,7 +124,18 @@ const callCloudflare = async (
   settings: Config,
   transcript: string,
   candidates: Candidate[],
+  timeoutMs?: number,
 ): Promise<unknown> => {
+  const configuredTimeout = Number(
+    process.env.RADIO_CLOUDFLARE_TIMEOUT_MS ?? 9000,
+  );
+  const timeout = Math.max(
+    1000,
+    Number.isFinite(configuredTimeout) ? configuredTimeout : 9000,
+  );
+  const effectiveTimeout = timeoutMs === undefined ?
+    timeout :
+    Math.max(1000, Math.min(timeout, timeoutMs));
   let response: Response;
   try {
     response = await fetch(`${settings.baseUrl}/chat/completions`, {
@@ -140,7 +163,7 @@ const callCloudflare = async (
           },
         },
       }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(effectiveTimeout),
     });
   } catch {
     throw new AppError("Cloudflare request failed", 502);

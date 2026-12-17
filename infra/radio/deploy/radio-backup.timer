@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist radio runtime backup daily
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/MONITORING.md
+
+[Timer]
+OnCalendar=*-*-* 03:10:00 Asia/Ho_Chi_Minh
+RandomizedDelaySec=10min
+AccuracySec=1min
+Persistent=true
+Unit=radio-backup.service
+
+[Install]
+WantedBy=timers.target

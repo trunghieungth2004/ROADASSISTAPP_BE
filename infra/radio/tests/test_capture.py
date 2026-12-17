@@ -65,6 +65,51 @@ class CaptureFlagsTests(unittest.TestCase):
         self.assertEqual(command[command.index("-strftime") + 1], "1")
         self.assertNotIn("-reconnect_at_eof", command)
 
+    def test_capture_command_accepts_alternate_url(self):
+        command = _capture_command(
+            FakeSettings(),
+            SOURCE,
+            "https://backup.example/live.m3u8",
+        )
+        self.assertIn("https://backup.example/live.m3u8", command)
+        self.assertNotIn("https://stream.example/live.m3u8", command)
+
+    def test_segmenter_refreshes_urls_from_config(self):
+        import json
+        from app.capture import Segmenter
+
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = os.path.join(directory, "sources.json")
+            with open(config_path, "w", encoding="utf-8") as handle:
+                json.dump({"sources": [{
+                    "id": "voh3",
+                    "url": "https://stream.example/new.m3u8",
+                    "fallback_url": "https://fallback.example/live.m3u8",
+                }]}, handle)
+            settings = FakeSettings()
+            settings.sources_config_path = config_path
+            source = SourceConfig(
+                id="voh3",
+                name="VOH3",
+                frequency="FM 95.6 MHz",
+                url="https://stream.example/live.m3u8",
+                enabled=True,
+                priority=10,
+                gate_config_path="/config/gate.json",
+                segments_dir=directory,
+                failed_dir=os.path.join(directory, "failed"),
+                outbox_dir=os.path.join(directory, "outbox"),
+                capture_log=os.path.join(directory, "capture.log"),
+                transcripts_dir=os.path.join(directory, "transcripts"),
+            )
+            segmenter = Segmenter(settings, source)
+            segmenter._refresh_source_urls()
+            self.assertEqual(segmenter.urls(), (
+                "https://stream.example/new.m3u8",
+                "https://fallback.example/live.m3u8",
+            ))
+            self.assertEqual(segmenter.exits_last_hour(), 0)
+
 
 class SegmentTimingTests(unittest.TestCase):
     def setUp(self):

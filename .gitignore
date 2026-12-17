@@ -87,6 +87,7 @@ infra/radio/.venv-gazetteer/
 functions/.engine-registry/
 functions/config/maptiler.json
 infra/radio/config/sources.json
+infra/radio/.valhalla.env
 infra/radio/config/sources.full.json
 __pycache__/
 *.pyc
@@ -95,3 +96,5 @@ infra/radio/tools/radiotop/.venv/
 infra/valhalla/runtime/
 
 infra/valhalla/tools/routetop/.venv/
+
+infra/fan/fantop/.venv/

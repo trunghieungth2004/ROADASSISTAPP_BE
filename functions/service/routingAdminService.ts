@@ -1,5 +1,6 @@
 import {GoogleAuth} from "google-auth-library";
 import * as routingCacheRepository from "../repository/routingCacheRepository";
+import {valhallaHeaders} from "../utils/valhalla";
 import {ValidationError} from "../utils/errors";
 
 const project = (): string =>
@@ -117,7 +118,7 @@ const smoke = async (url?: string) => {
     const started = Date.now();
     const response = await fetch(`${target}/route`, {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: valhallaHeaders(),
       signal: controller.signal,
       body: JSON.stringify({
         locations: [

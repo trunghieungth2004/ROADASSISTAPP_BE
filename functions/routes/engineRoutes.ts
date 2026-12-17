@@ -44,6 +44,10 @@ const mountEngineRoutes = (
     engineController.completeCommand,
   );
   app.post(
+    "/internal/routing/routes",
+    engineController.routingRoutes,
+  );
+  app.post(
     "/admin/engines/overview",
     requireAuth,
     requireRole(ROLE_ADMIN),
@@ -125,6 +129,14 @@ const mountEngineRoutes = (
     requireRole(ROLE_ADMIN),
     validate({body: schemas.adminRoutingRestart}),
     engineController.routingRestart,
+  );
+  app.post(
+    "/admin/engines/routing/sync",
+    writeLimited,
+    requireAuth,
+    requireRole(ROLE_ADMIN),
+    validate({body: schemas.adminRoutingSync}),
+    engineController.routingSync,
   );
   app.post(
     "/admin/engines/routing/smoke",

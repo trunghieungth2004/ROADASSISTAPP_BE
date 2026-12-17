@@ -1,7 +1,7 @@
 import {AppError, ValidationError} from "../../utils/errors";
 
 const MAPTILER_BASE = "https://api.maptiler.com/geocoding";
-const DEFAULT_BBOX = "106.3,10.3,107.2,11.2";
+const DEFAULT_BBOX = "106.32,8.62,107.58,11.51";
 const DEFAULT_PROXIMITY = "106.7,10.776";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_LIMIT = 500;

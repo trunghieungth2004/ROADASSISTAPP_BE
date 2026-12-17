@@ -1,0 +1,24 @@
+:8080 {
+	log {
+		output stdout
+		format json
+	}
+
+	request_body {
+		max_size 2MB
+	}
+
+	@authorized header Authorization "Bearer {$VALHALLA_AUTH_TOKEN}"
+
+	handle @authorized {
+		reverse_proxy valhalla:8002 {
+			header_down -Access-Control-Allow-Origin
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 30s
+			}
+		}
+	}
+
+	respond 401
+}

@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir \
 
 COPY app/__init__.py /app/app/__init__.py
 COPY app/geocode.py /app/app/geocode.py
+COPY app/validation.py /app/app/validation.py
 COPY scripts/build_gazetteer.py /app/scripts/build_gazetteer.py
 COPY scripts/validate_gazetteer.py /app/scripts/validate_gazetteer.py
 COPY data/hcmc_boundary.json /app/data/hcmc_boundary.json

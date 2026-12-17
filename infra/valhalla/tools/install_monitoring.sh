@@ -35,8 +35,8 @@ if [ -z "$SERVICE_USER" ]; then
   exit 1
 fi
 
-SERVICES="routing-health.service routing-health.timer routing-audit.service routing-audit.timer routing-coverage.service routing-coverage.timer"
-TIMERS="routing-health.timer routing-audit.timer routing-coverage.timer"
+SERVICES="routing-health.service routing-health.timer routing-audit.service routing-audit.timer routing-coverage.service routing-coverage.timer routing-sync.service routing-sync.timer"
+TIMERS="routing-health.timer routing-audit.timer routing-coverage.timer routing-sync.timer"
 
 if [ "$ACTION" = "uninstall" ]; then
   systemctl disable --now $TIMERS >/dev/null 2>&1 || true
@@ -59,12 +59,15 @@ for unit in $SERVICES; do
     *.service)
       sed \
         -e "s#/home/archlinux/ROADASSISTAPP_BE/infra/valhalla#$ROOT#g" \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/documentation#$ROOT/documentation#g" \
         -e "s#^User=.*#User=$SERVICE_USER#" \
         -e "s#^Environment=ROUTING_ALERT_WEBHOOK=.*#Environment=ROUTING_ALERT_WEBHOOK=$escaped_webhook#" \
         "$source_file" > "/etc/systemd/system/$unit"
       ;;
     *)
-      cp "$source_file" "/etc/systemd/system/$unit"
+      sed \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/documentation#$ROOT/documentation#g" \
+        "$source_file" > "/etc/systemd/system/$unit"
       ;;
   esac
 done

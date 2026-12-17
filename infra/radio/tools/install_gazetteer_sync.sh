@@ -80,12 +80,16 @@ for unit in $UNITS; do
     *.service)
       sed \
         -e "s#/home/archlinux/ROADASSISTAPP_BE/infra/radio#$ROOT#g" \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/documentation#$ROOT/documentation#g" \
         -e "s#^User=.*#User=$SERVICE_USER#" \
         -e "s#__MANIFEST_URL__#$escaped_url#g" \
         "$source_file" > "/etc/systemd/system/$unit"
       ;;
     *)
-      cp "$source_file" "/etc/systemd/system/$unit"
+      sed \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/infra/radio#$ROOT#g" \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/documentation#$ROOT/documentation#g" \
+        "$source_file" > "/etc/systemd/system/$unit"
       ;;
   esac
 done

@@ -6,9 +6,9 @@ the node agent.
 
 ### Current scope
 
-- Routing: Valhalla on Cloud Run.
-- Radio: Docker Compose on the dev machine, Pi, or a GCE VM (LC/CC).
-- Future: a Pi node can host radio and Valhalla; the same agent manages both.
+- Routing: Valhalla on the Pi behind Tailscale Funnel and Caddy.
+- Radio: Docker Compose on the Pi (production) or an on-demand offline lab.
+- The Pi node agent manages radio and routing commands.
 
 ### Records
 
@@ -89,10 +89,17 @@ The node secret is stored in `/etc/roadassist-agent.env`, mode 600.
 `infra/node-agent/agent.py` runs as a system service:
 
 ```text
-roadassist-node-agent.service
+[Service]
 User=roadassist-agent
 SupplementaryGroups=docker
 ```
+
+The agent polls commands every `POLL_SECONDS` (default 10), reads compact
+radio metrics from `/health/summary` with control `/sources` fallback, emits
+structured rate-limited error/backoff logs, and caches recently completed
+command results before resending so a result-delivery failure does not execute
+a command twice. Pi setup defaults node/engine IDs to node-level
+`node-pi`/`radio-pi`; older source-suffixed IDs remain valid aliases.
 
 Install from the compose directory:
 
@@ -105,7 +112,8 @@ sudo BACKEND_URL=https://api-pgjgmzblba-as.a.run.app \
   RADIO_ENGINE_ID=radio-dev \
   RADIO_SERVICE=radio \
   RADIO_MODEL=zipformer-vi-70k-int8 \
-  ENABLE_VALHALLA=0 \
+  ENABLE_VALHALLA=1 \
+  VALHALLA_ENGINE_ID=routing-pi \
   bash /home/archlinux/ROADASSISTAPP_BE/infra/node-agent/install.sh
 ```
 
@@ -136,6 +144,7 @@ RADIO_SOURCES_STATUS
 RADIO_SOURCE_SET
 VALHALLA_STATUS
 VALHALLA_RESTART
+VALHALLA_SYNC
 VALHALLA_SMOKE
 VALHALLA_LOGS
 NODE_DIAGNOSTICS
@@ -162,10 +171,12 @@ Known secret values are masked. The result is stored in `engine_logs` with a
 30-day `expiresAt`; admins can download it from the Engines panel. Every
 download is audited.
 
-Cloud Run logs come from Cloud Logging through
-`POST /admin/engines/routing/logs`; the same admin viewer displays and
-downloads them. The Cloud Run adapter also supports restart (same image, new
-revision), tile-refresh job execution, smoke tests and routing-cache clear.
+Pi routing logs come through the node agent and Cloud Run logs use Cloud
+Logging; the same admin viewer displays and downloads them. Pi restart and
+tile sync are queued as `VALHALLA_RESTART` and `VALHALLA_SYNC`. Tile build
+refresh still runs the Cloud Run job; use `/admin/engines/routing/sync` to make
+the Pi pull the current manifest immediately. Smoke tests and cache clear
+remain available.
 
 ### Admin API
 
@@ -181,6 +192,7 @@ POST /admin/engines/logs/list
 POST /admin/engines/routing/refresh
 POST /admin/engines/routing/logs
 POST /admin/engines/routing/restart
+POST /admin/engines/routing/sync
 POST /admin/engines/routing/smoke
 POST /admin/engines/routing/cache/clear
 ```

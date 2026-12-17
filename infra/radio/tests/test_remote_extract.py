@@ -258,5 +258,59 @@ class RemoteExtractorTests(unittest.TestCase):
         self.assertEqual(candidate["componentSpanMeters"], 0.0)
 
 
+    @patch("app.remote_extract.httpx.post")
+    def test_timeout_is_not_retried_by_default(self, post):
+        post.side_effect = httpx.ReadTimeout("read operation timed out")
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        result = extractor.extract("Va chạm ở Trường Chinh")
+        self.assertEqual(post.call_count, 1)
+        self.assertIn("unreachable", result["decision"]["reason"])
+
+    @patch("app.remote_extract.httpx.post")
+    def test_provider_fallback_counters_are_accurate(self, post):
+        post.return_value = FakeResponse(
+            {
+                "data": {
+                    "source": {},
+                    "transcript": "Va chạm ở Trường Chinh",
+                    "incidents": [],
+                    "decision": {
+                        "isTrafficIncident": False,
+                        "reason": "fallback",
+                    },
+                    "provider": "cloudflare",
+                    "fallbackReason": "provider_error",
+                }
+            }
+        )
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        extractor.extract("Va chạm ở Trường Chinh")
+        health = extractor.health()
+        self.assertEqual(health["providers"]["gemini"]["failures"], 1)
+        self.assertEqual(health["providers"]["cloudflare"]["success"], 1)
+        self.assertEqual(health["fallback"]["total"], 1)
+        self.assertEqual(
+            health["fallback"]["byReason"],
+            {"provider_error": 1},
+        )
+
+    @patch("app.remote_extract.httpx.post")
+    def test_connect_error_retries_only_when_configured(self, post):
+        import os
+
+        post.side_effect = httpx.ConnectError("dns")
+        previous = os.environ.get("RADIO_EXTRACT_RETRY_ATTEMPTS")
+        os.environ["RADIO_EXTRACT_RETRY_ATTEMPTS"] = "2"
+        try:
+            extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+            extractor.extract("Va chạm ở Trường Chinh")
+        finally:
+            if previous is None:
+                os.environ.pop("RADIO_EXTRACT_RETRY_ATTEMPTS", None)
+            else:
+                os.environ["RADIO_EXTRACT_RETRY_ATTEMPTS"] = previous
+        self.assertEqual(post.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

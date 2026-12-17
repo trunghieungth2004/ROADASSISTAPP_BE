@@ -59,6 +59,33 @@ class ClientTests(unittest.TestCase):
             path.write_text("RADIO_CONTROL_SECRET=abc\n", encoding="utf-8")
             self.assertEqual(load_secret(str(path)), "abc")
 
+    def test_health_uses_etag_and_returns_cached_payload_on_304(self):
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            if request.headers.get("if-none-match") == '"etag-1"':
+                return httpx.Response(304)
+            return httpx.Response(
+                200,
+                headers={"ETag": '"etag-1"'},
+                json={"status": "ok", "value": 1},
+            )
+
+        client = RadioClient("http://radio.test", "secret")
+        client._client = httpx.Client(
+            base_url="http://radio.test",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            first = client.health()
+            second = client.health()
+        finally:
+            client.close()
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(second["value"], 1)
+        self.assertEqual(calls[1].headers["if-none-match"], '"etag-1"')
+
 
 if __name__ == "__main__":
     unittest.main()

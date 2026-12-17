@@ -28,6 +28,7 @@ class SourceConfig:
     windows: str = ""
     off_air: str = ""
     quiet: str = ""
+    fallback_urls: tuple[str, ...] = ()
 
 
 def _read_json(path: str) -> dict:
@@ -101,6 +102,29 @@ def load_sources(settings: Settings) -> list[SourceConfig]:
         if not url.startswith(("http://", "https://")):
             continue
         seen.add(source_id)
+        fallback_urls: list[str] = []
+        raw_fallback = raw.get("fallback_urls")
+        if isinstance(raw_fallback, str):
+            fallback_urls.extend(
+                item.strip()
+                for item in raw_fallback.split(",")
+                if item.strip()
+            )
+        elif isinstance(raw_fallback, list):
+            fallback_urls.extend(
+                str(item).strip()
+                for item in raw_fallback
+                if str(item).strip()
+            )
+        single_fallback = str(raw.get("fallback_url", "")).strip()
+        if single_fallback:
+            fallback_urls.append(single_fallback)
+        fallback_urls = [
+            candidate
+            for candidate in dict.fromkeys(fallback_urls)
+            if candidate.startswith(("http://", "https://"))
+            and candidate != url
+        ]
         dirs = _source_dirs(settings, source_id)
         enabled = bool(raw.get("enabled", False))
         override = state.get(source_id)
@@ -130,6 +154,7 @@ def load_sources(settings: Settings) -> list[SourceConfig]:
             windows=str(raw.get("windows", "")).strip(),
             off_air=str(raw.get("off_air", "")).strip(),
             quiet=str(raw.get("quiet", "")).strip(),
+            fallback_urls=tuple(fallback_urls),
         ))
     return sources
 

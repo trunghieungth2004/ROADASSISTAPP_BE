@@ -60,8 +60,8 @@ case "$PORT" in
   ''|*[!0-9]*) echo "invalid port: $PORT" >&2; exit 1 ;;
 esac
 
-SERVICES="radio-health.service radio-health.timer radio-coverage.service radio-coverage.timer radio-audit.service radio-audit.timer radio-two-source.service"
-TIMERS="radio-health.timer radio-coverage.timer radio-audit.timer"
+SERVICES="radio-health.service radio-health.timer radio-coverage.service radio-coverage.timer radio-audit.service radio-audit.timer radio-two-source.service radio-backup.service radio-backup.timer"
+TIMERS="radio-health.timer radio-coverage.timer radio-audit.timer radio-backup.timer"
 
 if [ "$ACTION" = "uninstall" ]; then
   systemctl disable --now $TIMERS radio-two-source.service >/dev/null 2>&1 || true
@@ -84,13 +84,17 @@ for unit in $SERVICES; do
     *.service)
       sed \
         -e "s#/home/archlinux/ROADASSISTAPP_BE/infra/radio#$ROOT#g" \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/documentation#$ROOT/documentation#g" \
         -e "s#^User=.*#User=$SERVICE_USER#" \
         -e "s#^Environment=RADIO_ALERT_WEBHOOK=.*#Environment=RADIO_ALERT_WEBHOOK=$escaped_webhook#" \
         -e "s#127.0.0.1:8090#127.0.0.1:$PORT#g" \
         "$source_file" > "/etc/systemd/system/$unit"
       ;;
     *)
-      cp "$source_file" "/etc/systemd/system/$unit"
+      sed \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/infra/radio#$ROOT#g" \
+        -e "s#/home/archlinux/ROADASSISTAPP_BE/documentation#$ROOT/documentation#g" \
+        "$source_file" > "/etc/systemd/system/$unit"
       ;;
   esac
 done

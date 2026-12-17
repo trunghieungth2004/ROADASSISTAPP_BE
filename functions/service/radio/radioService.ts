@@ -4,15 +4,14 @@ import {STATUS_FLAGS} from "../../constants/status";
 import {haversineMeters} from "../../utils/geo";
 import * as cacheManager from "../../utils/cacheManager";
 import {effectiveRadiusMeters} from "../closureService";
+import {insideHcmc} from "./hcmcBoundary";
+import {
+  isGenericRadioLocation,
+  outsideRegionCue,
+} from "./radioIncidentRules";
 import {enqueueHazardPush} from "../taskQueueService";
 
 const NS = "flag";
-const HCMC_BOUNDS = {
-  south: 10.3,
-  west: 106.3,
-  north: 11.2,
-  east: 107.2,
-};
 const TTL_MS: Record<string, number> = {
   ACCIDENT: 60 * 60 * 1000,
   FLOOD: 6 * 60 * 60 * 1000,
@@ -79,6 +78,7 @@ type RadioIncident = {
   quote?: string;
   matchedLabel?: string | null;
   kind?: string | null;
+  locationPrecision?: string | null;
   radiusMeters?: number;
 };
 
@@ -120,10 +120,7 @@ const sourceNote = (
 };
 
 const inHcmc = (lat: number, lng: number): boolean =>
-  lat >= HCMC_BOUNDS.south &&
-  lat <= HCMC_BOUNDS.north &&
-  lng >= HCMC_BOUNDS.west &&
-  lng <= HCMC_BOUNDS.east;
+  insideHcmc(lat, lng);
 
 const isActive = (flag: flagRepository.FlagRecord): boolean =>
   ACTIVE_STATUSES.has(String(flag.status));
@@ -162,6 +159,23 @@ const parseTime = (value: unknown): number => {
   const parsed = Date.parse(value);
   return Number.isNaN(parsed) ? 0 : parsed;
 };
+
+const publishableIncident = (
+  type: string,
+  incident: RadioIncident,
+): boolean => (
+  Object.prototype.hasOwnProperty.call(TTL_MS, type) &&
+  Number.isFinite(incident.lat) &&
+  Number.isFinite(incident.lng) &&
+  inHcmc(incident.lat, incident.lng) &&
+  incident.confidence >= minConfidence() &&
+  !isGenericRadioLocation(
+    incident.matchedLabel,
+    incident.kind,
+    incident.locationPrecision,
+  ) &&
+  outsideRegionCue(incident.quote) === null
+);
 
 const severityOf = (incident: RadioIncident): string => {
   const value = String(incident.severity ?? "").toUpperCase();
@@ -615,13 +629,7 @@ const publishRadio = async ({
 
   for (const incident of ordered) {
     const type = String(incident.type ?? "").toUpperCase();
-    if (
-      !Object.prototype.hasOwnProperty.call(TTL_MS, type) ||
-      !Number.isFinite(incident.lat) ||
-      !Number.isFinite(incident.lng) ||
-      !inHcmc(incident.lat, incident.lng) ||
-      incident.confidence < minConfidence()
-    ) {
+    if (!publishableIncident(type, incident)) {
       skipped += 1;
       continue;
     }
@@ -717,6 +725,7 @@ const publishRadio = async ({
         transcript: transcript?.slice(0, 2000) ?? null,
         matchedLabel: incident.matchedLabel ?? null,
         kind: incident.kind ?? null,
+        locationPrecision: incident.locationPrecision ?? null,
         mentions: [mention],
         stations: source.station ? [source.station] : [],
         sourceCount: source.station ? 1 : 0,

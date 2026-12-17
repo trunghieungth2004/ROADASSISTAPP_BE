@@ -8,7 +8,7 @@ from .client import DEFAULT_URL, RadioClient, load_secret
 def main() -> None:
     parser = argparse.ArgumentParser(prog="radiotop")
     parser.add_argument("--url", default=os.getenv("RADIO_API_URL", DEFAULT_URL))
-    parser.add_argument("--refresh", type=float, default=2.0)
+    parser.add_argument("--refresh", type=float, default=5.0)
     parser.add_argument(
         "--tz-offset",
         type=float,
@@ -16,6 +16,7 @@ def main() -> None:
     )
     parser.add_argument("--env-file", default=None)
     parser.add_argument("--secret", default=None)
+    parser.add_argument("--fan-url", default=os.getenv("FAN_CONTROL_URL", ""))
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     secret = load_secret(args.env_file, args.secret)
@@ -29,6 +30,7 @@ def main() -> None:
             client,
             args.refresh,
             args.tz_offset,
+            args.fan_url,
         ).run()
     finally:
         client.close()

@@ -21,7 +21,10 @@ covers API and capture failures while the VM is running.
 A repeated failure does not send another message on every five-minute run.
 That keeps a long outage to one alert instead of one alert every five minutes.
 A source that goes down while the API is still reachable produces a degraded
-alert, so the webhook covers both the API and capture health.
+alert, so the webhook covers both the API and capture health. The probe also
+degrades on music-gate staleness/device errors, publish queue age/new drops,
+worker lag, fallback rate above threshold, resource/SD-write limits, and
+capture restarts.
 
 The alert is attempted after the health row is written. A webhook failure does
 not fail the systemd service; the probe still exits successfully.
@@ -78,8 +81,10 @@ Field meanings:
 | `serviceOk` | Only the `GET /health` HTTP result |
 | `status` | HTTP status from `GET /health`, `0` when the request failed |
 | `latencyMs` | Probe latency in milliseconds |
-| `error` | Transport error, HTTP error or `source down: <id>` |
+| `error` | Semicolon-joined summary of all failed checks |
+| `problems` | Structured list of failed checks with `kind` and `error` |
 | `sourceErrors` | Enabled live sources that are not capturing, with a reason |
+| `music`, `publishDrops`, `fallback`, `resources`, `coral`, `backup` | Compact check inputs and baseline counters |
 | `bootId` | Host boot id, useful to distinguish a reboot from a stream failure |
 | `seq` | Latest radio incident sequence reported by `/health` |
 | `sources` | Per-source capture state, failure count, last error and last segment |

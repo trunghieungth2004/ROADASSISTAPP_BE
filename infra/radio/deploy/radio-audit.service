@@ -1,6 +1,6 @@
 [Unit]
 Description=RoadAssist radio daily audit report
-Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/RADIO.md
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/RADIO.md
 
 [Service]
 Type=oneshot

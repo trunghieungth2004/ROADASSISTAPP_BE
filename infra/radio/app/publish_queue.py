@@ -23,6 +23,7 @@ class PublishQueue:
                     station TEXT,
                     frequency TEXT,
                     segment TEXT,
+                    heard_at TEXT,
                     transcript TEXT NOT NULL,
                     incident TEXT NOT NULL,
                     repeat INTEGER NOT NULL DEFAULT 0,
@@ -33,6 +34,24 @@ class PublishQueue:
                     last_attempt_at TEXT,
                     finished_at TEXT,
                     last_error TEXT
+                )
+                """
+            )
+            columns = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(publish_queue)"
+                ).fetchall()
+            }
+            if "heard_at" not in columns:
+                conn.execute(
+                    "ALTER TABLE publish_queue ADD COLUMN heard_at TEXT"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publish_stats (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 )
                 """
             )
@@ -74,14 +93,15 @@ class PublishQueue:
         ])
         key = hashlib.sha256(material.encode("utf-8")).hexdigest()
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        heard_at = source.get("heardAt")
         with self._lock, self._connect() as conn:
             result = conn.execute(
                 """
                 INSERT OR IGNORE INTO publish_queue
                     (incident_key, source_id, station, frequency, segment,
-                     transcript, incident, repeat, status, attempts,
+                     heard_at, transcript, incident, repeat, status, attempts,
                      created_at, next_attempt_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)
                 """,
                 (
                     key,
@@ -89,6 +109,7 @@ class PublishQueue:
                     source.get("station"),
                     source.get("frequency"),
                     segment,
+                    heard_at if isinstance(heard_at, str) else None,
                     transcript,
                     json.dumps(incident, ensure_ascii=False),
                     1 if repeat else 0,
@@ -96,6 +117,8 @@ class PublishQueue:
                     now,
                 ),
             )
+            if result.rowcount > 0:
+                self._bump_locked(conn, "queued")
             return result.rowcount > 0
 
     def claim_due(self) -> dict | None:
@@ -126,17 +149,90 @@ class PublishQueue:
             conn.commit()
             return dict(row)
 
-    def complete(self, item_id: int) -> None:
+    def claim_due_batch(self, limit: int = 100) -> list[dict]:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self._lock, self._connect() as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM publish_queue
+                WHERE status = 'PENDING' AND next_attempt_at <= ?
+                ORDER BY id
+                LIMIT ?
+                """,
+                (now, max(1, int(limit))),
+            ).fetchall()
+            if not rows:
+                conn.commit()
+                return []
+            ids = [int(row["id"]) for row in rows]
+            conn.executemany(
                 """
                 UPDATE publish_queue
-                SET status = 'DONE', finished_at = ?, last_error = NULL
+                SET status = 'RUNNING', last_attempt_at = ?
                 WHERE id = ?
                 """,
-                (now, item_id),
+                [(now, item_id) for item_id in ids],
             )
+            conn.commit()
+        groups: dict[tuple, dict] = {}
+        for row in rows:
+            item = dict(row)
+            key = (
+                item.get("source_id"),
+                item.get("segment"),
+                1 if item.get("repeat") else 0,
+            )
+            group = groups.get(key)
+            if group is None:
+                group = {
+                    "source_id": item.get("source_id"),
+                    "station": item.get("station"),
+                    "frequency": item.get("frequency"),
+                    "segment": item.get("segment"),
+                    "heard_at": item.get("heard_at"),
+                    "transcript": item.get("transcript") or "",
+                    "repeat": item.get("repeat") or 0,
+                    "items": [],
+                }
+                groups[key] = group
+            group["items"].append(item)
+        return list(groups.values())
+
+    def complete(self, item_id: int) -> None:
+        self.complete_many([item_id], "DONE")
+
+    def complete_many(self, item_ids: list[int], status: str = "DONE") -> None:
+        if not item_ids:
+            return
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                UPDATE publish_queue
+                SET status = ?, finished_at = ?, last_error = NULL
+                WHERE id = ?
+                """,
+                [(status, now, int(item_id)) for item_id in item_ids],
+            )
+            if status == "EXPIRED":
+                self._bump_locked(conn, "expired", len(item_ids))
+
+    def expire(self, item_ids: list[int], reason: str = "stale") -> None:
+        if not item_ids:
+            return
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                UPDATE publish_queue
+                SET status = 'EXPIRED', finished_at = ?, last_error = ?
+                WHERE id = ?
+                """,
+                [(now, reason[:2000], int(item_id)) for item_id in item_ids],
+            )
+            self._bump_locked(conn, "expired", len(item_ids))
 
     def fail(
         self,
@@ -180,6 +276,48 @@ class PublishQueue:
             )
             return status
 
+    def _bump_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: str,
+        amount: int = 1,
+    ) -> None:
+        row = conn.execute(
+            "SELECT value FROM publish_stats WHERE key = ?",
+            (key,),
+        ).fetchone()
+        current = int(float(row["value"])) if row else 0
+        conn.execute(
+            """
+            INSERT INTO publish_stats (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, str(current + int(amount))),
+        )
+
+    def bump_stat(self, key: str, amount: int = 1) -> None:
+        with self._lock, self._connect() as conn:
+            self._bump_locked(conn, key, amount)
+
+    def set_stat(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO publish_stats (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, str(value)),
+            )
+
+    def get_stats(self) -> dict:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM publish_stats"
+            ).fetchall()
+        return {str(row["key"]): str(row["value"]) for row in rows}
+
     def stats(self) -> dict:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
@@ -200,5 +338,6 @@ class PublishQueue:
                 "running": counts.get("RUNNING", 0),
                 "done": counts.get("DONE", 0),
                 "failed": counts.get("FAILED", 0),
+                "expired": counts.get("EXPIRED", 0),
                 "oldestPending": oldest["created_at"] if oldest else None,
             }

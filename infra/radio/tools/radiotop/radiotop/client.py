@@ -47,6 +47,8 @@ class RadioClient:
             base_url=self.base_url,
             timeout=timeout,
         )
+        self._health_etag = ""
+        self._health_payload: dict | None = None
 
     def close(self) -> None:
         self._client.close()
@@ -89,7 +91,31 @@ class RadioClient:
         return payload if isinstance(payload, dict) else {"data": payload}
 
     def health(self) -> dict:
-        return self._request("GET", "/health", control=False)
+        headers = {}
+        if self._health_etag:
+            headers["If-None-Match"] = self._health_etag
+        try:
+            response = self._client.request(
+                "GET",
+                "/health",
+                headers=headers,
+            )
+        except httpx.HTTPError as error:
+            raise RadioError(str(error)) from error
+        if response.status_code == 304 and self._health_payload is not None:
+            return self._health_payload
+        if response.status_code >= 400:
+            detail = response.text[:300]
+            raise RadioError(f"{response.status_code}: {detail}")
+        payload = response.json()
+        if not isinstance(payload, dict):
+            payload = {"data": payload}
+        self._health_payload = payload
+        self._health_etag = response.headers.get("etag") or ""
+        return payload
+
+    def health_summary(self) -> dict:
+        return self._request("GET", "/health/summary", control=False)
 
     def events(self, after: int = 0) -> dict:
         return self._request(

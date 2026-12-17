@@ -142,6 +142,23 @@ describe("postRoute", () => {
     expect(sent.exclude_polygons).toEqual([ring]);
   });
 
+  it("sends toll avoidance costing options for cars", async () => {
+    const fetchSpy = jest
+      .spyOn(global, "fetch")
+      .mockResolvedValue(okResponse(tripBody([SHAPE_A])));
+    await postRoute(
+      [{lat: 10.7626, lng: 106.6602}],
+      [],
+      "auto",
+      {avoidTolls: true},
+    );
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const sent = JSON.parse(init.body as string) as Record<string, unknown>;
+    expect(sent.costing_options).toEqual({
+      auto: {use_tolls: 0, toll_booth_penalty: 1800},
+    });
+  });
+
   it("throws 404 when no path exists", async () => {
     jest.spyOn(global, "fetch").mockResolvedValue({
       ok: false,
@@ -267,6 +284,29 @@ describe("postRoutes", () => {
     const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
     const sent = JSON.parse(init.body as string) as Record<string, unknown>;
     expect(sent.alternates).toBe(2);
+  });
+
+  it("sends the configured bearer token", async () => {
+    process.env.VALHALLA_AUTH_TOKEN = "test-routing-token";
+    const fetchSpy = jest.spyOn(global, "fetch").mockResolvedValue(
+      okResponse(tripBody([SHAPE_A])),
+    );
+    try {
+      await postRoutes(
+        [
+          {lat: 10.7626, lng: 106.6602},
+          {lat: 10.7758, lng: 106.7019},
+        ],
+        [],
+        1,
+      );
+      const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+      expect(init.headers).toEqual(expect.objectContaining({
+        Authorization: "Bearer test-routing-token",
+      }));
+    } finally {
+      delete process.env.VALHALLA_AUTH_TOKEN;
+    }
   });
 
   it("omits alternates for multi-point requests", async () => {

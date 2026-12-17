@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -14,11 +15,20 @@ from .transcripts import TranscriptStore
 
 
 LOGGER = logging.getLogger("radio.extract")
-RETRY_ATTEMPTS = 3
+RETRY_ATTEMPTS = 1
+
+
+def _retry_attempts() -> int:
+    try:
+        value = int(os.getenv("RADIO_EXTRACT_RETRY_ATTEMPTS", str(RETRY_ATTEMPTS)))
+    except ValueError:
+        value = RETRY_ATTEMPTS
+    return max(1, min(3, value))
 
 
 def _post_with_retry(settings: Settings, body: dict[str, Any]):
-    for attempt in range(RETRY_ATTEMPTS):
+    attempts = _retry_attempts()
+    for attempt in range(attempts):
         try:
             response = httpx.post(
                 settings.radio_extract_url,
@@ -26,13 +36,17 @@ def _post_with_retry(settings: Settings, body: dict[str, Any]):
                 headers={"X-Radio-Secret": settings.radio_extract_secret},
                 timeout=float(settings.radio_extract_timeout_seconds),
             )
-        except httpx.HTTPError:
-            if attempt + 1 >= RETRY_ATTEMPTS:
+        except httpx.HTTPError as error:
+            retryable = isinstance(
+                error,
+                (httpx.ConnectError, httpx.ConnectTimeout),
+            )
+            if attempt + 1 >= attempts or not retryable:
                 raise
-            time.sleep(1.5 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
             continue
-        if response.status_code >= 500 and attempt + 1 < RETRY_ATTEMPTS:
-            time.sleep(1.5 * (attempt + 1))
+        if response.status_code >= 500 and attempt + 1 < attempts:
+            time.sleep(0.5 * (attempt + 1))
             continue
         return response
     raise RuntimeError("radio extract retry exhausted")
@@ -57,6 +71,11 @@ class RemoteExtractor:
         self._provider_stats = {
             "gemini": self._new_provider_stats(),
             "cloudflare": self._new_provider_stats(),
+        }
+        self._fallback_stats: dict[str, Any] = {
+            "total": 0,
+            "byReason": {},
+            "lastAt": None,
         }
 
     @staticmethod
@@ -88,6 +107,16 @@ class RemoteExtractor:
             stats["failures"] += 1
             stats["lastError"] = error
 
+    def _record_fallback(self, reason: str) -> None:
+        self._fallback_stats["total"] = int(
+            self._fallback_stats.get("total") or 0
+        ) + 1
+        reasons = self._fallback_stats.setdefault("byReason", {})
+        reasons[reason] = int(reasons.get(reason) or 0) + 1
+        self._fallback_stats["lastAt"] = datetime.now(
+            timezone.utc
+        ).isoformat()
+
     def health(self) -> dict[str, Any]:
         return {
             "engine": "gemini",
@@ -102,6 +131,11 @@ class RemoteExtractor:
             "providers": {
                 name: dict(stats)
                 for name, stats in self._provider_stats.items()
+            },
+            "fallback": {
+                "total": int(self._fallback_stats.get("total") or 0),
+                "byReason": dict(self._fallback_stats.get("byReason") or {}),
+                "lastAt": self._fallback_stats.get("lastAt"),
             },
             "gate": self.gate.health(),
             "dedupe": self.deduper.health(),
@@ -159,10 +193,10 @@ class RemoteExtractor:
                 "generic": match.entry.generic,
                 "inHcmc": match.entry.in_hcmc,
                 "manual": match.entry.manual,
-                "componentCount": len(match.entry.components),
+                "componentCount": match.entry.component_count(),
                 "componentSpanMeters": (
                     round(component_span_meters(match.entry.components), 1)
-                    if len(match.entry.components) > 1
+                    if match.entry.component_count() > 1
                     else 0.0
                 ),
             }
@@ -494,6 +528,12 @@ class RemoteExtractor:
             "decision": decision,
         }
         engine = str(data.get("provider") or "gemini")
+        fallback_reason = data.get("fallbackReason")
+        if engine == "cloudflare" and isinstance(fallback_reason, str):
+            self._record_provider("gemini", False, fallback_reason)
+            self._record_fallback(fallback_reason)
+        elif isinstance(fallback_reason, str) and fallback_reason:
+            self._record_fallback(fallback_reason)
         self._record_provider(engine, True)
         result = {
             "text": request["transcript"],
@@ -505,7 +545,7 @@ class RemoteExtractor:
             "shadow": gate.shadow,
             "gate": gate.reason,
             "gemini_called": True,
-            "fallbackReason": data.get("fallbackReason"),
+            "fallbackReason": fallback_reason,
         }
         self.gate.record(True, gate.shadow)
         if incidents or (

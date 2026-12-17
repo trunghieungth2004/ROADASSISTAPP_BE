@@ -128,6 +128,16 @@ class ServiceError extends Error {
 
 const valhallaUrl = (): string =>
   process.env.VALHALLA_URL || "http://localhost:8002";
+const valhallaAuthToken = (): string =>
+  (process.env.VALHALLA_AUTH_TOKEN ?? "").trim();
+const valhallaHeaders = (): Record<string, string> => {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  const token = valhallaAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+};
 const VALHALLA_TIMEOUT_MS = 15000;
 const COSTING_SCOOTER = "motor_scooter";
 const COSTING_AUTO = "auto";
@@ -307,11 +317,16 @@ const dedupeRoutes = <T extends {geometry?: unknown}>(routes: T[]): T[] => {
   return unique;
 };
 
+interface RouteOptions {
+  avoidTolls?: boolean;
+}
+
 const postRoutes = async (
   locations: LatLng[],
   excludePolygons: Ring[] = [],
   maxAlternates = 1,
   costing: string = VALHALLA_COSTING,
+  options: RouteOptions = {},
 ): Promise<ValhallaRoute[]> => {
   const want = Math.max(
     1,
@@ -336,6 +351,14 @@ const postRoutes = async (
     locations: locations.map((p) => ({lat: p.lat, lon: p.lng})),
     costing,
   };
+  if (options.avoidTolls === true && costing === COSTING_AUTO) {
+    body.costing_options = {
+      auto: {
+        use_tolls: 0,
+        toll_booth_penalty: 1800,
+      },
+    };
+  }
   if (want > 1 && locations.length === 2) {
     body.alternates = want - 1;
   }
@@ -346,7 +369,7 @@ const postRoutes = async (
     try {
       response = await fetch(`${valhallaUrl()}/route`, {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
+        headers: valhallaHeaders(),
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(VALHALLA_TIMEOUT_MS),
       });
@@ -390,8 +413,15 @@ const postRoute = async (
   locations: LatLng[],
   excludePolygons: Ring[] = [],
   costing: string = VALHALLA_COSTING,
+  options: RouteOptions = {},
 ): Promise<ValhallaRoute> => {
-  const routes = await postRoutes(locations, excludePolygons, 1, costing);
+  const routes = await postRoutes(
+    locations,
+    excludePolygons,
+    1,
+    costing,
+    options,
+  );
   return routes[0];
 };
 
@@ -405,6 +435,8 @@ export {
   costingForVehicle,
   costingForMode,
   valhallaUrl,
+  valhallaAuthToken,
+  valhallaHeaders,
   VALHALLA_COSTING,
   COSTING_SCOOTER,
   COSTING_AUTO,
@@ -413,6 +445,7 @@ export {
   ServiceError,
   LatLng,
   Ring,
+  RouteOptions,
   ValhallaRoute,
   RouteStep,
   maneuverKind,

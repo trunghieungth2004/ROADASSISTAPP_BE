@@ -1,12 +1,16 @@
 import * as activeRouteRepository from
   "../../repository/activeRouteRepository";
 import * as closureService from "../closureService";
-import {haversineMeters} from "../../utils/geo";
+import {haversineMeters, lineStringHitsCircles} from "../../utils/geo";
 import {logWarn} from "../../utils/logger";
 import {COSTING_AUTO, circleToRing, postRoutes} from "../../utils/valhalla";
-import type {LatLng} from "../../utils/valhalla";
-import {EndpointBlockedError, RouteBlockedError, WidthBlockedError} from
-  "./errors";
+import type {LatLng, Ring} from "../../utils/valhalla";
+import {
+  AvoidBlockedError,
+  EndpointBlockedError,
+  RouteBlockedError,
+  WidthBlockedError,
+} from "./errors";
 import {
   steerThroughCorridor,
   STEER_MIN_FRESH_ZONES,
@@ -18,6 +22,14 @@ import {
   withTightZones,
   type WidthBlock,
 } from "./widthGate";
+
+interface AvoidZone {
+  key: string;
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  [key: string]: unknown;
+}
 
 const MAX_EXTRA_DISTANCE_METERS = 15000;
 const DETOUR_ATTEMPTS = 4;
@@ -95,6 +107,10 @@ const routeSafely = async ({
   baseSteps,
   blocking,
   warnings,
+  avoidRings,
+  avoidZones,
+  avoidKeys,
+  avoidTolls,
 }: {
   originLat: number;
   originLng: number;
@@ -112,6 +128,10 @@ const routeSafely = async ({
   baseSteps?: RouteOption["steps"];
   blocking: closureService.BlockingZone[];
   warnings: unknown;
+  avoidRings: Ring[];
+  avoidZones: AvoidZone[];
+  avoidKeys: string[];
+  avoidTolls?: boolean;
 }): Promise<RouteOption> => {
   const queueError = (
     hazards: closureService.BlockingZone[],
@@ -149,7 +169,7 @@ const routeSafely = async ({
     ...blocking,
     ...baseWidthBlocks.map(toWidthZone),
   ];
-  if (queue.length === 0) {
+  if (queue.length === 0 && avoidRings.length === 0) {
     await recordActiveRoute(key, userId, baseGeometry);
     return {
       distanceMeters: baseDistance,
@@ -189,23 +209,36 @@ const routeSafely = async ({
     const solved = (
       await postRoutes(
         controls,
-        queue.map((zone) =>
-          circleToRing(zone.lat, zone.lng, zone.radiusMeters),
-        ),
+        [
+          ...queue.map((zone) =>
+            circleToRing(zone.lat, zone.lng, zone.radiusMeters),
+          ),
+          ...avoidRings,
+        ],
         1,
         costing,
+        {avoidTolls},
       )
     )[0];
     const recheck = await queueFor(solved.geometry, null);
     lastWidthBlocks = recheck.widthBlocks;
     lastTight = recheck.widthTight;
-    if (recheck.hazards.length + recheck.widthBlocks.length === 0) {
+    const avoidHits = avoidZones.length > 0 ?
+      lineStringHitsCircles(solved.geometry, avoidZones) :
+      [];
+    if (
+      recheck.hazards.length + recheck.widthBlocks.length === 0 &&
+      avoidHits.length === 0
+    ) {
       geometry = solved.geometry;
       distanceMeters = solved.distanceMeters;
       durationSeconds = solved.durationSeconds;
       break;
     }
     if (attempt === DETOUR_ATTEMPTS - 1) {
+      if (avoidHits.length > 0) {
+        throw new AvoidBlockedError(avoidKeys);
+      }
       throw queueError(recheck.hazards, recheck.widthBlocks);
     }
     const fresh = freshZones(queue, recheck.hazards, recheck.widthBlocks);
@@ -223,23 +256,32 @@ const routeSafely = async ({
           origin: {lat: originLat, lng: originLng},
           destination: {lat: destLat, lng: destLng},
           costing,
-          rings: queue.map((zone) =>
-            circleToRing(zone.lat, zone.lng, zone.radiusMeters),
-          ),
+          avoidTolls,
+          rings: [
+            ...queue.map((zone) =>
+              circleToRing(zone.lat, zone.lng, zone.radiusMeters),
+            ),
+            ...avoidRings,
+          ],
           cluster: [...blocking, ...fresh.zones],
           check: (geometry) => queueFor(geometry, null),
         });
         if (steered !== null) {
-          logWarn("routing", "corridor-steered", {
-            key,
-            distanceMeters: steered.distanceMeters,
-          });
-          geometry = steered.geometry;
-          distanceMeters = steered.distanceMeters;
-          durationSeconds = steered.durationSeconds;
-          lastWidthBlocks = steered.widthBlocks;
-          lastTight = steered.widthTight;
-          break;
+          const steeredAvoidHits = avoidZones.length > 0 ?
+            lineStringHitsCircles(steered.geometry, avoidZones) :
+            [];
+          if (steeredAvoidHits.length === 0) {
+            logWarn("routing", "corridor-steered", {
+              key,
+              distanceMeters: steered.distanceMeters,
+            });
+            geometry = steered.geometry;
+            distanceMeters = steered.distanceMeters;
+            durationSeconds = steered.durationSeconds;
+            lastWidthBlocks = steered.widthBlocks;
+            lastTight = steered.widthTight;
+            break;
+          }
         }
       }
       logWarn("routing", "detour-chained", {

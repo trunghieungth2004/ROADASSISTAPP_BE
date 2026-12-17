@@ -30,6 +30,38 @@ class CanonicalMatchTests(unittest.TestCase):
             ["Nguyễn Hữu Thọ"],
         )
 
+    def test_filters_directional_and_generic_service_matches(self):
+        directional = GazetteerEntry(
+            name="Đi Tây Ninh",
+            aliases=("di tay ninh",),
+            lat=10.7165,
+            lng=106.599,
+            kind="bridge",
+        )
+        generic = GazetteerEntry(
+            name="Đường Quản Lý",
+            aliases=("duong quan ly", "quan ly"),
+            lat=10.87023,
+            lng=106.777917,
+            kind="road",
+        )
+        normal = GazetteerEntry(
+            name="Cầu Phú Cường",
+            aliases=("cau phu cuong",),
+            lat=10.9806,
+            lng=106.6434,
+            kind="bridge",
+        )
+        selected = usable_matches([
+            GazetteerMatch(directional, "di tay ninh", 11.0),
+            GazetteerMatch(generic, "quan ly", 8.0),
+            GazetteerMatch(normal, "cau phu cuong", 13.0),
+        ])
+        self.assertEqual(
+            [match.entry.name for match in selected],
+            ["Cầu Phú Cường"],
+        )
+
 
 class FakeGazetteer:
     def __init__(self):

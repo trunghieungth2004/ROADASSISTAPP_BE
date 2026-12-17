@@ -22,6 +22,32 @@ export const routesSchemas = {
       .valid(...Object.values(VEHICLE_TYPE))
       .optional(),
     mode: Joi.string().valid("scooter", "car", "foot").optional(),
+    avoidHotspots: Joi.array()
+      .items(Joi.string().max(160))
+      .max(10)
+      .optional(),
+    avoidTolls: Joi.boolean().optional(),
+    includeTolls: Joi.boolean().optional(),
+  }),
+  tollQuote: Joi.object({
+    originLat: latAttr(),
+    originLng: langAttr(),
+    destLat: latAttr(),
+    destLng: langAttr(),
+    stops: Joi.array().items(locationBody()).max(MAX_STOPS).optional(),
+    geometry: Joi.object({
+      type: Joi.string().valid("LineString").required(),
+      coordinates: Joi.array()
+        .items(Joi.array().items(Joi.number()).length(2))
+        .min(2)
+        .max(2000)
+        .required(),
+    }).optional(),
+    vehicleType: Joi.string()
+      .valid(...Object.values(VEHICLE_TYPE))
+      .optional(),
+    mode: Joi.string().valid("scooter", "car", "foot").optional(),
+    avoidTolls: Joi.boolean().optional(),
   }),
   saveRoute: Joi.object({
     name: Joi.string().max(120).allow("", null).optional(),

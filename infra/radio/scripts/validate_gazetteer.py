@@ -16,6 +16,11 @@ from app.geocode import (
     normalise,
     split_components,
 )
+from app.validation import (
+    NON_LOCATION_LABELS,
+    ROAD_LIKE_KINDS,
+    is_directional_label,
+)
 
 DEFAULT_BOUNDARY = ROOT / "data" / "hcmc_boundary.json"
 AMBIGUOUS_SPAN_METERS = 2000
@@ -100,6 +105,16 @@ def validation_report(
         manual = bool(item.get("manual"))
         if manual:
             counts["manual"] += 1
+        kind = str(item.get("kind") or "").strip().lower()
+        key = normalise(name)
+        if not manual and key in NON_LOCATION_LABELS:
+            errors.append(f"{name}: generic service-road name")
+        if (
+            not manual
+            and kind in ROAD_LIKE_KINDS
+            and is_directional_label(name)
+        ):
+            errors.append(f"{name}: directional or access road name")
         try:
             lat = float(item["lat"])
             lng = float(item["lng"])

@@ -11,11 +11,28 @@ difference between a stream failure and the host being powered off.
 | `radio-coverage.timer` | daily at 06:10 | `runtime/audit/coverage-daily.json` |
 | `radio-audit.timer` | daily at 06:15 | `runtime/audit/latest.json`, served by `GET /audit` |
 | `radio-gazetteer.timer` | Sunday at 01:30 and 04:00 Asia/Ho_Chi_Minh | `runtime/gazetteer/state.json`, `runtime/gazetteer/current` |
+| `radio-backup.timer` | daily at 03:10 | rotated backups in `runtime/backups/` |
 | `radio-two-source.service` | continuous, every 5 minutes | `runtime/two-source-monitor.jsonl` |
 
-The health probe calls `http://127.0.0.1:8090/health`. The coverage report
-reads `config/sources.json` and the transcript JSONL files. The audit report
-reads the projection database and the coverage report.
+The health probe also creates a backup when none exists in the last
+`RADIO_BACKUP_INTERVAL_SECONDS` (default 24h), so existing installations keep
+getting backups even before the standalone backup timer is installed.
+
+The health probe calls `http://127.0.0.1:8090/health` (cached by the radio
+API; `/health/live` and `/health/summary` are the lightweight endpoints for
+pollers). The coverage report reads `config/sources.json` and the transcript
+JSONL files. The audit report reads the projection database and the coverage
+report.
+
+Compose services behind profiles must be started explicitly:
+
+```bash
+docker compose --profile music-gate --profile routing up -d
+```
+
+Use `music-gate-cpu` and no `routing` profile on a local CPU-only host.
+Sidecars publish only to `127.0.0.1`, use bounded memory/CPU limits, and have
+JSON-file log rotation (`10m × 3`).
 
 ## Install
 
@@ -40,20 +57,32 @@ sudo tools/install_gazetteer_sync.sh --root "$PWD" --user "$USER" \
 systemctl list-timers 'radio-*'
 ```
 
-A healthy install lists four timers and the monitor service:
+A healthy install lists five timers and the monitor service:
 
 ```text
 radio-health.timer          every 5 minutes
 radio-coverage.timer        daily 06:10
 radio-audit.timer           daily 06:15
 radio-gazetteer.timer       Sunday 01:30 and 04:00 Asia/Ho_Chi_Minh
+radio-backup.timer          daily 03:10
 radio-two-source.service    continuous, 5-minute samples
 ```
+
+Gazetteer sync is installed only when `RADIO_GAZETTEER_SYNC=on` (or when the
+standalone installer is run). Confirm the timer is active, the current
+version advances, and `runtime/gazetteer/state.json` reports `current` rather
+than `manifest_error`/`failed`. The sync service only swaps artifacts inside
+the common downtime window (23:00–04:45 Asia/Ho_Chi_Minh) unless `--force` is
+passed.
 
 The health service should exit with status 0 and print a JSON row containing
 `"ok": true` and both sources. The coverage and audit services are oneshot
 daily jobs; run their commands manually if you do not want to wait for the
 timer.
+
+The optional custom 12V fan controller (`infra/fan`, `~/roadassist-fan` on
+the Pi) writes its own `runtime/fan/status.json` and has its own Compose
+healthcheck; see [12V PWM Fan Control](../operations/FAN.md).
 
 The installer templates the units for:
 
@@ -101,11 +130,31 @@ python3 tools/coverage.py --root "$PWD" --days 2 --gap-minutes 5
 python3 tools/audit_daily.py --root "$PWD" --days 2
 ```
 
-`healthcheck.py` prints one JSON row. `ok` means both the API answered and
-every enabled source in a live window is capturing. `serviceOk` separately
-tracks only the HTTP response, and `sourceErrors` lists a failed source.
-`coverage.py` and `audit_daily.py` print a text summary unless `--json` is
-used.
+The daily audit's `geo` section flags records marked out of scope inside the
+merged-HCMC polygon, confirmed points outside the polygon, confirmed MapTiler
+geocode/generic rows, confirmed or watch rows without `locationPrecision`,
+confirmed/watch rows whose evidence quote contains outside-region cues,
+confirmed/watch rows with directional or generic non-location labels, and
+same-label coordinate spread. Review `runtime/audit/regeocode-*.json` before
+applying `tools/regeocode_incidents.py --apply`; keep manual corrections in
+`runtime/location-overrides.json` (backed up by `location_overrides.py`) and
+restart or let the worker reload pick them up.
+
+`healthcheck.py` prints one JSON row. `ok` means the API answered and all
+enabled live checks passed: source capture, repeated/current capture exits,
+Coral/music-gate status and device, music-gate freshness/pending age and
+worker fail-open errors, publish queue age and new queue drops
+(`staleDropped`, `expired`, `queueFailed`), worker backlog/processing lag,
+today’s fallback rate, and host resources (memory, temperature, throttling,
+disk usage, SD write rate, process RSS). `serviceOk` separately tracks only
+the HTTP response; `problems` lists every failed category and `sourceErrors`
+lists failed sources. `music`, `publishDrops`, `fallback`, `resources` and
+`backup` store the compact inputs for delta checks. Thresholds are env vars:
+`RADIO_FALLBACK_RATE_MAX`, `RADIO_DISK_WRITE_BYTES_PER_SECOND_MAX`,
+`RADIO_PROCESS_RSS_MAX_BYTES`, `RADIO_MUSIC_STALE_SECONDS`,
+`RADIO_PUBLISH_PENDING_MAX_AGE_SECONDS`, `RADIO_WORKER_LAG_SECONDS`,
+`RADIO_CAPTURE_EXITS_ALERT_PER_HOUR`. `coverage.py` and `audit_daily.py`
+print a text summary unless `--json` is used.
 
 ## Pi/local incident audit
 
@@ -188,6 +237,28 @@ capture worker or the segment finalization path.
 Coverage percentages are minute buckets with at least one transcript divided
 by scheduled minutes. They are descriptive, not a service-level objective.
 
+## Backups and restore
+
+`tools/backup_radio.py` snapshots SQLite `radio.db`/`queue.db` with SQLite's
+online backup API plus location overrides, source state, gate config, redacted
+source metadata and gazetteer state into a timestamped archive under
+`runtime/backups/` (mode 0700, archive mode 0600, retained 14 by default).
+`.env`, `config/radio.json` and stream URLs are never included. Set
+`RADIO_BACKUP_EXTERNAL_DIR` to copy a sanitized archive to an external target
+(USB/NFS/mounted disk); never point this at an unencrypted path expecting
+secrets to be included.
+
+```bash
+python3 tools/backup_radio.py --root "$PWD"
+python3 tools/backup_radio.py --root "$PWD" --verify runtime/backups/radio-backup-*.tar.gz
+python3 tools/backup_radio.py --restore runtime/backups/radio-backup-YYYYMMDDTHHMMSSZ.tar.gz   --restore-target /tmp/radio-restore-check
+```
+
+For a real restore, stop radio and music-gate, restore `radio.db`,
+`queue.db`, overrides and other runtime files into `runtime/` while keeping
+`.env`/secret config intact, then start music-gate and radio in that order and
+verify `/health`. Test restore regularly into a temporary directory.
+
 ## Webhook alerts
 
 The health probe is local-only by default. To send a state-change alert, edit
@@ -212,8 +283,11 @@ sudo systemctl restart radio-health.timer
 ```
 
 The webhook receives JSON with `text`, `ok`, `status`, `latencyMs`, `error`,
-`bootId`, `seq` and the per-source capture state. Alerts fire on the transition
-between healthy and unhealthy, not on every five-minute probe.
+`problems`, `bootId`, `seq`, and compact `sources`, `music`, `publishDrops`,
+`fallback`, `resources`, `coral` and `backup` fields. Alerts fire on the
+transition between healthy and unhealthy, not on every five-minute probe.
+Configure `RADIO_ALERT_WEBHOOK` in the health service environment (or
+`--webhook`/`RADIO_ALERT_WEBHOOK` when running `tools/install_monitoring.sh`).
 
 The probe has no signature and no retries. Use an HTTPS secret URL, or put the
 receiver behind an authenticating gateway. Full payload, receiver examples,
@@ -251,7 +325,7 @@ sudo tools/install_monitoring.sh --root /new/path/infra/radio --user "$USER"
 Disable the timers without deleting the report files:
 
 ```bash
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer radio-backup.timer
 ```
 
 Remove the units:
@@ -264,7 +338,7 @@ sudo tools/install_gazetteer_sync.sh --uninstall
 Remove the installed units:
 
 ```bash
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer radio-backup.timer
 sudo rm /etc/systemd/system/radio-health.service
 sudo rm /etc/systemd/system/radio-health.timer
 sudo rm /etc/systemd/system/radio-coverage.service

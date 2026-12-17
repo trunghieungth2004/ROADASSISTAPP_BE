@@ -20,6 +20,16 @@ class WidthBlockedError extends Error {
   }
 }
 
+class AvoidBlockedError extends Error {
+  statusCode: number;
+  errors: unknown;
+  constructor(keys: string[]) {
+    super("No route avoids the selected risk areas");
+    this.statusCode = 409;
+    this.errors = {avoidFailed: true, hotspots: keys};
+  }
+}
+
 class EndpointBlockedError extends Error {
   statusCode: number;
   errors: unknown;
@@ -43,5 +53,6 @@ export {
   RouteBlockedError,
   WidthBlockedError,
   EndpointBlockedError,
+  AvoidBlockedError,
   isConflictError,
 };
