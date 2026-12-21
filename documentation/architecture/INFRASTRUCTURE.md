@@ -42,10 +42,15 @@ How the Cloud pieces fit. Application layers are in
                                (back into api)
 ```
 
-Routing production moved to the Pi: Tailscale Funnel → Caddy → Valhalla on
-`127.0.0.1:8002`. The Cloud Run `valhalla` service is removed; the weekly
-`valhalla-tiles-refresh` job remains the tile builder. The diagram above is
-retained as the historical Cloud Run layout.
+Routing production moved to the Pi: Tailscale Funnel → Pi gateway Caddy →
+Valhalla on `127.0.0.1:8002`. The Cloud Run `valhalla` service is removed; the
+weekly `valhalla-tiles-refresh` job remains the tile builder. The same gateway
+Caddy also serves `/watch-tiles/*` static files from
+`/home/archlinux/roadassist-watch-tiles/runtime/watch-tiles` (mounted
+read-only at `/srv/watch-tiles`) for the watch map pipeline, using separate
+routing and watch-tiles bearer tokens. Caddy is owned by `infra/pi-gateway/`,
+not `infra/radio/`. The diagram above is retained as the historical Cloud Run
+layout; the watch tile flow is in [WATCH_TILES.md](../maps/WATCH_TILES.md).
 
 `firebase deploy` runs the functions `predeploy` hook first
 (`env:sync-origins` → `env:check` → `lint` → `build` → `test:all`), so the
@@ -68,10 +73,14 @@ an explicit flag beats `VALHALLA_MODE`. Full mode matrix:
 | Service | Region | Shape | Source of truth |
 |---|---|---|---|
 | `api` (Cloud Functions) | `asia-southeast1` | gen 2 `onRequest`, 512MiB, 120 s, max 20 | `functions/` |
-| `valhalla` (Pi 5) | Pi 5, `127.0.0.1:8002` | Caddy + Tailscale Funnel; 8GB Pi | `infra/valhalla/Dockerfile.pi` |
+| `valhalla` (Pi 5) | Pi 5, `127.0.0.1:8002` | Pi gateway Caddy + Tailscale Funnel; 8GB Pi | `infra/valhalla/Dockerfile.pi` |
+| Pi gateway (`caddy`) | Pi 5, `127.0.0.1:8080` | dedicated ingress/auth, separate routing and watch-tiles tokens | `infra/pi-gateway/` |
 | `valhalla-vietnam` (Artifact Registry) | `asia-southeast1` | legacy Cloud Run image, kept for manual recovery | built by `setup.sh` |
 | `valhalla-tiles-refresh` (Cloud Run Job + Scheduler) | `asia-southeast1` | opt-in weekly tile build/upload, 8vCPU/16GiB | `infra/valhalla/refresh.sh` |
 | `valhalla` tile bucket | `asia-southeast1` | GCS volume for data-refresh mode (`tiles/current/`) | `infra/valhalla/build_tiles.py` |
+| `watch-tiles-refresh` (Cloud Run Job + Scheduler) | `asia-southeast1` | weekly merged-TP.HCM z14-17 light/dark WebP build/upload, 16Gi/8vCPU, 2h timeout | `infra/watch-tiles/setup.sh` + `build/` |
+| `<project>-watch-tiles` bucket | `asia-southeast1` | public read versioned bundles + `current/manifest.json` | `infra/watch-tiles/build/build.py` |
+| Watch tile static route (Pi gateway) | Pi 5, `127.0.0.1:8080`, `/watch-tiles/*` | read-only mount `../roadassist-watch-tiles/runtime/watch-tiles:/srv/watch-tiles:ro`; `WATCH_TILES_AUTH_TOKEN`; same Funnel as Valhalla | `infra/pi-gateway/` + `infra/watch-tiles/pi/` |
 | `hazard-push`, `dispatch-push` (Cloud Tasks) | `asia-southeast1` | queues, OIDC invoke; `dispatch-push` also carries the 15-minute mobile-tow offer expiry and 2-minute unfix grace actions | `npm run push:setup` |
 | Scheduled functions | `asia-southeast1` | `sweepDispatch` (every 5 minutes: acceptance-SLA rebroadcasts, unfix grace, stale walk-ins, late tows, overdue mobile-tow offers, expired quotes and delay holds, unpaid payment reminders, booking reminders/no-shows), `sweepMaintenance` (every 15 minutes: warranty rework cleanup, chat expiry, stale provider presence), `sweepData` (every 30 minutes: flag expiry, expired active routes, routing-cache rows and engine logs) | `functions/index.ts` (see CACHE.md "Scheduled functions") |
 | Firestore / Auth | `asia-southeast1` | database + auth, seed via `db:init` | `functions/` + console |
@@ -101,12 +110,17 @@ extracts `FLOOD`/`ACCIDENT`/`OBSTRUCTION` candidates, geocodes against a local
 HCMC gazetteer and publishes through the internal API. The Pi is the sole
 broadcaster; the local x86 is an on-demand offline replay/benchmark lab with
 the 68M Zipformer, not a 24/7 mirror. Gemini
-extraction and MapTiler geocoding are available through `/radio/extract`; the
-local gazetteer remains the offline fallback. A weekly Cloud Run Job builds
-and validates the gazetteer artifact; radio nodes pull the public manifest
-during the common 23:00–05:00 downtime and swap with rollback. The
+extraction is available through `/radio/extract`; the canonical HCMC
+geospatial source is a read-only SQLite + SpatiaLite artifact shared with the
+Python `radio-geo-resolver` Cloud Run service. There is no JSON/legacy
+resolver fallback; the radio node TUI displays the active SpatiaLite pipeline
+and resolver status. See
+[SQLITE_GAZETTEER.md](../radio/SQLITE_GAZETTEER.md). A weekly Cloud Run Job
+builds and validates the SQLite gazetteer artifact; radio nodes pull the public
+manifest during the common 23:00–04:45 downtime and swap with rollback. The
 admin/mobile source UI is still pending. The Gemini key lives in the git-crypt protected
-`functions/config/gemini.json`; MapTiler uses the same public key as FE/MOBILE.
+`functions/config/gemini.json`; MapTiler uses the same public key as FE/MOBILE
+only for the separate `/radio/geocode` utility.
 `setup.sh -ll` builds the radio image natively on the Pi; there is no arm64
 image transfer.
 
@@ -132,8 +146,9 @@ security and remaining GCP actions are in [control plane](../routing/CONTROL_PLA
 
 | Var | Consumer | Set by |
 |---|---|---|
-| `VALHALLA_URL` | `api` → engine | `functions/.env` + Tailscale Funnel |
-| `VALHALLA_AUTH_TOKEN` | `api` → Caddy | `functions/config/valhallaRouting.json` → `functions/.env` |
+| `VALHALLA_URL` | `api` → Pi gateway → Valhalla | `functions/.env` + Tailscale Funnel |
+| `VALHALLA_AUTH_TOKEN` | `api` → Pi gateway (routing only) | `functions/config/valhallaRouting.json` → `functions/.env`; Pi gateway `ROUTING_AUTH_TOKEN` |
+| `WATCH_TILES_URL`, `WATCH_TILES_AUTH_TOKEN` | `api` → Pi gateway watch tiles (required) | `functions/.env`; no fallback to routing credentials |
 | `ROUTING_TUI_SECRET` | `api` → routing TUI feed | `functions/config/routingTui.json` → `functions/.env` |
 | `VALHALLA_SYNC_*` | Pi node agent → `valhalla_sync.py` | agent defaults (Pi paths) or `/etc/roadassist-agent.env` |
 | `TOLL_PROVIDER`, `VIETMAP_API_KEY`, `VIETMAP_BASE_URL` | `api` → VietMap toll quotes | `functions/config/toll.json` → `setup-secrets` |
@@ -142,11 +157,14 @@ security and remaining GCP actions are in [control plane](../routing/CONTROL_PLA
 | `ALLOWED_ORIGINS` | `api` | `functions/config/allowedOrigins.json` → `functions/.env` (`env:sync-origins`) |
 | `FCM_ENABLED`, `CLOUD_TASKS_ENABLED`, `PUSH_DELIVER_URL`, `TASK_INVOKER_EMAIL`, `TASK_QUEUE_LOCATION` | `api` push paths | `functions/.env` (manual) + `push:setup` |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | `/radio/extract` | `functions/config/gemini.json` → `setup-secrets` |
-| `MAPTILER_KEY`, `MAPTILER_GEOCODE_*` | `/radio/extract`, `/radio/geocode` | `functions/config/maptiler.json` → `setup-secrets` (same key as FE/MOBILE) |
+| `RADIO_GEO_RESOLVER_URL`, `RADIO_GEO_RESOLVER_AUTH`, `RADIO_GEO_RESOLVER_AUDIENCE`, `RADIO_GEO_RESOLVER_SECRET`, `RADIO_GEO_RESOLVER_TIMEOUT_MS` | `/radio/extract` | `functions/.env` (manual; required Spatialite resolver) |
+| `MAPTILER_KEY`, `MAPTILER_GEOCODE_*` | `/radio/geocode` only | `functions/config/maptiler.json` → `setup-secrets` (same key as FE/MOBILE) |
 | `RADIO_INGEST_SECRET` | `/radio/publish`, `/radio/extract`, `/radio/geocode` | `functions/config/radioIngestSecret.json` → `setup-secrets` |
 | `ENGINE_REGISTRY_SECRET` | `/engines/register` | `functions/config/engineRegistrySecret.json` → `setup-secrets` |
 | `RADIO_DEPLOY_MODE`, `RADIO_MODEL`, `RADIO_DEVICE`, `RADIO_SSH_TARGET` | `deploy.sh` radio step | shell |
 | `VALHALLA_DATA_REFRESH`, `VALHALLA_TILES_BUCKET` | engine setup | shell |
+| `WATCH_TILES_*` (bucket/job/cron/pi target/keep versions) | `infra/watch-tiles/setup.sh` | shell or `infra/watch-tiles/.env.example` values |
+| `ROUTING_AUTH_TOKEN`, `WATCH_TILES_AUTH_TOKEN`, `WATCH_TILES_DIR`, `RADIO_NETWORK` | Pi gateway Caddy | `infra/pi-gateway/.env` |
 | `GCLOUD_PROJECT` | scripts (`setup.sh`, `push:setup`) | shell (defaults to `.firebaserc`) |
 
 `functions/.env` is gitignored; `functions/.env.example` documents every var.

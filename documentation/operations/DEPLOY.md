@@ -176,6 +176,73 @@ When `on`:
 `-cl`. `remove.sh` deletes the refresh job and scheduler; the bucket is kept
 for rollback.
 
+## Watch map tiles (weekly build + Pi sync)
+
+`infra/watch-tiles/` is a dedicated module, separate from the radio lifecycle.
+It builds weekly merged-TP.HCM light/dark WebP tiles (z14-17) in a Cloud Run
+job, uploads versioned bundles plus `current/manifest.json` to
+`gs://<project>-watch-tiles`, and syncs them onto the Pi with its own systemd
+timer. `infra/pi-gateway/` owns the Pi Caddy on `127.0.0.1:8080`: it serves
+`/watch-tiles/*` with `WATCH_TILES_AUTH_TOKEN` and proxies Valhalla paths with
+`ROUTING_AUTH_TOKEN`. The API proxies tile requests with explicit
+`WATCH_TILES_URL` + `WATCH_TILES_AUTH_TOKEN` and does not fall back to routing
+credentials. The existing single Tailscale Funnel remains; the phone map stays
+on MapTiler.
+
+The watch-tiles job runs 8 vCPU / 16 GiB with a 2h task timeout; Chromium
+renders under Xvfb using Mesa llvmpipe software GL. The first full HCMC
+z14-17 render runs about 20-25 minutes.
+
+Cloud job and scheduler:
+
+```bash
+export GCLOUD_PROJECT=roadassistapp-c2e37
+bash infra/watch-tiles/setup.sh setup     # image, bucket, job, scheduler, first build
+bash infra/watch-tiles/setup.sh build     # run the job now
+bash infra/watch-tiles/setup.sh status
+bash infra/watch-tiles/setup.sh remove    # removes job/scheduler; keeps bucket unless WATCH_TILES_PURGE=on
+```
+
+Pi sync, gateway, and TUI:
+
+```bash
+WATCH_TILES_SYSTEMD_SCOPE=user bash infra/watch-tiles/setup.sh pi-install
+bash infra/watch-tiles/setup.sh pi-sync
+bash infra/watch-tiles/setup.sh pi-status
+bash infra/watch-tiles/setup.sh pi-remove
+bash infra/pi-gateway/setup.sh sync
+bash infra/pi-gateway/setup.sh deploy
+cd infra/watch-tiles/tools/watchtop && ./pi-tui.sh
+```
+
+`pi-install` uses `/home/archlinux/roadassist-watch-tiles`, installs
+`watch-tiles-sync.service` and `.timer` (Sunday 05:15 and 07:15
+Asia/Ho_Chi_Minh), keeps two versions, and verifies SHA-256 before atomically
+swapping `runtime/watch-tiles/current`. Use `WATCH_TILES_SYSTEMD_SCOPE=user`
+for user units when sudo is unavailable and linger is enabled. The Pi gateway
+reads `ROUTING_AUTH_TOKEN` and `WATCH_TILES_AUTH_TOKEN` from
+`/home/archlinux/roadassist-pi-gateway/.env` (mode 600) and joins the existing
+`roadassist-radio_default` Docker network to reach `valhalla:8002`. Stop the
+legacy `roadassist-radio-caddy-1` container before starting the gateway.
+`watchtop` shows tile sync/serving status and supports `--once` JSON.
+
+Validation:
+
+```bash
+curl -i -H "Authorization: Bearer $WATCH_TILES_AUTH_TOKEN" \
+  https://routing-pi.tail6d9e76.ts.net/watch-tiles/current/manifest.json
+curl -i -H "Authorization: Bearer $WATCH_TILES_AUTH_TOKEN" \
+  https://routing-pi.tail6d9e76.ts.net/watch-tiles/current/light/16/52000/35000.webp
+curl -i -H "Authorization: Bearer $VALHALLA_AUTH_TOKEN" \
+  https://routing-pi.tail6d9e76.ts.net/status
+```
+
+Wrong-path tokens must return `401`: the routing token cannot fetch
+`/watch-tiles/*`, and the watch-tiles token cannot call Valhalla paths.
+
+See [WATCH_TILES.md](../maps/WATCH_TILES.md) for the manifest schema, env
+variables, coverage, cleanup semantics, API behavior, and troubleshooting.
+
 ## Radio pipeline
 
 `infra/radio/` is a separate ASR/radio stack with its own Docker image.
@@ -217,8 +284,10 @@ to node-level `node-pi`/`radio-pi` (source-suffixed IDs remain aliases), writes
 the music-gate timeout/watchdog/stale and publish/cluster/health defaults, and
 keeps only `RADIO_MUSIC_HEALTH_URL` for the music gate. Backend radio deploys
 read `RADIO_INCOMPLETE_FALLBACK` (default off),
-`RADIO_FALLBACK_CONFIDENCE=0.85`, the extraction timeout budgets and
-`RADIO_GEOCODE_POLICY` from `functions/.env`.
+`RADIO_FALLBACK_CONFIDENCE=0.85` and the extraction timeout budgets from
+`functions/.env`; the Spatialite resolver uses `RADIO_GEO_RESOLVER_URL`,
+`RADIO_GEO_RESOLVER_AUTH`, `RADIO_GEO_RESOLVER_AUDIENCE`,
+`RADIO_GEO_RESOLVER_SECRET` and `RADIO_GEO_RESOLVER_TIMEOUT_MS`.
 
 `LC` builds locally and deploys the GCE VM; `CC` builds with Cloud Build and
 deploys the same VM. Both install the node agent and monitoring timers by
@@ -346,20 +415,40 @@ bash setup.sh -gazetteer-remove
 ```
 
 The job uses 2 vCPU and 4 GiB, runs Sunday at 00:30 Asia/Ho_Chi_Minh, and
-publishes `gazetteer/current/manifest.json` plus a versioned artifact under
-`gs://<project>-radio-gazetteer/gazetteer/`. The bucket is public-read; the job
-writes with the default compute service account. Validation rejects
-out-of-boundary components, unflagged far-apart components and an entry drop
-over 5%.
+publishes `gazetteer/current/manifest.json` plus versioned
+`hcmc_gazetteer.sqlite`, `validation.json` and `manifest.json` under
+`gs://<project>-radio-gazetteer/gazetteer/`. The manifest is spatialite-only;
+there is no JSON fallback. The bucket is public-read; the job writes with the
+default compute service account. Validation rejects out-of-boundary
+components, missing spatial indexes, invalid schema/SRID, unassigned admin
+components and an entry drop over 5%.
 
 Set `RADIO_GAZETTEER_SYNC=on` when deploying a radio node to install
 `radio-gazetteer.timer` and point `RADIO_GAZETTEER_PATH` at
-`/data/gazetteer/current/hcmc_gazetteer.json`. The updater runs Sunday at
-01:30 and 04:00 Asia/Ho_Chi_Minh, verifies SHA-256, validates the artifact, swaps it atomically, restarts
-the radio service and rolls back if `/health` fails. It refuses to run outside
-`23:00–04:45` Asia/Ho_Chi_Minh unless forced. See
-[PIPELINES.md](../backend/PIPELINES.md#weekly-gazetteer-artifact) and
-[MONITORING.md](../radio/MONITORING.md).
+`/data/gazetteer/current/hcmc_gazetteer.sqlite`. The updater runs Sunday at
+01:30 and 04:00 Asia/Ho_Chi_Minh, verifies SHA-256/size, validates SQLite,
+swaps atomically, restarts the radio service and rolls back if `/health`
+fails. It refuses to run outside `23:00–04:45` Asia/Ho_Chi_Minh unless forced.
+Because SQLite is required, deploy with staged artifact / per-node cutover:
+`GAZETTEER_PUBLISH_CURRENT=0` stages a GCS version; `gazetteer_sync.py
+--stage-only` validates it on a node without switching live; then cut over and
+promote `current`.
+
+Deploy the Python spatialite resolver separately before deploying Functions:
+
+```bash
+cd infra/radio
+GCLOUD_PROJECT=roadassistapp-c2e37 bash cloud/resolver/setup.sh setup
+```
+
+Set `RADIO_GEO_RESOLVER_URL`, `RADIO_GEO_RESOLVER_AUTH`,
+`RADIO_GEO_RESOLVER_AUDIENCE`, `RADIO_GEO_RESOLVER_SECRET` and
+`RADIO_GEO_RESOLVER_TIMEOUT_MS` in `functions/.env`. There is no resolver mode
+or JSON fallback: Functions always call the Python resolver and fail closed.
+
+See [SQLITE_GAZETTEER.md](../radio/SQLITE_GAZETTEER.md) for schema, clue
+fields, resolver behavior, known limitations, staged deployment, rollback and
+master teardown (`scripts/teardown.sh`) across cloud, local and Pi.
 
 ### Status and removal
 

@@ -802,7 +802,9 @@ class IncidentProjection:
                 COALESCE(SUM(CASE WHEN candidate_state = 'out_of_scope'
                     THEN 1 ELSE 0 END), 0) AS out_of_scope,
                 COALESCE(SUM(CASE WHEN candidate_state = 'rejected'
-                    THEN 1 ELSE 0 END), 0) AS rejected
+                    THEN 1 ELSE 0 END), 0) AS rejected,
+                COALESCE(SUM(CASE WHEN candidate_state = 'quarantined'
+                    THEN 1 ELSE 0 END), 0) AS quarantined
             FROM reports
             {where}
             """,
@@ -820,6 +822,7 @@ class IncidentProjection:
             "cleared": int(row["cleared"] or 0),
             "outOfScope": int(row["out_of_scope"] or 0),
             "rejected": int(row["rejected"] or 0),
+            "quarantined": int(row["quarantined"] or 0),
         }
 
     def records(
@@ -844,6 +847,7 @@ class IncidentProjection:
                     "cleared": 0,
                     "outOfScope": 0,
                     "rejected": 0,
+                    "quarantined": 0,
                 },
                 "view": view,
                 "builtAt": None,
@@ -893,6 +897,7 @@ class IncidentProjection:
                     "cleared": 0,
                     "outOfScope": 0,
                     "rejected": 0,
+                    "quarantined": 0,
                 },
                 "view": view,
                 "builtAt": None,

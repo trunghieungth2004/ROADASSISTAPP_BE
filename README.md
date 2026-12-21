@@ -150,6 +150,45 @@ GCLOUD_PROJECT=roadassistapp-c2e37 npm run push:check   # verify only; exit 1 if
 
 `TASK_INVOKER_EMAIL` defaults to the `api` function's runtime service account — set it explicitly only if you ever want a separate invoker identity. Then set `FCM_ENABLED=true`, `CLOUD_TASKS_ENABLED=true`, `PUSH_DELIVER_URL` (the deployed `/push/deliver` URL), and optionally `TASK_QUEUE_LOCATION` / `FUNCTION_REGION` (both default `asia-southeast1`). Whoever runs setup needs IAM-grant rights on the project. Full pipeline mechanics, config reference, and tests: [Pipelines](./documentation/backend/PIPELINES.md). Endpoint shapes: [API → Push](./documentation/api/API.md#push).
 
+## Watch Map Tiles
+
+`infra/watch-tiles/` builds weekly static light/dark WebP tiles for the merged
+TP.HCM watch map, syncs them to the Pi, and serves them through the dedicated
+`infra/pi-gateway/` Caddy/Funnel line with a separate `WATCH_TILES_AUTH_TOKEN`.
+The RoadAssist API proxies them with explicit `WATCH_TILES_URL` +
+`WATCH_TILES_AUTH_TOKEN`; the phone composes watch frames and the phone map
+remains on MapTiler. `watchtop` provides the Pi/status TUI.
+
+```bash
+bash infra/watch-tiles/setup.sh setup       # cloud job/scheduler/bucket + first build
+bash infra/watch-tiles/setup.sh pi-install  # sync timer + shared Caddy mount
+```
+
+The module is independent from radio setup and cleanup. Full operations and
+troubleshooting: [Watch map tiles](./documentation/maps/WATCH_TILES.md).
+
+## Unified Pi TUI
+
+`infra/mastertop/` combines Radio, Routing, Fan, and Watch tiles as tabs in one
+host-side Textual dashboard, using one SSH tunnel to the Pi:
+
+```bash
+cd infra/mastertop
+./pi-tui.sh
+```
+
+Switch tabs with `Ctrl+1`…`Ctrl+4`, `Ctrl+←`/`Ctrl+→`, or by clicking; tab
+labels are compact (`1 Radio`, `2 Routing`, `3 Fan`, `4 Watch tiles`) with
+status badges only. `?` shows help, `r` refreshes the active tab, and `q`
+quits. Each tab focuses its primary table so `Enter` opens incident/route
+detail, edits a Fan curve point, or opens the full-screen Watch map-preview
+viewport (all visible tiles around the center, light/dark, arrows pan, `+`/`-`
+zoom, `0` recenter). Watch tiles also shows a Pi resources card, latest
+pull/manifest/bundle/check/timer status, auto-refreshes, and runs
+sync/verify/logs asynchronously. Each tab keeps its standalone keys;
+`./run --once` prints an aggregate JSON snapshot. See
+[mastertop](./infra/mastertop/README.md) for options and troubleshooting.
+
 ## Full Documentation
 
 The full index is [Documentation](./documentation/README.md).

@@ -1,4 +1,5 @@
 import {containsTerm, normalise} from "./radioText";
+import {OUTSIDE_REGION_LEXICON} from "./outsideRegionLexicon";
 
 const COLLISION_TERMS = [
   "va cham",
@@ -190,118 +191,81 @@ const quoteSupportsLabel = (
   return matched.length >= required;
 };
 
-const EXTERNAL_REGION_CUES = [
-  "cau thang long",
-  "cau thanh tri",
-  "cau chuong duong",
-  "cau vinh tuy",
-  "cau long bien",
-  "cau nhat tan",
-  "san bay noi bai",
-  "noi bai",
-  "song hong",
-  "thu do ha noi",
-  "cao toc ha noi lang son",
-  "ha noi lang son",
-  "dam quang trung",
-  "co linh",
-  "thach ban",
-  "xa dan",
-  "linh nam",
-  "bo son",
-  "vanh dai hai phay nam",
-  "vanh dai 2 5",
-  "ha dong",
-  "thong nhat dong nai",
-  "cau thuong dinh",
-  "duong hai cham nam",
-  "duong hai phay nam",
-];
-const OUTSIDE_ADMIN_AREAS = [
-  "an giang",
-  "bac giang",
-  "bac kan",
-  "bac lieu",
-  "bac ninh",
-  "ben tre",
-  "binh dinh",
-  "binh phuoc",
-  "binh thuan",
-  "ca mau",
-  "cao bang",
-  "can tho",
-  "da nang",
-  "dak lak",
-  "dak nong",
-  "dien bien",
-  "dong nai",
-  "dong thap",
-  "gia lai",
-  "ha giang",
-  "ha nam",
-  "ha noi",
-  "ha tinh",
-  "hai duong",
-  "hai phong",
-  "hau giang",
-  "hoa binh",
-  "hung yen",
-  "hue",
-  "khanh hoa",
-  "kien giang",
-  "kon tum",
-  "lai chau",
-  "lam dong",
-  "lang son",
-  "lao cai",
-  "long an",
-  "nam dinh",
-  "nghe an",
-  "ninh binh",
-  "ninh thuan",
-  "phu tho",
-  "phu yen",
-  "quang binh",
-  "quang nam",
-  "quang ngai",
-  "quang ninh",
-  "quang tri",
-  "soc trang",
-  "son la",
-  "tay ninh",
-  "thai binh",
-  "thai nguyen",
-  "thanh hoa",
-  "thua thien hue",
-  "tien giang",
-  "tra vinh",
-  "tuyen quang",
-  "vinh long",
-  "vinh phuc",
-  "yen bai",
-];
-const OUTSIDE_ADMIN_PATTERN = new RegExp(
-  "\\b(?:tinh|thanh pho)\\s+(?:" +
-  OUTSIDE_ADMIN_AREAS.join("|") +
-  ")\\b",
+const outOfScopeLocalitySingle = new Set([
+  "tai",
+  "o",
+  "phuong",
+  "xa",
+  "quan",
+  "huyen",
+  "tinh",
+  "tu",
+]);
+const outOfScopeLocalityPairs = new Set([
+  "khu vuc",
+  "dia ban",
+  "thi tran",
+  "thi xa",
+  "thanh pho",
+  "thu do",
+  "huong ve",
+  "huong den",
+  "huong toi",
+  "huong vao",
+  "huong di",
+  "di den",
+  "di ve",
+  "ngoai tinh",
+]);
+const outsideLexiconLandmarks = new Set<string>(
+  OUTSIDE_REGION_LEXICON.landmarks,
 );
+const outsideLexiconAdmins = new Set<string>(
+  OUTSIDE_REGION_LEXICON.admins,
+);
+let outsideLexiconMaxWords = 1;
+for (const term of [
+  ...OUTSIDE_REGION_LEXICON.landmarks,
+  ...OUTSIDE_REGION_LEXICON.admins,
+]) {
+  const count = term.split(" ").length;
+  if (count > outsideLexiconMaxWords) outsideLexiconMaxWords = count;
+}
+
+const hasLocalityContext = (tokens: string[], start: number): boolean => {
+  if (start <= 0) return false;
+  const last = tokens[start - 1];
+  if (outOfScopeLocalitySingle.has(last)) return true;
+  if (start >= 2) {
+    const pair = `${tokens[start - 2]} ${last}`;
+    if (outOfScopeLocalityPairs.has(pair)) return true;
+  }
+  return false;
+};
 
 const outsideRegionCue = (value?: string | null): string | null => {
-  const text = normalise(String(value ?? ""))
-    .replace(/\bbinh ha dong\b/g, " ");
-  const padded = ` ${text} `;
-  for (const cue of EXTERNAL_REGION_CUES) {
-    if (padded.includes(` ${cue} `)) return cue;
+  const text = normalise(String(value ?? ""));
+  if (!text) return null;
+  const tokens = text.split(" ");
+  let best: string | null = null;
+  for (let start = 0; start < tokens.length; start += 1) {
+    const maxEnd = Math.min(
+      tokens.length,
+      start + outsideLexiconMaxWords,
+    );
+    for (let end = start + 1; end <= maxEnd; end += 1) {
+      const term = tokens.slice(start, end).join(" ");
+      if (outsideLexiconLandmarks.has(term)) {
+        if (best === null || term.length > best.length) best = term;
+      } else if (
+        outsideLexiconAdmins.has(term) &&
+        hasLocalityContext(tokens, start)
+      ) {
+        if (best === null || term.length > best.length) best = term;
+      }
+    }
   }
-  const locality = new RegExp(
-    "\\b(?:" +
-    "tai|o|khu vuc|thu do|thanh pho|huong ve|huong di ve|" +
-    "huong den|huong toi|huong vao|di den|di ve|tu" +
-    ") ha noi\\b",
-  );
-  if (locality.test(text)) return "ha noi";
-  if (OUTSIDE_ADMIN_PATTERN.test(text)) return "ngoai tinh";
-  return null;
+  return best;
 };
 
 const classifyType = (
@@ -328,6 +292,43 @@ const classifyType = (
   return transcriptBreakdown ? "OBSTRUCTION" : declared;
 };
 
+const STRUCTURAL_PRECISIONS = new Set([
+  "segment",
+  "intersection",
+  "near",
+  "direction",
+  "component",
+]);
+const STRUCTURAL_KINDS = new Set([
+  "road",
+  "bridge",
+  "tunnel",
+  "junction",
+]);
+
+const quarantineReason = (incident: {
+  trafficRelevant?: boolean | null;
+  entityId?: string | null;
+  componentId?: string | null;
+  kind?: string | null;
+  locationPrecision?: string | null;
+  matchedLabel?: string | null;
+}): string | null => {
+  if (incident.trafficRelevant === false) return "traffic_ineligible";
+  if (!String(incident.entityId ?? "").trim()) return "missing_entity_id";
+  if (!String(incident.componentId ?? "").trim()) return "missing_component_id";
+  if (!String(incident.matchedLabel ?? "").trim()) return "missing_label";
+  const kind = String(incident.kind ?? "").trim().toLowerCase();
+  if (!kind) return "missing_kind";
+  if (!STRUCTURAL_KINDS.has(kind)) return "non_road_kind";
+  const precision = String(incident.locationPrecision ?? "")
+    .trim()
+    .toLowerCase();
+  if (!precision) return "missing_precision";
+  if (!STRUCTURAL_PRECISIONS.has(precision)) return "invalid_precision";
+  return null;
+};
+
 export {
   aliasSupported,
   classifyType,
@@ -336,5 +337,6 @@ export {
   isGenericRadioLocation,
   isNonLocationRadioLabel,
   outsideRegionCue,
+  quarantineReason,
   quoteSupportsLabel,
 };

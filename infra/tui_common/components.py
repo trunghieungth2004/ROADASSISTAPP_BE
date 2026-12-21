@@ -64,6 +64,7 @@ class ConfirmScreen(ModalScreen[bool]):
     BINDINGS = [
         Binding("y", "confirm", "Yes"),
         Binding("n", "cancel", "No"),
+        Binding("q", "cancel", "No", show=False),
         Binding("escape", "cancel", "No"),
     ]
 

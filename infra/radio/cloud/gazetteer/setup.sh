@@ -15,7 +15,7 @@ SCHEDULER="${RADIO_GAZETTEER_SCHEDULER:-radio-gazetteer-refresh}"
 CRON="${RADIO_GAZETTEER_CRON:-30 0 * * 0}"
 TIMEZONE="${RADIO_GAZETTEER_TIMEZONE:-Asia/Ho_Chi_Minh}"
 OSM_URL="${RADIO_GAZETTEER_OSM_URL:-https://download.geofabrik.de/asia/vietnam-latest.osm.pbf}"
-TAG="builder-$(sha256sum "$ROOT/cloud/gazetteer/Dockerfile" "$ROOT/cloud/gazetteer/refresh.py" "$ROOT/cloud/gazetteer/requirements.txt" "$ROOT/cloud/gazetteer/setup.sh" "$ROOT/scripts/build_gazetteer.py" "$ROOT/scripts/validate_gazetteer.py" "$ROOT/scripts/requirements-gazetteer.txt" "$ROOT/app/geocode.py" "$ROOT/app/validation.py" "$ROOT/data/hcmc_boundary.json" | sha256sum | cut -c1-12)"
+TAG="builder-$(sha256sum "$ROOT/cloud/gazetteer/Dockerfile" "$ROOT/cloud/gazetteer/refresh.py" "$ROOT/cloud/gazetteer/requirements.txt" "$ROOT/cloud/gazetteer/setup.sh" "$ROOT/scripts/build_spatialite.py" "$ROOT/scripts/validate_spatialite.py" "$ROOT/scripts/requirements-gazetteer.txt" "$ROOT/app/geocode.py" "$ROOT/app/searchtext.py" "$ROOT/app/geodb.py" "$ROOT/app/resolver.py" "$ROOT/app/validation.py" "$ROOT/data/hcmc_boundary.json" "$ROOT/data/hcmc_admin_areas.json" "$ROOT/data/outside_region_lexicon.json" | sha256sum | cut -c1-12)"
 IMAGE="${RADIO_GAZETTEER_IMAGE:-${LOCATION}-docker.pkg.dev/${PROJECT}/${REPO}/radio-gazetteer-${TAG}}"
 
 run() {
@@ -104,7 +104,7 @@ ensure_bucket() {
 
 ensure_job() {
   local service_account="$1"
-  local env="GAZETTEER_OSM_URL=$OSM_URL,GAZETTEER_BUCKET=$BUCKET,GAZETTEER_PREFIX=$PREFIX,GAZETTEER_MIN_ENTRIES=30000,GAZETTEER_MAX_AMBIGUOUS_RATIO=0.15,GAZETTEER_MAX_ENTRY_DROP=0.05"
+  local env="GAZETTEER_OSM_URL=$OSM_URL,GAZETTEER_BUCKET=$BUCKET,GAZETTEER_PREFIX=$PREFIX,GAZETTEER_ADMIN_AREAS=/app/data/hcmc_admin_areas.json,GAZETTEER_MIN_ENTRIES=30000,GAZETTEER_MAX_AMBIGUOUS_RATIO=0.15,GAZETTEER_MAX_ENTRY_DROP=0.10,GAZETTEER_PUBLISH_CURRENT=${RADIO_GAZETTEER_PUBLISH_CURRENT:-1}"
   if [ "$DRY_RUN" = "1" ]; then
     echo "[gazetteer] ensure Cloud Run job $JOB with image $IMAGE"
     return 0
@@ -184,7 +184,7 @@ build_image() {
   }
   run gcloud auth configure-docker "$LOCATION-docker.pkg.dev" --quiet
   run docker build --platform=linux/amd64 -f "$ROOT/cloud/gazetteer/Dockerfile" -t "$IMAGE" "$ROOT"
-  run docker run --rm --entrypoint python3 "$IMAGE" -c "import osmium, google.cloud.storage"
+  run docker run --rm --entrypoint python3 "$IMAGE" -c "import sqlite3, osmium, google.cloud.storage; from app.geodb import load_spatialite; c=sqlite3.connect(':memory:'); print(load_spatialite(c), c.execute('select spatialite_version()').fetchone())"
   run docker push "$IMAGE"
 }
 

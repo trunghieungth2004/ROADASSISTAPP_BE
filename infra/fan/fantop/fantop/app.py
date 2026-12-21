@@ -27,11 +27,11 @@ for parent in Path(__file__).resolve().parents:
         break
 
 from tui_common import (
-    APP_THEME,
-    BASE_CSS,
     ConfirmScreen,
     DialogScreen,
     HelpScreen,
+    ServicePane,
+    SinglePaneApp,
     fan_rpm_text,
     pi_fan_summary,
 )
@@ -363,9 +363,11 @@ class SettingsForm(FormScreen):
         return validate_settings(values)
 
 
-class FantopApp(App[None]):
-    TITLE = "fantop"
-    CSS = BASE_CSS + """
+class FantopPane(ServicePane):
+    tab_id = "fan"
+    tab_title = "Fan"
+    hints = "r refresh  m mode  e edit  a add  d delete  +/- duty  h limits  x reset  ? help"
+    DEFAULT_CSS = """
     #status {
         height: auto;
         padding: 0 1;
@@ -401,7 +403,6 @@ class FantopApp(App[None]):
     }
     """
     BINDINGS = [
-        Binding("q", "quit", "Quit"),
         Binding("r", "refresh", "Refresh"),
         Binding("m", "toggle_mode", "Mode"),
         Binding("e", "edit", "Edit"),
@@ -421,8 +422,6 @@ class FantopApp(App[None]):
         refresh_seconds: float = 2.0,
     ):
         super().__init__()
-        self.register_theme(APP_THEME)
-        self.theme = APP_THEME.name
         self.client = client
         self.refresh_seconds = max(0.5, refresh_seconds)
         self.status: dict = {}
@@ -439,7 +438,6 @@ class FantopApp(App[None]):
         yield Static(id="settings")
         yield Static(id="curve-header")
         yield DataTable(id="curve-table")
-        yield Footer()
 
     def on_mount(self) -> None:
         self.query_one(FanHeader).update_state({}, updated_seconds=0)
@@ -468,11 +466,19 @@ class FantopApp(App[None]):
     def _show_error(self, message: str) -> None:
         self.error = message
         self.error_time = time.monotonic()
+        self.report_status("ERR")
         self.query_one(FanHeader).update_state(
             self.status,
             error=message,
             updated_seconds=self._updated_seconds(),
         )
+        if not self.status:
+            self.query_one("#status", Static).update(Text.assemble(
+                (" waiting for fan status", "dim"),
+                ("  telemetry unavailable: ", "bold yellow"),
+                (str(message)[:100], "bold red"),
+                ("  press r to retry", "dim"),
+            ))
 
     def apply_snapshot(self, status: dict, config: dict) -> None:
         self.error = None
@@ -480,6 +486,13 @@ class FantopApp(App[None]):
         self.status = status
         self.config = config
         self._last_success_at = time.monotonic()
+        fault = (
+            status.get("ok") is False
+            or bool(status.get("tachFault"))
+            or bool(status.get("tempFault"))
+            or bool(status.get("critical"))
+        )
+        self.report_status("WARN" if fault else "OK")
         self.query_one(FanHeader).update_state(
             status,
             updated_seconds=0,
@@ -500,14 +513,20 @@ class FantopApp(App[None]):
         if points:
             self._selected_index = min(self._selected_index, len(points) - 1)
             table.move_cursor(row=self._selected_index)
-        self.query_one("#curve-header", Static).update(
-            Text.assemble(
+        if points:
+            header_text = Text.assemble(
                 (" CURVE ", "bold reverse"),
                 ("  ", ""),
                 (f"{len(points)} points", "bold"),
                 ("  temp -> duty   enter edits   a add   d delete   +/- adjust", "dim"),
             )
-        )
+        else:
+            header_text = Text.assemble(
+                (" CURVE ", "bold reverse"),
+                ("  ", ""),
+                ("no curve points — press a to add or m to switch fixed mode", "bold yellow"),
+            )
+        self.query_one("#curve-header", Static).update(header_text)
 
     @work(thread=True, exclusive=True, group="poll")
     def refresh_data(self) -> None:
@@ -557,6 +576,14 @@ class FantopApp(App[None]):
     ) -> None:
         if event.data_table.id == "curve-table":
             self._selected_index = event.cursor_row
+
+    def on_data_table_row_selected(
+        self,
+        event: DataTable.RowSelected,
+    ) -> None:
+        if event.data_table.id == "curve-table":
+            self._selected_index = event.cursor_row
+            self.action_edit()
 
     def action_toggle_mode(self) -> None:
         current = str(self.config.get("mode") or "curve")
@@ -701,6 +728,15 @@ class FantopApp(App[None]):
             ) if confirmed else None,
         )
 
+    def focus_default(self) -> None:
+        try:
+            self.query_one("#curve-table", DataTable).focus()
+        except Exception:
+            super().focus_default()
+
+    def refresh_active(self) -> None:
+        self.refresh_data()
+
     def action_refresh(self) -> None:
         self.refresh_data()
 
@@ -718,6 +754,20 @@ class FantopApp(App[None]):
             "?                    this help\n"
             "q                    quit\n",
         ))
+
+
+class FantopApp(SinglePaneApp):
+    TITLE = "fantop"
+
+    def __init__(
+        self,
+        client: FanClient,
+        refresh_seconds: float = 2.0,
+    ):
+        super().__init__(
+            FantopPane(client, refresh_seconds=refresh_seconds),
+            title="fantop",
+        )
 
 
 def main() -> None:

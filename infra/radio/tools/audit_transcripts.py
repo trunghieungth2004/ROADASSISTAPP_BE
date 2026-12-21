@@ -246,7 +246,7 @@ def incident_summary(root: str) -> dict:
         gazetteer_path=os.path.join(
             root,
             "data",
-            "hcmc_gazetteer.json",
+            "hcmc_gazetteer.sqlite",
         ),
     )
     return IncidentStore(settings).since(0)["summary"]

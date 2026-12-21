@@ -131,6 +131,33 @@ describe("radio extract schema", () => {
     expect(candidates[0].ambiguous).toBe(false);
     expect(candidates[0].componentSpanMeters).toBe(0);
   });
+  it("accepts merged-HCMC component spans above 200 km", () => {
+    const {error, value} = table.radioExtract.validate({
+      source: {station: "VOH3 FM 95.6"},
+      transcript: "Kẹt xe trên đường Võ Thị Sáu",
+      candidates: [{
+        name: "Võ Thị Sáu",
+        lat: 10.7769,
+        lng: 106.7009,
+        kind: "road",
+        componentSpanMeters: 234556.7,
+      }],
+    }, {stripUnknown: true});
+    expect(error).toBeUndefined();
+    expect((value as {
+      candidates: Array<{componentSpanMeters?: number}>;
+    }).candidates[0].componentSpanMeters).toBe(234556.7);
+    expect(table.radioExtract.validate({
+      source: {station: "VOH3 FM 95.6"},
+      transcript: "Kẹt xe trên đường Võ Thị Sáu",
+      candidates: [{
+        name: "Võ Thị Sáu",
+        lat: 10.7769,
+        lng: 106.7009,
+        componentSpanMeters: 500001,
+      }],
+    }).error).toBeDefined();
+  });
   it("accepts nullable locationPrecision on radio publish", () => {
     const {error, value} = table.radioPublish.validate({
       source: {station: "VOH3"},

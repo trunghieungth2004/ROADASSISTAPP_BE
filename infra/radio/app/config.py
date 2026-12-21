@@ -248,7 +248,7 @@ def load_settings() -> Settings:
         publish_enabled=_bool("RADIO_PUBLISH_ENABLED", False),
         gazetteer_path=os.getenv(
             "RADIO_GAZETTEER_PATH",
-            "/app/data/hcmc_gazetteer.json",
+            "/data/gazetteer/current/hcmc_gazetteer.sqlite",
         ).strip(),
         station_name=os.getenv(
             "RADIO_STATION_NAME",

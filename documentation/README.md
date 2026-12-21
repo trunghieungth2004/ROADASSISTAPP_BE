@@ -27,6 +27,10 @@ that matches the task.
 - [Routing monitoring](./routing/MONITORING.md) — routetop, health probes and history
 - [Routing deployment](./routing/DEPLOY.md) — provisioning and registration
 
+## Maps
+
+- [Watch map tiles](./maps/WATCH_TILES.md) — weekly tile build, Pi sync, shared routing ingress/auth, API proxy and cleanup
+
 ## Domains
 
 - [Payments & Pricing](./domains/PAYMENTS.md) — bills, charges, SePay, cash and settlement
@@ -45,6 +49,7 @@ that matches the task.
 - [Radio Setup](./radio/RADIO.md) — sources, capture, ASR, Coral, Pi and TUI
 - [ASR Benchmarks](./radio/ASR_BENCHMARKS.md) — Vietnamese model comparison and tier selection
 - [Radio Monitoring](./radio/MONITORING.md) — health, coverage, audit and alerts
+- [SQLite Gazetteer](./radio/SQLITE_GAZETTEER.md) — SpatiaLite-only schema, two-system architecture, clues, resolver, limitations, deployment and cleanup/teardown
 - [YAMNet Music Filter Audit](./radio/YAMNET_AUDIT.md) — speech-safety and skip-rate audit
 - [Radio Webhooks](./radio/WEBHOOKS.md) — alert payload, delivery and receivers
 

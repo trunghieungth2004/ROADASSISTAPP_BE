@@ -1,0 +1,37 @@
+name: roadassist-pi-gateway
+
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - ./config/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${WATCH_TILES_DIR:-../roadassist-watch-tiles/runtime/watch-tiles}:/srv/watch-tiles:ro
+      - ./runtime/caddy-data:/data
+      - ./runtime/caddy-config:/config
+    networks:
+      - radio
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -q -O- http://127.0.0.1:2019/config/ >/dev/null || exit 1"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  radio:
+    external: true
+    name: ${RADIO_NETWORK:-roadassist-radio_default}

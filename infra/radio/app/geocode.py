@@ -4,7 +4,6 @@ import re
 import unicodedata
 from array import array
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from pathlib import Path
 
 
@@ -228,6 +227,13 @@ class GazetteerEntry:
         "generic",
         "in_hcmc",
         "manual",
+        "admin_ids",
+        "admin_codes",
+        "span_meters",
+        "entity_ids",
+        "component_ids",
+        "component_scopes",
+        "traffic_relevant",
         "_points_flat",
         "_components_flat",
         "_component_offsets",
@@ -246,6 +252,13 @@ class GazetteerEntry:
         generic: bool = False,
         in_hcmc: bool = True,
         manual: bool = False,
+        admin_ids: tuple[int, ...] = (),
+        admin_codes: tuple[tuple[str, ...], ...] = (),
+        span_meters: float = 0.0,
+        entity_ids: tuple[str, ...] = (),
+        component_ids: tuple[str, ...] = (),
+        component_scopes: tuple[tuple[str, ...], ...] = (),
+        traffic_relevant: bool = True,
     ) -> None:
         self.name = name
         self.aliases = tuple(aliases)
@@ -256,6 +269,13 @@ class GazetteerEntry:
         self.generic = bool(generic)
         self.in_hcmc = bool(in_hcmc)
         self.manual = bool(manual)
+        self.admin_ids = tuple(admin_ids)
+        self.admin_codes = tuple(admin_codes)
+        self.span_meters = float(span_meters)
+        self.entity_ids = tuple(entity_ids)
+        self.component_ids = tuple(component_ids)
+        self.component_scopes = tuple(component_scopes)
+        self.traffic_relevant = bool(traffic_relevant)
         packed_points = tuple(points) if points else ((self.lat, self.lng),)
         self._points_flat = array(
             "d",
@@ -287,6 +307,26 @@ class GazetteerEntry:
             total += len(component)
             offsets.append(total)
         self._component_offsets = tuple(offsets)
+        if len(self.admin_ids) < len(packed_components):
+            self.admin_ids = self.admin_ids + (0,) * (
+                len(packed_components) - len(self.admin_ids)
+            )
+        if len(self.admin_codes) < len(packed_components):
+            self.admin_codes = self.admin_codes + ((),) * (
+                len(packed_components) - len(self.admin_codes)
+            )
+        if len(self.entity_ids) < len(packed_components):
+            self.entity_ids = self.entity_ids + ("",) * (
+                len(packed_components) - len(self.entity_ids)
+            )
+        if len(self.component_ids) < len(packed_components):
+            self.component_ids = self.component_ids + ("",) * (
+                len(packed_components) - len(self.component_ids)
+            )
+        if len(self.component_scopes) < len(packed_components):
+            self.component_scopes = self.component_scopes + ((),) * (
+                len(packed_components) - len(self.component_scopes)
+            )
 
     @property
     def points(self) -> tuple[tuple[float, float], ...]:
@@ -314,6 +354,11 @@ class GazetteerEntry:
     def component_count(self) -> int:
         return max(0, len(self._component_offsets) - 1)
 
+    def admin_codes_for(self, index: int) -> tuple[str, ...]:
+        if 0 <= index < len(self.admin_codes):
+            return self.admin_codes[index]
+        return ()
+
     def __repr__(self) -> str:
         return (
             f"GazetteerEntry(name={self.name!r}, lat={self.lat}, "
@@ -331,155 +376,48 @@ def base_name(value: str) -> str:
     return text
 
 
-def merge_prefix_entries(
-    entries: list[GazetteerEntry],
-) -> list[GazetteerEntry]:
-    merged: dict[tuple[str, str], GazetteerEntry] = {}
-    for entry in entries:
-        if entry.kind != "road":
-            merged[(entry.name, entry.kind)] = entry
-            continue
-        key = (base_name(entry.name), entry.kind)
-        previous = merged.get(key)
-        if previous is None:
-            merged[key] = entry
-            continue
-        points = tuple(dict.fromkeys(previous.points + entry.points))
-        components = split_components(points)
-        largest = components[0] if components else ((previous.lat, previous.lng),)
-        aliases = tuple(sorted(set(previous.aliases) | set(entry.aliases)))
-        ambiguous = (
-            previous.ambiguous
-            or entry.ambiguous
-            or (
-                len(components) > 1
-                and component_span_meters(components) > AMBIGUOUS_SPAN_METERS
-            )
-        )
-        merged[key] = GazetteerEntry(
-            name=(
-                previous.name
-                if len(previous.points) >= len(entry.points)
-                else entry.name
-            ),
-            aliases=aliases,
-            lat=sum(point[0] for point in largest) / len(largest),
-            lng=sum(point[1] for point in largest) / len(largest),
-            kind=entry.kind,
-            points=points,
-            components=components,
-            ambiguous=ambiguous,
-            generic=previous.generic or entry.generic,
-            in_hcmc=previous.in_hcmc and entry.in_hcmc,
-            manual=previous.manual or entry.manual,
-        )
-    return list(merged.values())
-
-
 @dataclass(frozen=True)
 class GazetteerMatch:
     entry: GazetteerEntry
     alias: str
     score: float
+    collision_count: int = 0
+    document_frequency: int = 1
+    idf_weight: float = 1.0
+    match_method: str = "exact"
+    match_score: float = 0.0
+    match_margin: float = 0.0
 
 
-class Gazetteer:
-    def __init__(self, path: str, bounds: tuple[float, float, float, float]):
-        self.bounds = bounds
-        with open(path, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-        self.entries: list[GazetteerEntry] = []
-        for item in raw:
-            aliases = tuple(
-                normalise(alias)
-                for alias in [item["name"], *item.get("aliases", [])]
-            )
-            lat = float(item["lat"])
-            lng = float(item["lng"])
-            points = tuple(
-                (float(point[0]), float(point[1]))
-                for point in item.get("points", [])
-            )
-            components = tuple(
-                tuple(
-                    (float(point[0]), float(point[1]))
-                    for point in component
-                )
-                for component in item.get("components", [])
-                if component
-            )
-            ambiguous = bool(item.get("ambiguous"))
-            if not ambiguous and len(components) > 1:
-                ambiguous = (
-                    component_span_meters(components)
-                    > AMBIGUOUS_SPAN_METERS
-                )
-            self.entries.append(
-                GazetteerEntry(
-                    name=item["name"],
-                    aliases=aliases,
-                    lat=lat,
-                    lng=lng,
-                    kind=item.get("kind", "place"),
-                    points=points or ((lat, lng),),
-                    components=components,
-                    ambiguous=ambiguous,
-                    generic=bool(item.get("generic"))
-                    or item.get("quality") == "generic",
-                    in_hcmc=bool(item.get("inHcmc", True)),
-                    manual=bool(item.get("manual")),
-                )
-            )
-        self.entries = merge_prefix_entries(self.entries)
+def resolve_gazetteer_path(configured: str, root: str | None = None) -> str:
+    target = Path(configured)
+    if target.suffix.lower() == ".json":
+        raise RuntimeError(
+            "legacy JSON gazetteer is not supported; configure a spatialite path"
+        )
+    candidates = [target]
+    base = Path(root) if root else Path(__file__).resolve().parents[1]
+    candidates.extend([
+        Path("/app/data/hcmc_gazetteer.sqlite"),
+        base / "data" / "hcmc_gazetteer.sqlite",
+    ])
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return str(target)
 
-    def in_bounds(self, lat: float, lng: float) -> bool:
-        south, west, north, east = self.bounds
-        return south <= lat <= north and west <= lng <= east
 
-    def match(self, text: str, limit: int = 8) -> list[GazetteerMatch]:
-        from .validation import is_non_location_label
+def load_gazetteer(path: str, bounds: tuple[float, float, float, float]):
+    target = Path(path)
+    try:
+        with open(target, "rb") as handle:
+            header = handle.read(16)
+    except OSError as error:
+        raise RuntimeError(f"gazetteer database not found: {target}") from error
+    if header != b"SQLite format 3\x00":
+        raise RuntimeError(
+            f"gazetteer must be a spatialite SQLite database: {target}"
+        )
+    from .geodb import GazetteerDB
 
-        haystack = f" {normalise(text)} "
-        matches: list[GazetteerMatch] = []
-        for entry in self.entries:
-            if is_non_location_label(
-                entry.name,
-                entry.kind,
-                entry.manual,
-            ):
-                continue
-            best_alias = ""
-            best_score = 0.0
-            for alias in entry.aliases:
-                if len(alias) < 4:
-                    continue
-                if f" {alias} " in haystack and len(alias) > best_score:
-                    best_alias = alias
-                    best_score = float(len(alias))
-            if best_alias:
-                matches.append(
-                    GazetteerMatch(
-                        entry=entry,
-                        alias=best_alias,
-                        score=best_score,
-                    )
-                )
-        matches.sort(key=lambda item: item.score, reverse=True)
-        return matches[:limit]
-
-    def find(self, text: str, threshold: float = 0.72) -> GazetteerEntry | None:
-        wanted = normalise(text)
-        if not wanted:
-            return None
-        for entry in self.entries:
-            if wanted in entry.aliases:
-                return entry
-        best_entry: GazetteerEntry | None = None
-        best_score = 0.0
-        for entry in self.entries:
-            for alias in entry.aliases:
-                score = SequenceMatcher(None, wanted, alias).ratio()
-                if score > best_score:
-                    best_score = score
-                    best_entry = entry
-        return best_entry if best_score >= threshold else None
+    return GazetteerDB(str(target), bounds)

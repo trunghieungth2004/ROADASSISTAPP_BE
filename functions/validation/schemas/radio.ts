@@ -13,11 +13,29 @@ export const radioSchemas = {
     candidates: Joi.array()
       .items(
         Joi.object({
+          id: Joi.string().max(160).allow(null, "").optional(),
           name: Joi.string().max(200).required(),
           aliases: Joi.array().items(Joi.string().max(200)).max(20).optional(),
           lat: Joi.number().min(-90).max(90).required(),
           lng: Joi.number().min(-180).max(180).required(),
           kind: Joi.string().max(40).allow(null, "").optional(),
+          entityIds: Joi.array()
+            .items(Joi.string().max(160))
+            .max(120)
+            .optional(),
+          componentIds: Joi.array()
+            .items(Joi.string().max(200))
+            .max(120)
+            .optional(),
+          componentScopes: Joi.array()
+            .items(
+              Joi.array()
+                .items(Joi.string().max(40))
+                .max(10),
+            )
+            .max(120)
+            .optional(),
+          trafficRelevant: Joi.boolean().optional(),
           points: Joi.array()
             .items(
               Joi.array()
@@ -43,7 +61,7 @@ export const radioSchemas = {
           inHcmc: Joi.boolean().optional(),
           manual: Joi.boolean().optional(),
           componentCount: Joi.number().integer().min(0).max(1000).optional(),
-          componentSpanMeters: Joi.number().min(0).max(200000).optional(),
+          componentSpanMeters: Joi.number().min(0).max(500000).optional(),
         }),
       )
       .max(50)
@@ -87,6 +105,14 @@ export const radioSchemas = {
             .max(40)
             .allow(null, "")
             .optional(),
+          entityId: Joi.string().max(160).allow(null, "").optional(),
+          componentId: Joi.string().max(200).allow(null, "").optional(),
+          trafficRelevant: Joi.boolean().optional(),
+          resolverVersion: Joi.number().integer().min(1).max(10).optional(),
+          matchMethod: Joi.string().max(40).allow(null, "").optional(),
+          matchScore: Joi.number().min(0).max(1000).optional(),
+          matchMargin: Joi.number().min(0).max(1000).optional(),
+          collisionCount: Joi.number().integer().min(0).max(100000).optional(),
           radiusMeters: Joi.number().min(25).max(3000).optional(),
         }),
       )

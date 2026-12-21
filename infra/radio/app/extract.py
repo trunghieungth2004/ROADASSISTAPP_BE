@@ -6,13 +6,11 @@ from typing import Any
 from .config import Settings
 from .geocode import (
     COMPONENT_ANCHOR_MAX_METERS,
-    Gazetteer,
     GazetteerEntry,
     GazetteerMatch,
     haversine_meters,
     normalise,
 )
-from .segments import Segments
 
 
 def _phrases(*values: str) -> tuple[str, ...]:
@@ -707,31 +705,6 @@ def _needs_context(
     return not _strong_anchors(anchors)
 
 
-_SEGMENTS: Segments | None | bool = None
-
-
-def _segment_point(
-    primary: GazetteerMatch,
-    anchors: list[_Anchor],
-) -> tuple[float, float] | None:
-    global _SEGMENTS
-    if _SEGMENTS is None:
-        path = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "data",
-            "hcmc_segments.json",
-        )
-        _SEGMENTS = Segments(path) if os.path.exists(path) else False
-    if not _SEGMENTS:
-        return None
-    return _SEGMENTS.resolve(
-        primary.entry.name,
-        [
-            (anchor.match.entry.name, anchor.lat, anchor.lng)
-            for anchor in anchors
-        ],
-    )
-
 
 def _entry_point(
     primary: GazetteerMatch,
@@ -739,14 +712,27 @@ def _entry_point(
 ) -> tuple[float, float] | tuple[None, None]:
     if _needs_context(primary, anchors):
         return None, None
-    resolved = _segment_point(primary, anchors)
-    if resolved is not None:
-        return resolved
     if primary.entry.point_count() <= 1 or not anchors:
         if primary.entry.ambiguous or primary.entry.generic:
             return None, None
         return primary.entry.lat, primary.entry.lng
     anchor_points = [(anchor.lat, anchor.lng) for anchor in anchors]
+    component_scopes = getattr(primary.entry, "component_scopes", ())
+    if component_scopes:
+        valid_scopes = {
+            scope
+            for index, component in enumerate(primary.entry.components)
+            if index < len(component_scopes)
+            and any(
+                haversine_meters(point[0], point[1], anchor[0], anchor[1])
+                <= COMPONENT_ANCHOR_MAX_METERS
+                for point in component
+                for anchor in anchor_points
+            )
+            for scope in component_scopes[index]
+        }
+        if len(valid_scopes) > 1:
+            return None, None
     components = [
         component
         for component in primary.entry.components
@@ -862,6 +848,7 @@ def _resolve_candidate(
 def rules_extract(
     transcript: str,
     matches: list[GazetteerMatch],
+    resolve_fn=None,
 ) -> list[dict[str, Any]]:
     tokens = normalise(transcript).split()
     detected = _detected_types(tokens)
@@ -895,6 +882,66 @@ def rules_extract(
         hazard_positions = [
             position for position, _ in _keyword_positions(tokens, keywords)
         ]
+        if resolve_fn is not None:
+            from .resolver import parse_deterministic_clues
+
+            deterministic = parse_deterministic_clues(transcript)
+            resolved_payload = None
+            resolved_match = None
+            for candidate in candidates:
+                row: dict[str, Any] = {
+                    "type": hazard_type,
+                    "roadText": candidate.entry.name,
+                }
+                quote = _quote_for(
+                    transcript,
+                    keywords,
+                    candidate.entry.name,
+                )
+                row["evidenceQuote"] = quote
+                for clue_key, clue_value in {
+                    "fromText": deterministic.get("from_text"),
+                    "toText": deterministic.get("to_text"),
+                    "nearText": deterministic.get("near_text"),
+                    "directionText": deterministic.get("direction_text"),
+                    "landmarkText": deterministic.get("near_text"),
+                    "localityText": deterministic.get("locality_text"),
+                }.items():
+                    if clue_value:
+                        row[clue_key] = clue_value
+                result = resolve_fn(transcript, row)
+                if (
+                    result.get("accepted")
+                    and result.get("resolved")
+                    and result.get("grounded", True)
+                ):
+                    resolved_payload = result["resolved"]
+                    resolved_match = candidate
+                    break
+            if resolved_payload is None or resolved_match is None:
+                continue
+            entry = {
+                "type": hazard_type,
+                "location_text": resolved_payload.get("label"),
+                "matched_label": resolved_payload.get("label"),
+                "lat": resolved_payload.get("lat"),
+                "lng": resolved_payload.get("lng"),
+                "kind": resolved_payload.get("kind"),
+                "confidence": _confidence_for(resolved_match, cleared),
+                "cleared": cleared,
+                "quote": row.get("evidenceQuote"),
+                "locationPrecision": resolved_payload.get(
+                    "locationPrecision"
+                ),
+                "segmentId": resolved_payload.get("segmentId"),
+                "entityId": resolved_payload.get("entityId"),
+                "componentId": resolved_payload.get("componentId"),
+                "trafficRelevant": resolved_payload.get("trafficRelevant"),
+            }
+            if hazard_type == "CONGESTION":
+                entry["severity"] = _congestion_severity(transcript)
+            incidents.append(entry)
+            continue
         match, anchors = _resolve_candidate(
             tokens,
             matches,
@@ -921,7 +968,7 @@ def rules_extract(
 
 
 class Extractor:
-    def __init__(self, settings: Settings, gazetteer: Gazetteer):
+    def __init__(self, settings: Settings, gazetteer: Any):
         self.settings = settings
         self.gazetteer = gazetteer
 
@@ -931,16 +978,31 @@ class Extractor:
         source: dict[str, Any] | None = None,
         timing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from .geodb import GazetteerDB
+
         matches = self.gazetteer.match(transcript)
         tokens = normalise(transcript).split()
         congestion = bool(_keyword_positions(tokens, CONGESTION_KEYWORDS))
         incidents: list[dict[str, Any]] = []
+        resolve_fn = None
+        if isinstance(self.gazetteer, GazetteerDB):
+            from .resolver import resolve_location
+
+            def resolve_fn(section: str, row: dict[str, Any]):
+                return resolve_location(self.gazetteer, section, row)
+
         for section in _sections(transcript):
             section = _without_advisory(section)
             if not section or not _detected_types(normalise(section).split()):
                 continue
             section_matches = self.gazetteer.match(section, limit=60)
-            incidents.extend(rules_extract(section, section_matches))
+            incidents.extend(
+                rules_extract(
+                    section,
+                    section_matches,
+                    resolve_fn=resolve_fn,
+                )
+            )
         unique: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for incident in incidents:

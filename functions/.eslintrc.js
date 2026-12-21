@@ -20,6 +20,7 @@ module.exports = {
   ignorePatterns: [
     "/lib/**/*",
     "/generated/**/*",
+    "/service/radio/outsideRegionLexicon.ts",
     "/test-report/**/*",
     ".eslintrc.js",
   ],
@@ -70,6 +71,7 @@ module.exports = {
         "service/provider/crud.ts",
         "service/push/service.ts",
         "service/paymentService.ts",
+        "service/radio/radioService.ts",
       ],
       rules: {"complexity": "off"},
     },

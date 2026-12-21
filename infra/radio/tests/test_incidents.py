@@ -360,6 +360,143 @@ class IncidentStoreTests(unittest.TestCase):
         self.assertEqual(len(reloaded.since(0)["incidents"]), 1)
 
 
+    def test_structural_gate_quarantines_missing_identity(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "kind": "bridge",
+            "locationPrecision": "segment",
+            "entityId": "road:fixture",
+            "trafficRelevant": True,
+            "resolverVersion": 2,
+        })
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            extraction,
+        )
+        self.assertEqual(rows[0]["candidateState"], "quarantined")
+        self.assertEqual(
+            rows[0]["quarantineReason"],
+            "missing_component_id",
+        )
+        self.assertTrue(rows[0]["quarantined"])
+        self.assertFalse(rows[0]["publishable"])
+
+    def test_structural_gate_confirms_complete_metadata(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "kind": "bridge",
+            "locationPrecision": "segment",
+            "entityId": "road:fixture",
+            "componentId": "road:fixture:c0",
+            "trafficRelevant": True,
+            "resolverVersion": 2,
+        })
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            extraction,
+        )
+        self.assertEqual(rows[0]["candidateState"], "confirmed")
+        self.assertEqual(rows[0]["entityId"], "road:fixture")
+        self.assertEqual(rows[0]["componentId"], "road:fixture:c0")
+        self.assertEqual(rows[0]["resolverVersion"], 2)
+        self.assertIsNone(rows[0]["quarantineReason"])
+
+    def test_persists_resolver_provenance_fields(self):
+        extraction = copy.deepcopy(self.extraction)
+        extraction["incidents"][0].update({
+            "entityId": "road:fixture",
+            "componentId": "road:fixture:c0",
+            "resolverVersion": 2,
+            "matchMethod": "fuzzy",
+            "matchScore": 91.5,
+            "matchMargin": 4.2,
+            "collisionCount": 1,
+            "locationPrecision": "component",
+        })
+        extraction["latencyMs"] = 123.4
+        extraction["resolverLatencyMs"] = 12.5
+        rows = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Ngập nặng ở Cầu Sài Gòn",
+            extraction,
+        )
+        self.assertEqual(rows[0]["matchMethod"], "fuzzy")
+        self.assertEqual(rows[0]["matchScore"], 91.5)
+        self.assertEqual(rows[0]["matchMargin"], 4.2)
+        self.assertEqual(rows[0]["collisionCount"], 1)
+        self.assertEqual(rows[0]["extractionLatencyMs"], 123.4)
+        self.assertEqual(rows[0]["resolverLatencyMs"], 12.5)
+
+
+    def test_entity_aware_dedupe_uses_component_identity(self):
+        first = copy.deepcopy(self.extraction)
+        first["incidents"][0].update({
+            "matchedLabel": "Đường A",
+            "kind": "road",
+            "locationPrecision": "segment",
+            "entityId": "road:a",
+            "componentId": "road:a:c0",
+            "resolverVersion": 2,
+        })
+        second = copy.deepcopy(self.extraction)
+        second["incidents"][0].update({
+            "matchedLabel": "Đường B",
+            "kind": "road",
+            "locationPrecision": "segment",
+            "entityId": "road:a",
+            "componentId": "road:a:c0",
+            "resolverVersion": 2,
+        })
+        first["engine"] = "gemini"
+        first["gate"] = "x"
+        same_entity = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "one.mp3",
+            "Ngập nặng",
+            first,
+            timing={"segmentStart": "2026-11-29T04:49:21+00:00"},
+        )[0]
+        second["engine"] = "gemini"
+        second["gate"] = "x"
+        duplicate = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "two.mp3",
+            "Ngập nặng khác",
+            second,
+            timing={"segmentStart": "2026-11-29T04:50:21+00:00"},
+        )[0]
+        self.assertEqual(same_entity["candidateState"], "confirmed")
+        self.assertEqual(duplicate["candidateState"], "duplicate")
+        self.assertEqual(duplicate["duplicateOf"], same_entity["seq"])
+        third = copy.deepcopy(first)
+        third["incidents"][0].update({
+            "entityId": "road:b",
+            "componentId": "road:b:c0",
+            "matchedLabel": "Đường B",
+        })
+        third["engine"] = "gemini"
+        third["gate"] = "x"
+        different_component = self.store.record(
+            "vov91",
+            {"station": "VOV91"},
+            "three.mp3",
+            "Ngập nặng đoạn khác",
+            third,
+            timing={"segmentStart": "2026-11-29T04:51:21+00:00"},
+        )[0]
+        self.assertIsNone(different_component["duplicateOf"])
+        self.assertEqual(different_component["candidateState"], "confirmed")
+
     def test_generic_label_is_rejected(self):
         extraction = {
             "engine": "gemini",

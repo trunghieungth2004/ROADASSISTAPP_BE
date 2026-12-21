@@ -35,10 +35,10 @@ recent live POST /routes requests, newest first: origin/destination, distance,
   (enter opens a fully scrollable detail view with stop coordinates)
 Pi CPU, load, RAM, disk, temperature, custom 12V fan duty/RPM/mode, official
   Pi fan PWM/RPM, throttle and model (hardware only; no radio service fields)
-Valhalla/Caddy container status, health, memory/limit, CPU and restarts
+Valhalla/Pi gateway Caddy container status, health, memory/limit, CPU and restarts
 tile version, sync age, current symlink, manifest presence and retained sizes
 24-hour probe availability, smoke p95, latest probe age and max gap
-Valhalla or Caddy logs from the Pi, with warn/error filtering and auto-refresh
+Valhalla or Pi gateway Caddy logs from the Pi, with warn/error filtering and auto-refresh
 legacy Cloud Run revision when --cloud is used
 ```
 
@@ -59,7 +59,7 @@ Keys:
 r                    refresh status, hardware, routes and telemetry
 s                    run route smoke
 l / 2                open Logs and load recent Pi logs
-v                    cycle log service (valhalla / caddy)
+v                    cycle log service (valhalla / pi gateway caddy)
 f                    cycle log filter (all / warn+error)
 1                    open Routes
 enter                open route detail

@@ -69,11 +69,34 @@ radio-two-source.service    continuous, 5-minute samples
 ```
 
 Gazetteer sync is installed only when `RADIO_GAZETTEER_SYNC=on` (or when the
-standalone installer is run). Confirm the timer is active, the current
-version advances, and `runtime/gazetteer/state.json` reports `current` rather
-than `manifest_error`/`failed`. The sync service only swaps artifacts inside
-the common downtime window (23:00–04:45 Asia/Ho_Chi_Minh) unless `--force` is
-passed.
+standalone installer is run). Confirm the timer is active, the current version
+advances, and `runtime/gazetteer/state.json` reports `current` rather than
+`manifest_error`/`failed`. State includes `format: "spatialite"`, the active
+SHA-256, counts, and SpatiaLite/schema versions. `GET /health` reports the
+resolver pipeline (`pipeline: "spatialite"`, format, path, schema, counts) and
+the last resolver engine/status. `radiotop` shows `geo:SPATIALITE` and
+`res:SPATIALITE`; `P` shows provider latency/error/fallback detail, `I` shows
+full pipeline/gazetteer details including schema/POI/intersection counts and
+resolver latency. Incident detail shows match provenance, extraction/resolver
+latency and backfill state, and the incidents audit strip shows override
+failures, quarantined records, cross-scope outliers and missing metadata. A
+JSON path or missing DB is flagged (`LEGACY-CONFIG`/`ERROR`). There
+is no JSON fallback. Sync only swaps artifacts inside the common downtime
+window (23:00–04:45 Asia/Ho_Chi_Minh) unless `--force` is passed.
+
+Archive replay, staged sync and cleanup/teardown are explicit operator commands:
+
+```bash
+cd infra/radio
+python3 tools/replay_resolver.py --origin archive
+python3 tools/cleanup_legacy_geo.py --mode dry-run
+python3 tools/cleanup_legacy_geo.py --mode cleanup-legacy --apply
+python3 tools/cleanup_legacy_geo.py --mode teardown-sqlite --apply --force
+```
+
+Use the master `scripts/teardown.sh --dry-run` / `--apply` entry point across
+cloud, local and Pi. See [SQLITE_GAZETTEER.md](SQLITE_GAZETTEER.md) for the
+two-system architecture, known limitations and full rollout/teardown plan.
 
 The health service should exit with status 0 and print a JSON row containing
 `"ok": true` and both sources. The coverage and audit services are oneshot
@@ -121,6 +144,15 @@ tail -n 5 runtime/two-source-monitor.jsonl
 A failed health poll writes a row with an `error` field rather than skipping
 the sample. The service writes only on the host and never changes radio state.
 
+## Watch tiles status
+
+`infra/watch-tiles/tools/watchtop` shows the watch-tiles sync badge, active
+version, state age, tile counts and size, disk free, manifest match, timer
+state, gateway probe, and recent sync logs. Run `./run`, `./run --once` for a
+JSON snapshot, or `./pi-tui.sh` to collect the snapshot from the Pi over SSH.
+A missing tile directory or failed sync shows `ERROR`; an old state shows
+`STALE`.
+
 ## Run once without waiting
 
 ```bash
@@ -130,15 +162,56 @@ python3 tools/coverage.py --root "$PWD" --days 2 --gap-minutes 5
 python3 tools/audit_daily.py --root "$PWD" --days 2
 ```
 
+The audit report also includes `ledger.overrideAlignment` (human decisions
+in `location-overrides.json` checked against the projected records: reject,
+relocate target within 100 m and keep preserved), `ledger.backfillMethods`
+(`coordinate_snap`, `clues`, `override`), `ledger.coordinateSnapCount` and
+`ledger.overrideMethodCount`. A failed override alignment entry lists the seq,
+action and reason so a backfill/override regression is visible before
+publication.
+
+The offline evaluation harness reads existing runtime artifacts without API
+calls:
+
+```bash
+cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
+python3 tools/eval_accuracy.py --modes overrides --output /tmp/overrides.json
+python3 tools/eval_accuracy.py --modes fuzzy --fuzzy-samples 60 --output /tmp/fuzzy.json
+python3 tools/eval_accuracy.py --modes archive --output /tmp/archive.json
+```
+
+Use the override suite as the operational gold regression gate after any
+backfill/override change, the fuzzy suite as the candidate-retrieval retrieval
+gate, and archive replay as a drift/acceptance diagnostic. Public dataset files
+can be scored through the optional `--address-dataset` and `--asr-results`
+adapter options; datasets are not stored in the runtime.
+
+Provider and resolver telemetry is persisted without changing the response
+model:
+
+- transcript JSONL `gemini` rows carry `latencyMs`, `resolverLatencyMs` and
+  the resolver `telemetry` object (call count, rejection breakdown and total
+  resolver latency);
+- Pi `incidents.jsonl` rows carry `extractionLatencyMs`,
+  `resolverLatencyMs` and resolver provenance fields (`matchMethod`,
+  `matchScore`, `matchMargin`, `collisionCount`);
+- outbox payloads carry an `extractionTelemetry` block;
+- `GET /health` exposes provider `timeouts`, `rateLimited`, `httpErrors`,
+  `networkErrors`, `errorsByType`, `lastLatencyMs`, `latencyMsP50` and
+  `latencyMsP95`, resolver latency percentiles and today's extraction/resolver
+  latency percentiles.
+
 The daily audit's `geo` section flags records marked out of scope inside the
 merged-HCMC polygon, confirmed points outside the polygon, confirmed MapTiler
 geocode/generic rows, confirmed or watch rows without `locationPrecision`,
 confirmed/watch rows whose evidence quote contains outside-region cues,
 confirmed/watch rows with directional or generic non-location labels, and
-same-label coordinate spread. Review `runtime/audit/regeocode-*.json` before
-applying `tools/regeocode_incidents.py --apply`; keep manual corrections in
-`runtime/location-overrides.json` (backed up by `location_overrides.py`) and
-restart or let the worker reload pick them up.
+same-label coordinate spread. The legacy JSON re-geocoder is retired with the
+old pipeline and the SpatiaLite resolver does not fall back; reprocess records
+through the active resolver (`tools/reprocess.py`), and keep manual corrections
+in `runtime/location-overrides.json` (backed up by `location_overrides.py`).
+Restart or let the worker reload pick changes up. Review replay reports from
+`tools/replay_resolver.py` before changing resolver inputs.
 
 `healthcheck.py` prints one JSON row. `ok` means the API answered and all
 enabled live checks passed: source capture, repeated/current capture exits,

@@ -10,7 +10,11 @@ from .config import load_settings
 from .events import EventBus
 from .gate import TrafficGate
 from .incidents import IncidentStore
-from .geocode import HCMC_BOUNDS, Gazetteer
+from .geocode import (
+    HCMC_BOUNDS,
+    load_gazetteer,
+    resolve_gazetteer_path,
+)
 from .publish import Publisher
 from .remote_extract import build_extractor
 from .sources import load_sources
@@ -27,16 +31,8 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level="INFO")
     settings = load_settings()
-    gazetteer_path = settings.gazetteer_path
-    if not os.path.exists(gazetteer_path):
-        gazetteer_path = "/app/data/hcmc_gazetteer.json"
-    if not os.path.exists(gazetteer_path):
-        gazetteer_path = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "data",
-            "hcmc_gazetteer.json",
-        )
-    gazetteer = Gazetteer(gazetteer_path, HCMC_BOUNDS)
+    gazetteer_path = resolve_gazetteer_path(settings.gazetteer_path)
+    gazetteer = load_gazetteer(gazetteer_path, HCMC_BOUNDS)
     asr = AsrEngine(settings)
     if args.command == "transcribe":
         print(json.dumps(asr.transcribe(args.file), ensure_ascii=False, indent=2))

@@ -9,8 +9,9 @@ This section is the usage-facing delta: what behaves differently in the app,
 and what the new limits are.
 
 Current production host: the Pi 5 runs `valhalla_service` on
-`127.0.0.1:8002`; Caddy on `127.0.0.1:8080` enforces a bearer token; Tailscale
-Funnel exposes `https://routing-pi.tail6d9e76.ts.net`. Tiles are built by the
+`127.0.0.1:8002`; the Pi gateway Caddy on `127.0.0.1:8080` enforces the
+routing bearer token; Tailscale Funnel exposes
+`https://routing-pi.tail6d9e76.ts.net`. Tiles are built by the
 weekly Cloud Run job and pulled from the public GCS `current/` prefix. The
 Cloud Run `valhalla` service is no longer deployed. Local Pi route time is
 about 50–70 ms; API-to-Pi requests through Funnel measured about 0.6–1.3 s,

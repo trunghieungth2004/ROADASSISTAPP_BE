@@ -1,16 +1,15 @@
-import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from app.geocode import (
-    Gazetteer,
     GazetteerEntry,
-    HCMC_BOUNDS,
     base_name,
     boundary_path_for,
+    load_gazetteer,
     load_hcmc_boundary,
-    merge_prefix_entries,
+    resolve_gazetteer_path,
     split_components,
 )
 
@@ -70,131 +69,33 @@ class ComponentTests(unittest.TestCase):
         )
         self.assertEqual(len(entry.components), 2)
 
-
-class PrefixMergeTests(unittest.TestCase):
     def test_base_name_strips_road_prefix(self):
         self.assertEqual(base_name("Đường Nguyễn Văn Linh"), "nguyen van linh")
         self.assertEqual(base_name("Nguyễn Văn Linh"), "nguyen van linh")
 
-    def test_prefix_variants_merge_points_and_aliases(self):
-        first = GazetteerEntry(
-            name="Nguyễn Văn Linh",
-            aliases=("nguyen van linh",),
-            lat=10.70,
-            lng=106.60,
-            kind="road",
-            points=((10.70, 106.60), (10.71, 106.61)),
-        )
-        second = GazetteerEntry(
-            name="Đường Nguyễn Văn Linh",
-            aliases=("duong nguyen van linh",),
-            lat=10.72,
-            lng=106.62,
-            kind="road",
-            points=((10.72, 106.62), (10.73, 106.63)),
-        )
-        merged = merge_prefix_entries([first, second])
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(len(merged[0].points), 4)
-        self.assertIn("duong nguyen van linh", merged[0].aliases)
-        self.assertIn("nguyen van linh", merged[0].aliases)
 
-    def test_prefix_variants_stay_separate_when_far_apart(self):
-        first = GazetteerEntry(
-            name="Nguyễn Văn Linh",
-            aliases=("nguyen van linh",),
-            lat=10.70,
-            lng=106.60,
-            kind="road",
-            points=((10.7000, 106.6000), (10.7050, 106.6050)),
-        )
-        second = GazetteerEntry(
-            name="Đường Nguyễn Văn Linh",
-            aliases=("duong nguyen van linh",),
-            lat=11.00,
-            lng=107.00,
-            kind="road",
-            points=((11.0000, 107.0000), (11.0050, 107.0050)),
-        )
-        merged = merge_prefix_entries([first, second])
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(len(merged[0].components), 2)
-        self.assertTrue(merged[0].ambiguous)
-
-    def test_prefix_merge_preserves_generic_and_ambiguous(self):
-        first = GazetteerEntry(
-            name="Đường số 1",
-            aliases=("duong so 1",),
-            lat=10.70,
-            lng=106.60,
-            kind="road",
-            ambiguous=True,
-            generic=True,
-        )
-        second = GazetteerEntry(
-            name="Đường Số 1",
-            aliases=("duong so 1",),
-            lat=10.71,
-            lng=106.61,
-            kind="road",
-            ambiguous=True,
-            generic=True,
-        )
-        merged = merge_prefix_entries([first, second])
-        self.assertTrue(merged[0].ambiguous)
-        self.assertTrue(merged[0].generic)
-
-
-class GazetteerLoadTests(unittest.TestCase):
-    def test_loads_ambiguity_metadata(self):
+class GazetteerSourceTests(unittest.TestCase):
+    def test_rejects_json_configuration_and_json_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "gazetteer.json")
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump([
-                    {
-                        "name": "Đường số 1",
-                        "aliases": ["duong so 1"],
-                        "lat": 10.70,
-                        "lng": 106.60,
-                        "kind": "road",
-                        "points": [[10.70, 106.60], [10.90, 106.90]],
-                        "components": [
-                            [[10.70, 106.60]],
-                            [[10.90, 106.90]],
-                        ],
-                        "ambiguous": True,
-                        "generic": True,
-                        "inHcmc": True,
-                        "manual": False,
-                    },
-                ], handle)
-            gazetteer = Gazetteer(path, HCMC_BOUNDS)
-            entry = gazetteer.entries[0]
-            self.assertTrue(entry.ambiguous)
-            self.assertTrue(entry.generic)
-            self.assertTrue(entry.in_hcmc)
-            self.assertFalse(entry.manual)
+            Path(path).write_text("[]", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                resolve_gazetteer_path(path, root=directory)
+            with self.assertRaises(RuntimeError):
+                load_gazetteer(path, (8.62, 106.32, 11.51, 107.58))
 
-    def test_derives_ambiguity_for_legacy_entries(self):
+    def test_resolves_sqlite_sibling_baked_path(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "gazetteer.json")
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump([
-                    {
-                        "name": "Đường tách rời",
-                        "aliases": ["duong tach roi"],
-                        "lat": 10.70,
-                        "lng": 106.60,
-                        "kind": "road",
-                        "points": [[10.70, 106.60], [10.90, 106.90]],
-                        "components": [
-                            [[10.70, 106.60]],
-                            [[10.90, 106.90]],
-                        ],
-                    },
-                ], handle)
-            gazetteer = Gazetteer(path, HCMC_BOUNDS)
-            self.assertTrue(gazetteer.entries[0].ambiguous)
+            root = Path(directory)
+            data = root / "data"
+            data.mkdir()
+            sqlite_path = data / "hcmc_gazetteer.sqlite"
+            sqlite_path.write_bytes(b"SQLite format 3\x00")
+            resolved = resolve_gazetteer_path(
+                "/missing/runtime/hcmc_gazetteer.sqlite",
+                root=directory,
+            )
+            self.assertEqual(resolved, str(sqlite_path))
 
 
 if __name__ == "__main__":

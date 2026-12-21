@@ -33,6 +33,7 @@ Request-body field schemas (per-endpoint validation rules) are documented separa
 - [Flags](#flags)
 - [Landmarks](#landmarks)
 - [Routing](#post-routes-auth-rider-license)
+- [Watch map tiles](#watch-map-tiles)
 - [Providers](#providers)
 - [Places](#places)
 - [Dispatch](#dispatch)
@@ -392,7 +393,7 @@ Daily drill-down behind the mobile activity chart. Pass `date` (`YYYY-MM-DD`) an
 
 ### `GET /analytics/hotspots` **(Auth)**
 
-Combined road hotspot report over the `flags` collection, covering radio-published flags (`source=RADIO`) and user reports. Query `days` (1–90, default 30) and `minCount` (1–50, default 1). Each flag is snapped to the nearest HCMC segment within 300 m; flags that do not snap fall back to a geohash cell. Confirmed, locked and expired flags are counted for historical risk; suggested and rejected flags are skipped. The report is cached in memory for 5 minutes (`HOTSPOT_CACHE_SECONDS`). Returns `totals` (`flags`, `counted`, `hotspots`, `radio`, `user`, `blackspots`, `bottlenecks`) and `hotspots` with `segmentId`, `road`, `lat`, `lng`, `radio`, `user`, `total`, `types`, `statuses`, `confirmedAccidents`, `confirmedCongestion`, `firstSeen`, `lastSeen`, `peakHour`, `peakShare`, `blackspot`, `bottleneck`, `kind` (`blackspot`/`bottleneck`/`hotspot`) and `radiusMeters` (100/120/90). A blackspot requires at least two confirmed accidents; a bottleneck requires at least three confirmed congestion flags with at least half in a two-hour window.
+Combined road hotspot report over the `flags` collection, covering radio-published flags (`source=RADIO`) and user reports. Query `days` (1–90, default 30) and `minCount` (1–50, default 1). Flags are grouped by geohash cell (7-character prefix, or rounded coordinates when no geohash exists); the retired segment index is not used. Confirmed, locked and expired flags are counted for historical risk; suggested and rejected flags are skipped. The report is cached in memory for 5 minutes (`HOTSPOT_CACHE_SECONDS`). Returns `totals` (`flags`, `counted`, `hotspots`, `radio`, `user`, `blackspots`, `bottlenecks`) and `hotspots` with `key` (`cell:<geohash>`), `road` (`Unknown cell`), `lat`, `lng`, `radio`, `user`, `total`, `types`, `statuses`, `confirmedAccidents`, `confirmedCongestion`, `firstSeen`, `lastSeen`, `peakHour`, `peakShare`, `blackspot`, `bottleneck`, `kind` (`blackspot`/`bottleneck`/`hotspot`) and `radiusMeters` (100/120/90). A blackspot requires at least two confirmed accidents; a bottleneck requires at least three confirmed congestion flags with at least half in a two-hour window.
 
 **Query:** `?days=30&minCount=3`
 
@@ -1118,6 +1119,24 @@ Delete expired `active_routes` rows. Also runs every 15 min on a schedule (see C
 
 ---
 
+## Watch map tiles
+
+Proxy endpoints for the watch map tile pipeline. They call the Pi gateway with explicit `WATCH_TILES_URL` and `WATCH_TILES_AUTH_TOKEN` (no fallback to routing URL or token) and return the Pi tiles directly; the Pi watch token never leaves the API.
+
+### `GET /map/watch-tiles/manifest` **(Auth)**
+
+Returns the current watch tile manifest JSON from the Pi (`version`, `generatedAt`, `format`, `tileSize`, `zoom`, `themes`, `bounds`, `tileCount`, `bytes`, `sha256`, `url`, `baseUrl`, `attribution`). This returns raw manifest JSON, not the canonical success envelope. Responses carry `Cache-Control: public, max-age=300`.
+
+**Response `200`** (JSON manifest), **`502`** when the manifest is unavailable or invalid, **`504`** on upstream timeout.
+
+### `GET /map/watch-tiles/:theme/:z/:x/:y` **(Auth)**
+
+Returns one static WebP tile for the watch map compositor. `theme` is `light` or `dark`; `z` is `0..22`; `x`/`y` must be integers in `0..2^z-1`. Path parameters are validated in the controller (there is no request body). Responses carry `Content-Type: image/webp` and `Cache-Control: public, max-age=86400`; errors use the canonical JSON error envelope.
+
+**Response `200`** (WebP bytes), **`400`** invalid theme/coordinate, **`401`** missing/invalid user token, **`404`** missing tile, **`502`/`504`** upstream failure or timeout.
+
+---
+
 ## Behavior reports and standing
 
 Behavior/complaint reports are separate from money disputes. Targets are providers or riders, optionally tied to a ticket.
@@ -1222,12 +1241,25 @@ Enqueued automatically — guarded by the `X-CloudTasks-QueueName: hazard-push` 
 ### `POST /radio/extract` (radio pipeline only)
 
 Internal Gemini traffic-incident gate and extraction endpoint. Requires
-`X-Radio-Secret` matching `RADIO_INGEST_SECRET`. The radio container sends the
-transcript and optional local gazetteer candidates. The backend owns the
-`GEMINI_API_KEY` and `MAPTILER_KEY`, asks Gemini whether the transcript is a
-real traffic incident, validates its evidence quote and location anchors,
-resolves coordinates, checks HCMC/metro bounds and returns exactly the body
-accepted by `POST /radio/publish`.
+`X-Radio-Secret` matching `RADIO_INGEST_SECRET` (also accepts Cloudflare
+Workers AI as the configured extraction provider/fallback). The radio
+container sends the transcript and optional SpatiaLite candidates, including
+sampled points, component geometry, aliases and `ambiguous`/`generic` flags.
+The backend owns `GEMINI_API_KEY`, optional Cloudflare credentials and the
+`RADIO_GEO_RESOLVER_URL`/auth settings; none reach the radio container.
+
+Gemini returns a schema-constrained decision and clue fields: `roadText`,
+`fromText`, `toText`, `nearText`, `directionText`, `landmarkText`,
+`localityText`, `locationText`, `evidenceQuote`, `confidence`, `cleared` and
+`checks`. Clues must be grounded in `evidenceQuote` or its immediate sentence;
+deterministic Vietnamese cue parsing is the fallback. The backend calls the
+Python `radio-geo-resolver` service, which uses the same SQLite + SpatiaLite
+database to match aliases, filter admin scope, snap intersections, project
+near/range anchors and return accepted points with `locationPrecision` and
+`segmentId`. Direction destinations rank components only and never become the
+incident point. There is no MapTiler or legacy TypeScript incident-resolution
+fallback: resolver rejection or outage fails closed and drops the incident.
+MapTiler is used only by the separate `/radio/geocode` utility.
 
 **Request:**
 ```json
@@ -1271,27 +1303,19 @@ accepted by `POST /radio/publish`.
 }
 ```
 
-`candidates` is optional and is only a hint. `points` carries up to 100
-sampled OSM points; `components` carries the same points split into
-disconnected same-name components (up to 60 components, 100 points each).
-Components with no point inside the HCMC boundary are ignored.
+`candidates` is optional and is only a hint; `points` and `components` are
+sampled for compact transport (up to 100 points and 60 components).
+`componentSpanMeters` is accepted from `0` to `500000` meters so valid
+merged-TP.HCM candidates spanning the mainland and Côn Đảo are not rejected.
+Extract API 4xx validation and rate-limit responses are not reported as
+resolver failures in the radio health payload.
 
-The backend now uses the gazetteer flags universally:
-
-- ambiguous or generic without anchors → no coordinate
-- generic requires a road, bridge, tunnel or junction anchor
-- ward/place/neighbourhood anchors do not satisfy ambiguity
-- multiple components are selected only when a strong anchor exists
-- a point more than 5 km from the nearest anchor is rejected
-- non-ambiguous multi-component names may still use MapTiler, snapped within
-  1.2 km; otherwise the location is rejected
-
-**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." }, "provider": "gemini" } }` — the `data.incidents` array can be posted to `POST /radio/publish`; `decision` is for logging and monitoring. When Gemini returns a `checks` entry for a congested or hazardous candidate but omits it from `incidents`, the backend logs `radio_extract_incomplete` and returns the partial Gemini result with `Thiếu địa điểm: ...` in `decision.reason` by default (`RADIO_INCOMPLETE_FALLBACK=off`). Set `RADIO_INCOMPLETE_FALLBACK=cloudflare` to restore the fallback, which returns `provider: "cloudflare"`, `fallbackReason: "incomplete"`, and `fallback: true` on each incident. Provider failures (429/5xx/timeout) still use `fallbackReason: "provider_error"`, with structured `radio_gemini_error` / `radio_extract_error` logs carrying cause, status, body slice and latency. The total extraction deadline (`RADIO_EXTRACT_DEADLINE_MS`, default 25000) stays below the radio client timeout; Gemini uses `RADIO_GEMINI_TIMEOUT_MS` (15000) and Cloudflare `RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Fallback confidence is capped at `RADIO_FALLBACK_CONFIDENCE` (default 0.85) while `providerConfidence` preserves the raw value. Ward or generic labels are rejected during extraction and publishing.
+**Response `200`:** `{ "statusCode": 200, "status": "SUCCESS", "data": { "source": {...}, "transcript": "...", "incidents": [...], "decision": { "isTrafficIncident": true, "reason": "..." }, "provider": "gemini", "resolverEngine": "spatialite" } }` — `data.incidents` can be posted to `POST /radio/publish`; `decision` is for logging and monitoring. Each incident carries the resolved `matchedLabel`, `kind`, `lat`, `lng`, optional `locationPrecision`/`segmentId`, confidence (capped at 0.85 when the quote does not support the label) and optional congestion `severity`. When Gemini returns a `checks` entry for a congested or hazardous candidate but omits it from `incidents`, the backend logs `radio_extract_incomplete` and returns the partial Gemini result with `Thiếu địa điểm: ...` in `decision.reason` by default (`RADIO_INCOMPLETE_FALLBACK=off`). Set `RADIO_INCOMPLETE_FALLBACK=cloudflare` to restore automatic Cloudflare fallback for incomplete results, which returns `provider: "cloudflare"`, `fallbackReason: "incomplete"`, and `fallback: true` on each incident. Provider failures (429/5xx/timeout) use `fallbackReason: "provider_error"` when `RADIO_EXTRACT_FALLBACK=cloudflare`, with structured logs carrying cause, status, body slice, reason and latency. The total extraction deadline (`RADIO_EXTRACT_DEADLINE_MS`, default 25000) stays below the radio client timeout; Gemini uses `RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2) and Cloudflare `RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Fallback confidence is capped at `RADIO_FALLBACK_CONFIDENCE` (default 0.85) while `providerConfidence` preserves the raw value. Ward, generic, direction-only or ungrounded labels are rejected during extraction and publishing. The radio client records `resolver.engine`, `lastSuccessAt` and `lastError` in health for `radiotop` (`geo:`/`res:` badges and the `I` pipeline dialog).
 
 ### `POST /radio/geocode` (radio pipeline only)
 
-Internal MapTiler geocoder for local rules and setup checks. Requires
-`X-Radio-Secret`.
+Separate internal MapTiler geocoder for setup checks and utilities; it is not
+used for incident resolution. Requires `X-Radio-Secret`.
 
 **Request:** `{ "query": "Cầu Đồng Nai", "language": "vi" }`
 
@@ -1304,8 +1328,8 @@ Internal service-to-service endpoint for the PhoWhisper pipeline. Requires
 rate-limited by the public limiter.
 
 The backend validates the four hazard types (`ACCIDENT`, `FLOOD`,
-`OBSTRUCTION`, `CONGESTION`), HCMC bounds (`10.3–11.2` lat, `106.3–107.2`
-lng), confidence, and rejects ward/generic labels (`kind: "ward"`, `Phường…`,
+`OBSTRUCTION`, `CONGESTION`), the merged-HCMC boundary polygon, confidence,
+and rejects ward/generic/direction-only labels (`kind: "ward"`, `Phường…`,
 `vòng xoay`, etc.) as defense in depth alongside the radio-side publish
 filter. `locationPrecision` is optional and recorded in `sourceDetail`.
 It applies deduplication (300 m, same type, 90 minutes) and the configured

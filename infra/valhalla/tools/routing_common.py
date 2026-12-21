@@ -192,7 +192,7 @@ def host_health(url: str, timeout: float = 5) -> dict:
 def container_name(service: str) -> str:
     name = service.strip().lower()
     if name == "caddy":
-        return "roadassist-radio-caddy-1"
+        return "roadassist-pi-gateway-caddy-1"
     return "roadassist-radio-valhalla-1"
 
 
@@ -361,7 +361,7 @@ try:
         "--format",
         "{{.Name}}|{{.MemUsage}}|{{.CPUPerc}}",
         "roadassist-radio-valhalla-1",
-        "roadassist-radio-caddy-1",
+        "roadassist-pi-gateway-caddy-1",
     ])
     for line in result.stdout.splitlines():
         parts = line.split("|", 2)
@@ -375,7 +375,7 @@ except Exception:
 
 names = (
     ("valhalla", "roadassist-radio-valhalla-1"),
-    ("caddy", "roadassist-radio-caddy-1"),
+    ("caddy", "roadassist-pi-gateway-caddy-1"),
 )
 for key, name in names:
     entry = {"name": name}

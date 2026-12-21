@@ -217,6 +217,13 @@ class Publisher:
                 queued += 1
         return queued
 
+    def _extraction_telemetry(self, extraction: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "latencyMs": extraction.get("latencyMs"),
+            "resolverLatencyMs": extraction.get("resolverLatencyMs"),
+            "telemetry": extraction.get("telemetry"),
+        }
+
     def publish(
         self,
         extraction: dict[str, Any],
@@ -252,6 +259,7 @@ class Publisher:
                         "source": source,
                         "transcript": extraction.get("text", ""),
                         "engine": extraction.get("engine", ""),
+                        "extractionTelemetry": self._extraction_telemetry(extraction),
                         "createdAt": datetime.now(timezone.utc).isoformat(),
                     }
                 )
@@ -285,6 +293,7 @@ class Publisher:
                         "source": source,
                         "transcript": extraction.get("text", ""),
                         "engine": extraction.get("engine", ""),
+                        "extractionTelemetry": self._extraction_telemetry(extraction),
                         "createdAt": datetime.now(timezone.utc).isoformat(),
                     }
                 )
@@ -319,6 +328,7 @@ class Publisher:
                     "incidents": incidents,
                     "source": source,
                     "result": result,
+                    "extractionTelemetry": self._extraction_telemetry(extraction),
                     "createdAt": datetime.now(timezone.utc).isoformat(),
                 }
             )
@@ -345,6 +355,7 @@ class Publisher:
                     "source": source,
                     "error": str(error),
                     "queued": queued,
+                    "extractionTelemetry": self._extraction_telemetry(extraction),
                     "createdAt": datetime.now(timezone.utc).isoformat(),
                 }
             )

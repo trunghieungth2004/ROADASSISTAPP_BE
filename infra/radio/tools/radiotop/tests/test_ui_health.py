@@ -4,6 +4,7 @@ from radiotop.app import (
     HeaderBar,
     HotspotScreen,
     ProviderBar,
+    ProviderScreen,
     RadiotopApp,
 )
 
@@ -114,6 +115,74 @@ class HealthUiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("online", coral)
             self.assertNotIn("missed", coral)
             self.assertNotIn("healthy", coral)
+
+    async def test_provider_latency_and_error_telemetry(self):
+        health = {
+            "providers": {
+                "gemini": {
+                    "calls": 10,
+                    "success": 9,
+                    "failures": 1,
+                    "latencyMsP50": 110.0,
+                    "latencyMsP95": 240.0,
+                    "lastLatencyMs": 200.0,
+                    "timeouts": 1,
+                    "rateLimited": 2,
+                    "httpErrors": 3,
+                    "networkErrors": 4,
+                    "errorsByType": {"timeout": 1},
+                    "lastSuccessAt": "2026-12-21T00:00:00+00:00",
+                    "lastError": "timeout",
+                },
+                "cloudflare": {
+                    "calls": 2,
+                    "success": 2,
+                    "failures": 0,
+                    "latencyMsP50": 50.0,
+                    "latencyMsP95": 80.0,
+                    "lastLatencyMs": 60.0,
+                },
+            },
+            "extractor": {
+                "engine": "gemini",
+                "fallback": {
+                    "total": 1,
+                    "byReason": {"provider_error": 1},
+                    "lastReason": "provider_error",
+                    "lastAt": "2026-12-21T00:01:00+00:00",
+                },
+            },
+            "today": {
+                "localDate": "2026-12-21",
+                "incidents": 4,
+                "fallback": 1,
+                "fallbackRate": 0.25,
+                "fallbackReasons": {"provider_error": 1},
+                "extractionLatencyMsP50": 100.0,
+                "extractionLatencyMsP95": 300.0,
+                "resolverLatencyMsP50": 10.0,
+                "resolverLatencyMsP95": 30.0,
+            },
+        }
+        bar = ProviderBar()
+        bar.update_health(health)
+        rendered = str(bar.render())
+        self.assertIn("p95", rendered)
+        self.assertIn("240.0ms", rendered)
+        self.assertIn("80.0ms", rendered)
+        self.assertIn("1/0", rendered)
+        body = ProviderScreen(health)._body()
+        self.assertIn("p50 110.0ms", body)
+        self.assertIn("p95 240.0ms", body)
+        self.assertIn("last 200.0ms", body)
+        self.assertIn("timeout 1", body)
+        self.assertIn("rate 2", body)
+        self.assertIn("http 3", body)
+        self.assertIn("network 4", body)
+        self.assertIn("{'timeout': 1}", body)
+        self.assertIn("last reason provider_error", body)
+        self.assertIn("extraction  p50 100.0ms  p95 300.0ms", body)
+        self.assertIn("resolver    p50 10.0ms  p95 30.0ms", body)
 
     async def test_pi_resources_show_fan_speed_and_mode(self):
         from tui_common import pi_resources_text

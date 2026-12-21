@@ -266,7 +266,15 @@ routetop/pi-tui.sh   18002 -> Valhalla 8002
                      18091 -> radio 8090
                      18093 -> fan 8095
 fantop/pi-tui.sh     18094 -> fan 8095
+mastertop/pi-tui.sh  18095 -> radio 8090, 18096 -> Valhalla 8002, 18097 -> fan 8095
 ```
+
+`infra/mastertop/pi-tui.sh` runs the combined Radio/Routing/Fan/Watch-tiles
+dashboard over one SSH tunnel with shared `--tz-offset`, `--ssh-host`/`--ssh-key`,
+and `--fan-url` options. Each tab focuses its primary table so `Enter` opens
+details or the fan curve-point editor; Watch tiles includes a Pi resources
+card with the same fan telemetry, and tabs show only compact numeric prefixes
+plus status badges. See `infra/mastertop/README.md`.
 
 Override with `RADIO_FAN_TUI_PORT`, `ROUTING_FAN_TUI_PORT` or
 `FAN_TUI_PORT`. The TUI `--fan-url` flags override the endpoints directly.

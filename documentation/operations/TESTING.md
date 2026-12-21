@@ -33,19 +33,48 @@ cd ../../../fan
 python3 -m venv fantop/.venv
 fantop/.venv/bin/pip install -q -r fantop/requirements.txt
 fantop/.venv/bin/python -m unittest discover -s tests -v
+python3 -m unittest discover -s ../watch-tiles/tests -v
+cd ../watch-tiles/tools/watchtop && ./run --help >/dev/null
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-Pytest covers 256 radio tests for queue UTC/expiry/batching, worker publish
+Pytest covers 274 radio tests for queue UTC/expiry/batching, worker publish
 filtering and music skip fail-open, music-gate `/score` cache/watchdog/freshness,
 gate regression fixtures, cluster diameter cap, incremental projection
 equivalence and cursor queries, capture fallback/url refresh,
-backup/restore sanitization, and health monitor thresholds; the radiotop suite
-adds 19 client/UI tests. The standalone fan suite adds 25 tests for curve
+backup/restore sanitization, health monitor thresholds, merged-HCMC candidate
+span clamping, and non-resolver error attribution; the radiotop suite
+adds 28 client/UI tests including focus, Enter detail/dialogs, and empty
+states. The standalone fan suite adds 27 tests for curve
 steps, fixed/override modes, API validation, sysfs PWM, tach
-startup/recovery, fail-safe status, official Pi fan telemetry and fantop UI.
-The routing tools suite adds 11 tests for tile sync/rollback, health
-audit/coverage/retention, bearer scoping and remote telemetry; routetop adds
-14 formatting/UI tests.
+startup/recovery, fail-safe status, official Pi fan telemetry and fantop
+focus/curve editing UI. The routing tools suite adds 11 tests for tile
+sync/rollback, health audit/coverage/retention, bearer scoping and remote
+telemetry; routetop adds 15 formatting/UI tests including route detail and
+logs focus.
+
+### Watch map tile sync tests
+
+Master TUI: `cd infra/mastertop && ./run --help && .venv/bin/python -m unittest discover -s tests -v` covers grouped/shared CLI options (`--tz-offset`, `--ssh-host`/`--ssh-key`, `--fan-url`, `--watch-root`, `--watch-refresh`), rejection of removed duplicate flags, tab switching/cycling, plain numeric tab prefixes, focus defaults and preservation, Enter incident/route/fan/preview opening, dialog focus restore, modal guards, symbol badges only (no telemetry detail), responsive widths, lazy active-pane lifecycle, empty states, and aggregate `--once` output; the four standalone TUI suites still run through their original wrappers.
+
+`infra/watch-tiles/tools/watchtop/tests/test_watchtop.py` covers status
+badges, tile counts, stale/error states, token-file reading, enriched latest
+pull/manifest/bundle/check metadata, host/Pi resources fields, shared fan
+attachment for master Watch resources, real verify pass/fail, local tile
+reads, batched SSH tile reads, viewport geometry, half-block viewport
+rendering, async status/sync/verify/logs, and full-viewport preview
+pan/zoom/theme/missing tiles. UI tests require Textual, Rich, and Pillow and
+are skipped by a bare system Python that lacks them; the `./run --help` step
+above creates the `.venv` used for the full suite.
+
+`infra/watch-tiles/tests/test_watch_tiles_sync.py` covers manifest install,
+current symlink swap, unchanged-version no-op, checksum failure preserving the
+previous version, unsafe bundle path rejection, tile-count validation, and
+keeping two versions. Run with:
+
+```bash
+python3 -m unittest discover -s infra/watch-tiles/tests -v
+```
 
 ## Structure
 
@@ -166,6 +195,7 @@ Each file mocks its own repositories with `jest.mock()` and asserts service-laye
 | `service/routing/widthGate.test.ts` | Narrow segment → 409 after 2 attempts, width polygons in the detour request, compatible/unknown/far pass, skipped without width, hazard wins over width. |
 | `service/closureService.test.ts` | Empty geometry short-circuit, confirmed-flood hit + 200 m default, obstruction/accident hits + 100 m type defaults, locked-status blocking, per-flag radius override, non-blocking filter (suggested/expired/rejected/far), distance sorting. |
 | `utils/valhalla.test.ts` | `postRoutes` defaults to `motor_scooter` and sends `auto` when requested (`400` beyond `VALHALLA_AUTO_MAX_DISTANCE`), sends `alternates: 2` for 3-option stop-less requests and omits it for multi-point requests, skips alternates without a usable shape, drops alternates with geometry identical to the primary, `costingForVehicle`/`isCarVehicle` mapping, `dedupeRoutes` keeps first/preserves order/tolerates unparseable geometry, `postRoute`/`decodePolyline6`/`circleToRing` behavior. |
+| `utils/watchTiles.test.ts` | Explicit `WATCH_TILES_URL` + `WATCH_TILES_AUTH_TOKEN` required, no routing-credential fallback, theme/coordinate validation, bearer header on tile requests, 404→null, upstream 502, abort mapping, manifest parsing/validation. |
 | `service/providerService.test.ts` | Unknown user 404, shop create (no license needed, `PENDING` review) + one-per-kind 409, tow create (plate shape, duplicate plate 409, `ref.create` race guard), DENIED re-apply allowed (both kinds), operator-only update + stranger 403, location move (lat+lng together), near hides non-active/suspended, review approve/deny + lost-race no-op + non-admin 403, report dedupe 409 + non-active 400, suspend/restore + live-row clear, live-location ping (on-duty only). |
 | `service/taskQueueService.test.ts` | Idle when disabled / non-blocking type / missing config (no client constructed), dedup task name + OIDC body when enabled, `ALREADY_EXISTS` → enqueued, other errors fail open, dispatch queue targeting + body. |
 | `service/ratingService.test.ts` | Target/score validation, unknown ticket 404, unresolved-ticket 400, rider→assigned SHOP + ticket `helperRating`, rider→destination shop, operator→rider + ticket `riderRating`, stranger 403, resubmit updates instead of duplicating, by-ticket read (rider/operator pass, stranger 403). |

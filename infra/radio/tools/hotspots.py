@@ -144,7 +144,12 @@ def ensure_projection(runtime_dir: str, force: bool = False) -> str:
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
     from app.config import load_settings
-    from app.geocode import HCMC_BOUNDS, Gazetteer, normalise
+    from app.geocode import (
+        HCMC_BOUNDS,
+        load_gazetteer,
+        normalise,
+        resolve_gazetteer_path,
+    )
     from app.incidents import IncidentStore, load_overrides
     from app.projection import IncidentProjection
 
@@ -153,18 +158,21 @@ def ensure_projection(runtime_dir: str, force: bool = False) -> str:
         data_dir=runtime_dir,
         transcript_dir=os.path.join(runtime_dir, "transcripts"),
     )
-    if not os.path.exists(settings.gazetteer_path):
-        local = os.path.join(ROOT, "data", "hcmc_gazetteer.json")
-        if os.path.exists(local):
-            settings = replace(settings, gazetteer_path=local)
+    resolved_gazetteer = resolve_gazetteer_path(settings.gazetteer_path)
+    if resolved_gazetteer != settings.gazetteer_path:
+        settings = replace(settings, gazetteer_path=resolved_gazetteer)
     ward_names = set()
     if os.path.exists(settings.gazetteer_path):
-        gazetteer = Gazetteer(settings.gazetteer_path, HCMC_BOUNDS)
-        ward_names = {
-            normalise(entry.name)
-            for entry in gazetteer.entries
-            if entry.kind == "ward"
-        }
+        gazetteer = load_gazetteer(settings.gazetteer_path, HCMC_BOUNDS)
+        ward_names = (
+            gazetteer.ward_names()
+            if hasattr(gazetteer, "ward_names")
+            else {
+                normalise(entry.name)
+                for entry in gazetteer.entries
+                if entry.kind == "ward"
+            }
+        )
     overrides = load_overrides(
         os.path.join(runtime_dir, "location-overrides.json"),
     )

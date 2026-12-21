@@ -1,7 +1,7 @@
 # Routing deployment
 
 Routing uses the self-hosted Valhalla image in `infra/valhalla/`. Production
-routing runs on the Pi behind Tailscale Funnel and Caddy. The Cloud Run engine
+routing runs on the Pi behind Tailscale Funnel and the Pi gateway Caddy. The Cloud Run engine
 is no longer the serving path; the Cloud Run job still builds tiles weekly for
 the Pi to pull.
 
@@ -18,15 +18,17 @@ the Pi to pull.
 ```text
 Tailscale Funnel
   https://routing-pi.tail6d9e76.ts.net
-    -> Caddy 127.0.0.1:8080 (bearer token)
+    -> Pi gateway Caddy 127.0.0.1:8080 (ROUTING_AUTH_TOKEN)
     -> Valhalla 127.0.0.1:8002
 ```
 
-The Pi runs the `routing` Compose profile:
+Valhalla still runs from the radio Compose `routing` profile; Caddy is owned by
+`infra/pi-gateway/`:
 
 ```bash
 cd /home/archlinux/roadassist-radio
-docker compose --profile routing up -d valhalla caddy
+docker compose --profile routing up -d valhalla
+bash /home/archlinux/roadassist-pi-gateway/setup.sh deploy
 ```
 
 Tile data is pulled from the public current bucket:
@@ -48,21 +50,31 @@ sudo tools/install_monitoring.sh --root "$PWD" --user archlinux
 
 Admins can also queue an immediate Pi sync through
 `POST /admin/engines/routing/sync` (`VALHALLA_SYNC` agent command) after a
-tile build. Caddy writes JSON access logs to stdout, enforces a 2 MB request
-body limit and strips the upstream wildcard CORS header; Valhalla and Caddy
-both expose Docker healthchecks.
+tile build. The Pi gateway Caddy writes JSON access logs to stdout, enforces
+a 2 MB request body limit, and strips the upstream wildcard CORS header;
+Valhalla and gateway Caddy both expose Docker healthchecks.
 
-The API token is stored in the git-crypt protected
+The routing API token is stored in the git-crypt protected
 `functions/config/valhallaRouting.json` and synced into `functions/.env` as
-`VALHALLA_AUTH_TOKEN`. The Pi copy is
-`infra/radio/.valhalla.env` (`600`), read by the Caddy Compose service.
-The Caddyfile requires `Authorization: Bearer <token>` and returns `401`
-otherwise. After changing the token, recreate Caddy so it reads the new
-environment:
+`VALHALLA_AUTH_TOKEN`. On the Pi, the gateway reads
+`ROUTING_AUTH_TOKEN` from `/home/archlinux/roadassist-pi-gateway/.env` (`600`);
+set it to the same value. The gateway Caddy requires
+`Authorization: Bearer <routing token>` for Valhalla paths and
+`Authorization: Bearer <watch token>` for `/watch-tiles/*`, returning `401`
+otherwise. After changing tokens, recreate the gateway Caddy:
 
 ```bash
-docker compose --profile routing up -d --force-recreate caddy
+cd /home/archlinux/roadassist-pi-gateway
+docker compose up -d --force-recreate caddy
 ```
+
+Watch tiles are mounted read-only from
+`../roadassist-watch-tiles/runtime/watch-tiles:/srv/watch-tiles:ro` by the
+gateway, using a separate `WATCH_TILES_AUTH_TOKEN`. `/route` still proxies to
+Valhalla unchanged; no second Funnel path, port, or hostname is created.
+Tile build, Pi sync, auth, and cleanup live in
+[WATCH_TILES.md](../maps/WATCH_TILES.md); radio `setup.sh` and
+`infra/radio/docker-compose.yml` do not manage Caddy or watch tiles.
 
 ## Legacy Cloud Run setup
 
@@ -107,10 +119,10 @@ cd infra/valhalla/tools/routetop
 ```
 
 `routetop` tunnels to the Pi and shows engine status and tiles age, Pi
-hardware, Valhalla/Caddy container and tile-sync telemetry, 24-hour probe
-availability, the 30 most recent live routes (newest first; enter opens the
-route detail with steps and stop coordinates), smoke latency and Valhalla or
-Caddy logs. The setup script also runs a Valhalla route smoke test with a
+hardware, Valhalla and Pi gateway Caddy container telemetry, tile-sync
+telemetry, 24-hour probe availability, the 30 most recent live routes (newest
+first; enter opens the route detail with steps and stop coordinates), smoke
+latency and Valhalla or Pi gateway Caddy logs. The setup script also runs a Valhalla route smoke test with a
 hazard exclusion polygon.
 
 ## Teardown

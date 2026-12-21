@@ -34,6 +34,7 @@ space                enable or disable source
 p                    pause or resume publishing
 R                    restart source capture
 P                    provider status and today totals
+I                    pipeline, gazetteer and resolver status
 H                    hotspot report
 i                    focus confirmed incidents
 e / l                focus event log
@@ -48,9 +49,24 @@ r                    refresh now
 q                    quit
 ```
 
-The provider strip shows Gemini/Cloudflare/Rules status and today's incident
-counts by type. Press `P` for the full provider detail, including calls,
-successes, failures, last success and last error.
+The header shows `geo:SPATIALITE` and `res:SPATIALITE` when the SpatiaLite
+gazetteer and Python resolver are active. A JSON path is flagged
+`LEGACY-CONFIG` and pipeline errors or resolver failures show `ERROR` in red;
+a missing database fails closed at startup. An unreachable health endpoint
+shows an error in the header.
+Press `I` for the pipeline dialog with path, schema/SpatiaLite versions, build
+and admin metadata, entry/road/component/intersection/POI/anchor/alias counts,
+resolver status and latency percentiles; `--once` prints the same fields as
+JSON. The provider strip shows Gemini/Cloudflare/Rules status, p95 latency,
+error counts and today's incident/fallback totals. Press `P` for full provider
+detail including p50/p95/last latency, timeout/rate-limit/HTTP/network error
+counts, error types, fallback history and today's extraction/resolver latency.
+Incident detail includes resolver match provenance (`matchMethod`,
+`matchScore`, `matchMargin`, `collisionCount`), extraction/resolver latency,
+structural IDs/precision and backfill status/method/quarantine reason. The
+incidents header audit strip shows override failures, quarantined records,
+cross-scope outliers, missing entity metadata, outside-boundary records and
+scope conflicts from the current audit report.
 
 The dashboard reads `/health` (with ETag revalidation), `/events`,
 `/incidents`, `/audit`, `/analytics/hotspots`, `/sources` and the optional fan

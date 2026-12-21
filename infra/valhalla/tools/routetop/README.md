@@ -12,7 +12,7 @@ cd infra/valhalla/tools/routetop
 
 The wrapper tunnels Valhalla on `18002` and the radio health endpoint on
 `18091`, then runs the local TUI. The radio `/health` endpoint supplies the Pi
-hardware panel; the SSH connection supplies Valhalla/Caddy container stats,
+hardware panel; the SSH connection supplies Valhalla/Pi gateway Caddy container stats,
 tile sync state, health-probe history and logs.
 
 Direct mode, when running on the Pi:
@@ -60,7 +60,7 @@ Tabs:
 
 ```text
 Routes   recent live POST /routes requests, newest first; enter opens detail
-Logs     Valhalla or Caddy logs from the Pi, auto-refreshed while active
+Logs     Valhalla or Pi gateway Caddy logs from the Pi, auto-refreshed while active
 ```
 
 The Routes tab reads `/internal/routing/routes` with
@@ -72,7 +72,7 @@ row.
 The Pi Resources card shows hardware only plus both fans: custom 12V fan
 duty/RPM/mode and the official Pi fan PWM/RPM read-only; radio process RSS is
 not included. The second card shows Valhalla and
-Caddy container status, memory/CPU/restart counts, tile version and sync age,
+Pi gateway Caddy container status, memory/CPU/restart counts, tile version and sync age,
 manifest presence and 24-hour health-probe availability and smoke latency.
 Custom fan data comes from `--fan-url` (tunneled through `18093` by
 `pi-tui.sh`) and falls back independently if unavailable; official Pi fan data

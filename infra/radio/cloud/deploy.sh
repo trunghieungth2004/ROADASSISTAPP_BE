@@ -221,10 +221,15 @@ make_bundle() {
   cp "$ROOT/docker-compose.yml" "$TMP_DIR/docker-compose.yml"
   cp "$ROOT/.env" "$TMP_DIR/.env"
   cp -R "$ROOT/config" "$TMP_DIR/config"
-  mkdir -p "$TMP_DIR/tools" "$TMP_DIR/deploy" "$TMP_DIR/models" "$TMP_DIR/scripts" "$TMP_DIR/data"
-  cp "$ROOT/scripts/validate_gazetteer.py" "$TMP_DIR/scripts/"
+  mkdir -p "$TMP_DIR/tools" "$TMP_DIR/deploy" "$TMP_DIR/models" "$TMP_DIR/scripts" "$TMP_DIR/data" "$TMP_DIR/app"
+  cp "$ROOT/scripts/validate_spatialite.py" "$TMP_DIR/scripts/"
+  cp "$ROOT/app/__init__.py" "$TMP_DIR/app/"
+  cp "$ROOT/app/geocode.py" "$TMP_DIR/app/"
+  cp "$ROOT/app/geodb.py" "$TMP_DIR/app/"
+  cp "$ROOT/app/resolver.py" "$TMP_DIR/app/"
+  cp "$ROOT/app/validation.py" "$TMP_DIR/app/"
   cp "$ROOT/data/hcmc_boundary.json" "$TMP_DIR/data/"
-  cp "$ROOT/data/hcmc_gazetteer.json" "$TMP_DIR/data/"
+  cp "$ROOT/data/hcmc_admin_areas.json" "$TMP_DIR/data/"
   cp -R "$ROOT/models/zipformer-vi-70k-int8" "$TMP_DIR/models/"
   cp "$ROOT/tools/healthcheck.py" "$TMP_DIR/tools/"
   cp "$ROOT/tools/coverage.py" "$TMP_DIR/tools/"
@@ -250,9 +255,9 @@ values = {
     "ASR_BACKEND": os.environ["CLOUD_ASR_BACKEND"],
     "ASR_MODEL": os.environ["CLOUD_ASR_MODEL"],
     "RADIO_GAZETTEER_PATH": (
-        "/data/gazetteer/current/hcmc_gazetteer.json"
+        "/data/gazetteer/current/hcmc_gazetteer.sqlite"
         if os.environ["RADIO_GAZETTEER_SYNC"] == "on"
-        else "/app/data/hcmc_gazetteer.json"
+        else "/app/data/hcmc_gazetteer.sqlite"
     ),
     "RADIO_GAZETTEER_MANIFEST_URL": os.environ["RADIO_GAZETTEER_MANIFEST_URL"],
 }
@@ -267,7 +272,7 @@ for key, value in values.items():
 path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
   tar -C "$TMP_DIR" -czf "$BUNDLE" \
-    docker-compose.yml .env config tools deploy node-agent models scripts data
+    docker-compose.yml .env config tools deploy node-agent models scripts data app
 }
 
 remote_user() {

@@ -86,6 +86,8 @@ class PublishQueue:
             source_id,
             segment,
             str(incident.get("type") or ""),
+            str(incident.get("componentId") or "") or
+            str(incident.get("entityId") or "") or
             str(incident.get("matchedLabel") or ""),
             f"{float(incident.get('lat') or 0):.5f}",
             f"{float(incident.get('lng') or 0):.5f}",

@@ -195,6 +195,68 @@ Copy `tools/asr_bench.py` into `/tmp/opencode` first, or mount this directory
 and run `python /work/tools/asr_bench.py`. The Pi measurement is recorded in
 the table above; the Pi benchmark container is not kept in production.
 
+## Hotword contextual biasing (Zipformer-30M)
+
+The selected Zipformer-30M model also supports sherpa-onnx contextual biasing
+through `modified_beam_search`; no model change is required. The existing model
+directory has `bpe.model` but not `bpe.vocab`, and `tokens.txt` uses uppercase
+BPE pieces, so hotword phrases must be uppercase and punctuation-cleaned.
+
+Export the vocabulary once with `sentencepiece`:
+
+```bash
+cd infra/radio
+python tools/export_bpe_vocab.py   --bpe-model models/zipformer-vi-30m-int8/bpe.model   --output models/zipformer-vi-30m-int8/bpe.vocab
+```
+
+Generate a focused hotword list from the active gazetteer (no hand-maintained
+name list):
+
+```bash
+python tools/build_hotwords.py   --db runtime/gazetteer/current/hcmc_gazetteer.sqlite   --output runtime/gazetteer/hotwords.txt   --limit 1200 --min-length 6 --max-df 20
+```
+
+`gazetteer_sync.py` refreshes `runtime/gazetteer/hotwords.txt` after a version
+swap. The builder keeps traffic-relevant, non-generic canonical names, favors
+bridges/tunnels/junctions/manual names and filters names that are not encodable
+with the model BPE vocabulary when validated offline. Punctuation is replaced
+by spaces and phrases are uppercased.
+
+Runtime controls are opt-in:
+
+```env
+ASR_SHERPA_DECODING=greedy_search
+ASR_SHERPA_HOTWORDS_FILE=
+ASR_SHERPA_HOTWORDS_SCORE=1.5
+ASR_SHERPA_MODELING_UNIT=bpe
+ASR_SHERPA_BPE_VOCAB=
+ASR_SHERPA_MAX_ACTIVE_PATHS=4
+```
+
+Setting `ASR_SHERPA_HOTWORDS_FILE=/data/gazetteer/hotwords.txt` switches the
+recognizer to `modified_beam_search` automatically; `ASR_SHERPA_BPE_VOCAB`
+defaults to `bpe.vocab` beside the model. The default remains
+`greedy_search` because the hotword accuracy gate has not been shown to justify
+the latency cost yet.
+
+Pi 5 measurement on 8 failed 60-second radio segments (479.69 seconds of audio,
+3 decoder threads):
+
+| Configuration | Wall seconds | RTF | Notes |
+|---|---:|---:|---|
+| `greedy_search` | 21.94 | 21.86× | default |
+| `modified_beam_search` + 1,200 hotwords | 27.73 | 17.30× | about 26% slower |
+
+The hotword list loaded cleanly after uppercase/punctuation cleanup; before
+cleanup the encoder rejected many lines containing `<unk>` pieces. Transcript
+differences were mixed road-name swaps/fixes (for example An Sương/An Xương)
+without a clear net location-recall gain on this small slice. The benchmark
+runner now accepts `--hotwords-file`, `--hotwords-score`, `--modeling-unit`,
+`--bpe-vocab` and `--max-active-paths`; use the full failed-audio export and
+public ASR manifests for the final A/B gate before enabling the options in
+production. Keep hotwords opt-in until location recall improves without a
+general WER/CER or Pi latency/RSS regression.
+
 ## Chunked sherpa decoding and memory
 
 `sherpa-onnx` keeps ONNX Runtime CPU arena allocations for the full input

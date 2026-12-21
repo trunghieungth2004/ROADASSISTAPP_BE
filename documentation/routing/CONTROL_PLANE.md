@@ -6,7 +6,7 @@ the node agent.
 
 ### Current scope
 
-- Routing: Valhalla on the Pi behind Tailscale Funnel and Caddy.
+- Routing: Valhalla on the Pi behind Tailscale Funnel and the Pi gateway Caddy.
 - Radio: Docker Compose on the Pi (production) or an on-demand offline lab.
 - The Pi node agent manages radio and routing commands.
 

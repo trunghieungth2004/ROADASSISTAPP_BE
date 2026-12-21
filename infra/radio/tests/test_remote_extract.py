@@ -16,6 +16,7 @@ class FakeResponse:
     def __init__(self, payload, status_code=200):
         self.payload = payload
         self.status_code = status_code
+        self.text = json.dumps(payload)
 
     def json(self):
         return self.payload
@@ -43,6 +44,26 @@ class PointGazetteer:
 
     def match(self, text: str, limit: int = 8):
         return [GazetteerMatch(self.entry, "truong chinh", 20.0)]
+
+
+class SpanGazetteer:
+    def __init__(self, span):
+        self.entry = GazetteerEntry(
+            name="Võ Thị Sáu",
+            aliases=("vo thi sau",),
+            lat=10.78,
+            lng=106.69,
+            kind="road",
+            points=((10.77, 106.69), (10.79, 106.69)),
+            ambiguous=True,
+            generic=False,
+            in_hcmc=True,
+            manual=False,
+            span_meters=span,
+        )
+
+    def match(self, text: str, limit: int = 8):
+        return [GazetteerMatch(self.entry, "vo thi sau", 20.0)]
 
 
 class RemoteExtractorTests(unittest.TestCase):
@@ -259,6 +280,102 @@ class RemoteExtractorTests(unittest.TestCase):
 
 
     @patch("app.remote_extract.httpx.post")
+    def test_merged_hcmc_span_is_preserved_and_clamped(self, post):
+        post.return_value = FakeResponse(
+            {
+                "data": {
+                    "source": {},
+                    "transcript": "Kẹt xe trên đường Võ Thị Sáu",
+                    "incidents": [],
+                    "decision": {
+                        "isTrafficIncident": False,
+                        "reason": "test",
+                    },
+                }
+            }
+        )
+        extractor = RemoteExtractor(self.settings, SpanGazetteer(222521.17))
+        extractor.extract("Kẹt xe trên đường Võ Thị Sáu")
+        candidate = post.call_args.kwargs["json"]["candidates"][0]
+        self.assertEqual(candidate["componentSpanMeters"], 222521.2)
+        extractor = RemoteExtractor(self.settings, SpanGazetteer(900000.0))
+        extractor.extract("Kẹt xe trên đường Võ Thị Sáu", force=True)
+        candidate = post.call_args.kwargs["json"]["candidates"][0]
+        self.assertEqual(candidate["componentSpanMeters"], 500000.0)
+
+    @patch("app.remote_extract.httpx.post")
+    def test_provider_and_resolver_latency_telemetry_is_persisted(self, post):
+        post.return_value = FakeResponse(
+            {
+                "data": {
+                    "source": {},
+                    "transcript": "Va chạm ở Trường Chinh",
+                    "incidents": [],
+                    "decision": {
+                        "isTrafficIncident": False,
+                        "reason": "test",
+                    },
+                    "resolverEngine": "spatialite",
+                    "resolverLatencyMs": 12.5,
+                    "telemetry": {
+                        "resolver": {
+                            "calls": 1,
+                            "totalLatencyMs": 12.5,
+                            "rejections": 0,
+                            "rejectionReasons": {},
+                        },
+                    },
+                }
+            }
+        )
+        extractor = RemoteExtractor(self.settings, PointGazetteer())
+        result = extractor.extract(
+            "Va chạm ở Trường Chinh",
+            source={"segment": "one.mp3"},
+        )
+        self.assertIsInstance(result["latencyMs"], float)
+        self.assertEqual(result["resolverLatencyMs"], 12.5)
+        health = extractor.health()
+        self.assertIsNotNone(health["providers"]["gemini"]["latencyMsP50"])
+        self.assertEqual(health["resolver"]["lastLatencyMs"], 12.5)
+        self.assertEqual(health["resolver"]["latencyMsP50"], 12.5)
+        directory = os.path.join(self.settings.transcript_dir, "voh3")
+        name = sorted(os.listdir(directory))[-1]
+        with open(os.path.join(directory, name), encoding="utf-8") as handle:
+            record = json.loads(handle.readline())
+        self.assertIsNotNone(record["gemini"]["latencyMs"])
+        self.assertEqual(record["gemini"]["resolverLatencyMs"], 12.5)
+        self.assertIn("telemetry", record["gemini"])
+
+    @patch("app.remote_extract.httpx.post")
+    def test_timeout_failure_category_is_recorded(self, post):
+        post.side_effect = httpx.ReadTimeout("read operation timed out")
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        extractor.extract("Va chạm ở Trường Chinh")
+        health = extractor.health()
+        self.assertEqual(health["providers"]["gemini"]["timeouts"], 1)
+        self.assertEqual(
+            health["providers"]["gemini"]["errorsByType"]["timeout"],
+            1,
+        )
+
+    @patch("app.remote_extract.httpx.post")
+    def test_validation_error_does_not_blame_resolver(self, post):
+        post.return_value = FakeResponse(
+            {
+                "statusCode": 400,
+                "status": "ERROR",
+                "message": "Validation failed",
+            },
+            status_code=400,
+        )
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        with self.assertRaises(RuntimeError):
+            extractor.extract("Va chạm ở Trường Chinh")
+        health = extractor.health()["resolver"]
+        self.assertIsNone(health["lastError"])
+
+    @patch("app.remote_extract.httpx.post")
     def test_timeout_is_not_retried_by_default(self, post):
         post.side_effect = httpx.ReadTimeout("read operation timed out")
         extractor = RemoteExtractor(self.settings, EmptyGazetteer())
@@ -293,6 +410,34 @@ class RemoteExtractorTests(unittest.TestCase):
             health["fallback"]["byReason"],
             {"provider_error": 1},
         )
+
+    @patch("app.remote_extract.httpx.post")
+    def test_resolver_health_tracks_success_and_error(self, post):
+        post.return_value = FakeResponse(
+            {
+                "data": {
+                    "source": {},
+                    "transcript": "Va chạm ở Trường Chinh",
+                    "incidents": [],
+                    "decision": {
+                        "isTrafficIncident": False,
+                        "reason": "test",
+                    },
+                    "resolverEngine": "spatialite",
+                }
+            }
+        )
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        extractor.extract("Va chạm ở Trường Chinh")
+        health = extractor.health()["resolver"]
+        self.assertEqual(health["engine"], "spatialite")
+        self.assertIsNotNone(health["lastSuccessAt"])
+        self.assertIsNone(health["lastError"])
+        post.return_value = FakeResponse({}, status_code=503)
+        with self.assertRaises(RuntimeError):
+            extractor.extract("Ngập nặng ở Cầu Sài Gòn")
+        health = extractor.health()["resolver"]
+        self.assertEqual(health["lastError"], "HTTP 503")
 
     @patch("app.remote_extract.httpx.post")
     def test_connect_error_retries_only_when_configured(self, post):

@@ -27,11 +27,11 @@ for parent in Path(__file__).resolve().parents:
         break
 
 from tui_common import (
-    APP_THEME,
-    BASE_CSS,
     ConfirmScreen,
     DialogScreen,
     HelpScreen,
+    ServicePane,
+    SinglePaneApp,
     age_seconds,
     coral_resources_text,
     duration_text,
@@ -67,6 +67,33 @@ def is_fallback(record: dict) -> bool:
     return str(record.get("engine") or "") == "cloudflare"
 
 
+def gazetteer_status(health: dict) -> tuple[str, str]:
+    gazetteer = health.get("gazetteer") or {}
+    pipeline = str(gazetteer.get("pipeline") or "").strip().lower()
+    fmt = str(gazetteer.get("format") or "").strip().lower()
+    path = str(gazetteer.get("path") or "").strip().lower()
+    if fmt == "json" or path.endswith(".json"):
+        return "LEGACY-CONFIG", "bold red"
+    if pipeline == "spatialite" or fmt == "spatialite":
+        return "SPATIALITE", "bold green"
+    if gazetteer.get("error"):
+        return "ERROR", "bold red"
+    return "UNKNOWN", "bold yellow"
+
+
+def resolver_status(health: dict) -> tuple[str, str]:
+    extractor = health.get("extractor") or {}
+    resolver = extractor.get("resolver") or health.get("resolver") or {}
+    if not isinstance(resolver, dict) or not resolver:
+        return "UNKNOWN", "dim"
+    if resolver.get("lastError"):
+        return "ERROR", "bold red"
+    engine = str(resolver.get("engine") or "").strip().lower()
+    if engine == "spatialite":
+        return "SPATIALITE", "bold green"
+    return "UNKNOWN", "bold yellow"
+
+
 def engine_label(record: dict) -> str:
     engine = str(record.get("engine") or "")
     if engine == "cloudflare":
@@ -74,6 +101,73 @@ def engine_label(record: dict) -> str:
     if engine == "gemini":
         return "G"
     return engine or "-"
+
+
+def latency_text(value) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "-"
+    return f"{float(value):.1f}ms"
+
+
+def audit_strip(report: dict) -> tuple[str, bool]:
+    summary = report.get("summary") or {}
+    ledger = report.get("ledger") or {}
+    geo = report.get("geo") or {}
+    override = ledger.get("overrideAlignment") or {}
+
+    def metric(primary, fallback):
+        value = primary if primary is not None else fallback
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return int(value)
+
+    def number(value) -> str:
+        return str(value) if value is not None else "-"
+
+    override_failed = metric(
+        override.get("failed"),
+        summary.get("overrideFailed"),
+    )
+    quarantined = metric(
+        ledger.get("quarantinedCount"),
+        summary.get("ledgerQuarantined"),
+    )
+    outliers = metric(
+        ledger.get("crossScopeOutlierCount"),
+        summary.get("ledgerCrossScopeOutliers"),
+    )
+    missing = metric(
+        ledger.get("missingEntityMetadataCount"),
+        summary.get("ledgerMissingEntityMetadata"),
+    )
+    outside = metric(
+        geo.get("outsideBoundaryCount"),
+        summary.get("geoOutsideBoundary"),
+    )
+    conflicts = metric(
+        geo.get("scopeConflictCount"),
+        summary.get("geoScopeConflicts"),
+    )
+    legacy_errors = metric(report.get("errors"), None)
+    values = [
+        override_failed,
+        quarantined,
+        outliers,
+        missing,
+        outside,
+        conflicts,
+        legacy_errors,
+    ]
+    bad = any(value is not None and value > 0 for value in values)
+    text = (
+        f"override fail {number(override_failed)}  "
+        f"quarantined {number(quarantined)}  "
+        f"outliers {number(outliers)}  "
+        f"missing {number(missing)}  "
+        f"outside {number(outside)}  "
+        f"scope {number(conflicts)}"
+    )
+    return text, bad
 
 
 class HeaderBar(Static):
@@ -142,6 +236,10 @@ class HeaderBar(Static):
             (str(gate.get("mode", "?")), "bold"),
             ("  publish:", "dim"),
             (mode, style),
+            ("  geo:", "dim"),
+            (gazetteer_status(health)[0], gazetteer_status(health)[1]),
+            ("  res:", "dim"),
+            (resolver_status(health)[0], resolver_status(health)[1]),
             ("  worker:", "dim"),
             ("on" if health.get("worker_running") else "off", "bold"),
             ("  queue:", "dim"),
@@ -305,6 +403,23 @@ class ProviderBar(Static):
                 str((health.get("extractor") or {}).get("engine") or "-"),
                 "bold",
             ),
+            ("  p95 ", "dim"),
+            (
+                f"G {latency_text(gemini.get('latencyMsP95'))}"
+                f"/CF {latency_text(cloudflare.get('latencyMsP95'))}",
+                "bold",
+            ),
+            ("  err ", "dim"),
+            (
+                f"{int(gemini.get('failures') or 0)}/"
+                f"{int(cloudflare.get('failures') or 0)}",
+                (
+                    "bold red"
+                    if int(gemini.get("failures") or 0)
+                    + int(cloudflare.get("failures") or 0)
+                    else "dim"
+                ),
+            ),
             ("\n TODAY ", "bold reverse"),
             (
                 f" {incident_count} "
@@ -337,6 +452,12 @@ class ProviderScreen(DialogScreen):
     def _body(self) -> str:
         providers = self.health.get("providers") or {}
         today = self.health.get("today") or {}
+        fallback = (self.health.get("extractor") or {}).get("fallback") or {}
+        fallback_rate = today.get("fallbackRate")
+        fallback_rate_text = (
+            f"{float(fallback_rate) * 100:.1f}%"
+            if isinstance(fallback_rate, (int, float)) else "-"
+        )
         lines = ["PROVIDER STATUS", ""]
         for name in ("gemini", "cloudflare"):
             stats = providers.get(name) or {}
@@ -345,6 +466,20 @@ class ProviderScreen(DialogScreen):
                 f"  calls       {stats.get('calls', 0)}",
                 f"  success     {stats.get('success', 0)}",
                 f"  failures    {stats.get('failures', 0)}",
+                (
+                    "  latency     "
+                    f"p50 {latency_text(stats.get('latencyMsP50'))}  "
+                    f"p95 {latency_text(stats.get('latencyMsP95'))}  "
+                    f"last {latency_text(stats.get('lastLatencyMs'))}"
+                ),
+                (
+                    "  errors      "
+                    f"timeout {stats.get('timeouts', 0)}  "
+                    f"rate {stats.get('rateLimited', 0)}  "
+                    f"http {stats.get('httpErrors', 0)}  "
+                    f"network {stats.get('networkErrors', 0)}"
+                ),
+                f"  errors type {stats.get('errorsByType') or {}}",
                 f"  last success {format_timestamp(stats.get('lastSuccessAt'), self.tz_offset)}",
                 f"  last error  {stats.get('lastError') or '-'}",
                 "",
@@ -352,6 +487,12 @@ class ProviderScreen(DialogScreen):
         lines.extend([
             "RULES",
             "  status      ready (local fallback)",
+            "",
+            "FALLBACK",
+            f"  total       {fallback.get('total', 0)}",
+            f"  by reason   {fallback.get('byReason') or {}}",
+            f"  last reason {fallback.get('lastReason') or '-'}",
+            f"  last at     {format_timestamp(fallback.get('lastAt'), self.tz_offset)}",
             "",
             f"TODAY {today.get('localDate') or ''}",
             f"  incidents   {today.get('incidents', 0)}",
@@ -361,6 +502,18 @@ class ProviderScreen(DialogScreen):
             f"  obstruction {today.get('obstruction', 0)}",
             f"  engines     {today.get('engines') or {}}",
             f"  precision   {today.get('precision') or {}}",
+            f"  fallback    {today.get('fallback', 0)} ({fallback_rate_text})",
+            f"  fb reasons  {today.get('fallbackReasons') or {}}",
+            (
+                "  extraction  "
+                f"p50 {latency_text(today.get('extractionLatencyMsP50'))}  "
+                f"p95 {latency_text(today.get('extractionLatencyMsP95'))}"
+            ),
+            (
+                "  resolver    "
+                f"p50 {latency_text(today.get('resolverLatencyMsP50'))}  "
+                f"p95 {latency_text(today.get('resolverLatencyMsP95'))}"
+            ),
             "",
         ])
         return "\n".join(lines)
@@ -370,6 +523,72 @@ class ProviderScreen(DialogScreen):
             (" PROVIDERS ", "bold reverse"),
             ("  ", ""),
             ("Gemini / Cloudflare / rules", "dim"),
+        )
+
+    def compose_body(self) -> ComposeResult:
+        yield Static(self._body(), classes="dialog-content")
+
+
+class PipelineScreen(DialogScreen):
+    def __init__(self, health: dict, tz_offset: float = 0):
+        super().__init__()
+        self.health = health
+        self.tz_offset = tz_offset
+
+    def _body(self) -> str:
+        gazetteer = self.health.get("gazetteer") or {}
+        extractor = self.health.get("extractor") or {}
+        resolver = extractor.get("resolver") or self.health.get("resolver") or {}
+        counts = gazetteer.get("counts") or {}
+        pipeline_label, _ = gazetteer_status(self.health)
+        resolver_label, _ = resolver_status(self.health)
+        lines = [
+            "PIPELINE / GAZETTEER",
+            "",
+            f"  pipeline     {pipeline_label}",
+            f"  format       {gazetteer.get('format') or '-'}",
+            f"  path         {gazetteer.get('path') or '-'}",
+            f"  schema       {gazetteer.get('schemaVersion') or '-'}",
+            f"  spatialite   {gazetteer.get('spatialiteVersion') or '-'}",
+            f"  built at     {gazetteer.get('builtAt') or '-'}",
+            f"  admin        {gazetteer.get('adminVersion') or '-'}",
+            f"  entries      {gazetteer.get('entries') or '-'}",
+            f"  counts       {counts or {}}",
+            f"  roads        {counts.get('roads', '-')}",
+            f"  components   {counts.get('roadComponents', '-')}",
+            (
+                "  intersections "
+                f"{counts.get('intersections', '-')}  "
+                f"derived {counts.get('derivedIntersections', '-')}"
+            ),
+            (
+                "  anchors      "
+                f"{counts.get('anchors', '-')}  "
+                f"poi {counts.get('poiAnchors', '-')}"
+            ),
+            f"  aliases      {counts.get('aliases', '-')}",
+            "",
+            "RESOLVER",
+            f"  status       {resolver_label}",
+            f"  engine       {resolver.get('engine') or '-'}",
+            (
+                "  latency      "
+                f"p50 {latency_text(resolver.get('latencyMsP50'))}  "
+                f"p95 {latency_text(resolver.get('latencyMsP95'))}  "
+                f"last {latency_text(resolver.get('lastLatencyMs'))}"
+            ),
+            f"  last success {format_timestamp(resolver.get('lastSuccessAt'), self.tz_offset)}",
+            f"  last error   {resolver.get('lastError') or '-'}",
+            "",
+            "Esc / q close",
+        ]
+        return "\n".join(lines)
+
+    def render_header(self):
+        return Text.assemble(
+            (" PIPELINE ", "bold reverse"),
+            ("  ", ""),
+            ("SpatiaLite gazetteer and resolver", "dim"),
         )
 
     def compose_body(self) -> ComposeResult:
@@ -436,9 +655,10 @@ class HotspotScreen(DialogScreen):
 class SourcePanel(Static):
     can_focus = True
 
-    def __init__(self, source_id: str):
+    def __init__(self, source_id: str, pane=None):
         super().__init__()
         self.source_id = source_id
+        self.pane = pane
         self.source: dict = {}
         self.incident_counts: dict[str, int] = {
             "confirmed": 0,
@@ -448,7 +668,11 @@ class SourcePanel(Static):
         self.history: deque[float] = deque(maxlen=36)
 
     def on_focus(self) -> None:
-        self.app.selected_id = self.source_id
+        target = self.pane if self.pane is not None else self.app
+        try:
+            target.selected_id = self.source_id
+        except Exception:
+            pass
 
     def update_source(
         self,
@@ -617,6 +841,34 @@ class IncidentScreen(DialogScreen):
         override_action = str(record.get("overrideAction") or "")
         override_reason = str(record.get("overrideReason") or "")
         override_style = "bold red" if override_action == "reject" else ""
+        backfill_raw = record.get("backfill")
+        backfill = backfill_raw if isinstance(backfill_raw, dict) else {}
+        quarantine_reason = str(
+            record.get("backfillQuarantineReason")
+            or record.get("quarantineReason")
+            or "-"
+        )
+        match_score = record.get("matchScore")
+        match_margin = record.get("matchMargin")
+        collision_count = record.get("collisionCount")
+        score_text = (
+            f"{float(match_score):.1f}"
+            if isinstance(match_score, (int, float)) and
+            not isinstance(match_score, bool) else "-"
+        )
+        margin_text = (
+            f"{float(match_margin):.1f}"
+            if isinstance(match_margin, (int, float)) and
+            not isinstance(match_margin, bool) else "-"
+        )
+        collision_text = (
+            str(collision_count)
+            if collision_count is not None else "-"
+        )
+        backfill_text = (
+            f"{backfill.get('status') or '-'} / "
+            f"{backfill.get('method') or '-'}"
+        )
         state = str(record.get("candidateState") or "unknown")
         state_style = (
             "bold green" if state == "confirmed"
@@ -664,6 +916,20 @@ class IncidentScreen(DialogScreen):
             (str(record.get("providerConfidence") or "-"), ""),
             ("  why ", "dim"),
             (str(record.get("fallbackReason") or "-"), ""),
+            ("\nmatch      ", "dim"),
+            (str(record.get("matchMethod") or "-"), "bold"),
+            ("  score ", "dim"),
+            (score_text, ""),
+            ("  margin ", "dim"),
+            (margin_text, ""),
+            ("  collision ", "dim"),
+            (collision_text, ""),
+            ("\nlatency    ", "dim"),
+            (
+                f"extract {latency_text(record.get('extractionLatencyMs'))}  "
+                f"resolve {latency_text(record.get('resolverLatencyMs'))}",
+                "",
+            ),
             ("\nstate      ", "dim"),
             (state.upper(), state_style),
             ("  reason ", "dim"),
@@ -696,10 +962,24 @@ class IncidentScreen(DialogScreen):
             (str(record.get("gate") or "-"), ""),
             ("  engine ", "dim"),
             (str(record.get("engine") or "-"), ""),
+            ("\nlocate     ", "dim"),
+            (
+                f"precision {record.get('locationPrecision') or '-'}  "
+                f"entity {record.get('entityId') or '-'}  "
+                f"component {record.get('componentId') or '-'}",
+                "",
+            ),
             ("\noverride   ", "dim"),
             (override_action or "-", override_style),
             ("  note ", "dim"),
             (override_reason or "-", ""),
+            ("\nbackfill   ", "dim"),
+            (backfill_text, ""),
+            ("  quarantine ", "dim"),
+            (
+                quarantine_reason,
+                "bold red" if quarantine_reason != "-" else "",
+            ),
             ("\nalso       ", "dim"),
             (", ".join(record.get("alsoLabels") or []) or "-", ""),
             ("\nlat/lng    ", "dim"),
@@ -725,8 +1005,11 @@ class IncidentScreen(DialogScreen):
         yield Static(self._transcript(), id="detail-transcript", classes="dialog-content")
 
 
-class RadiotopApp(App[None]):
-    CSS = BASE_CSS + """
+class RadiotopPane(ServicePane):
+    tab_id = "radio"
+    tab_title = "Radio"
+    hints = "r refresh  p pause  f source  g view  c state  i incidents  e events  ? help"
+    DEFAULT_CSS = """
     #sources {
         height: auto;
         min-height: 8;
@@ -794,12 +1077,12 @@ class RadiotopApp(App[None]):
     """
 
     BINDINGS = [
-        Binding("q", "quit", "Quit"),
         Binding("r", "refresh", "Refresh"),
         Binding("space", "toggle_source", "Toggle", show=False),
         Binding("p", "toggle_publish", "Pause"),
         Binding("R", "restart_source", "Restart", show=False),
         Binding("P", "provider_details", "Providers", show=False),
+        Binding("I", "pipeline_details", "Pipeline", show=False),
         Binding("H", "hotspot_details", "Hotspots", show=False),
         Binding("i", "focus_incidents", "Incidents", show=False),
         Binding("e", "focus_events", "Events", show=False),
@@ -825,8 +1108,6 @@ class RadiotopApp(App[None]):
         fan_url: str = "",
     ):
         super().__init__()
-        self.register_theme(APP_THEME)
-        self.theme = APP_THEME.name
         self.client = client
         self.refresh_seconds = max(0.5, refresh_seconds)
         self.tz_offset_hours = tz_offset_hours
@@ -868,7 +1149,6 @@ class RadiotopApp(App[None]):
                 yield DataTable(id="incidents-table")
             with TabPane("Events", id="events"):
                 yield RichLog(id="events-log", highlight=False, markup=False)
-        yield Footer()
 
     def on_mount(self) -> None:
         self.query_one(HeaderBar).update_health(
@@ -985,6 +1265,7 @@ class RadiotopApp(App[None]):
 
     def show_error(self, message: str) -> None:
         self.error = message
+        self.report_status("ERR")
         updated = (
             time.monotonic() - self._last_success_at
             if self._last_success_at is not None else None
@@ -1048,7 +1329,7 @@ class RadiotopApp(App[None]):
             source_id = str(source.get("id"))
             panel = self.panels.get(source_id)
             if panel is None:
-                panel = SourcePanel(source_id)
+                panel = SourcePanel(source_id, self)
                 self.panels[source_id] = panel
                 box.mount(panel)
             done = int((source.get("queue") or {}).get("done", 0))
@@ -1059,11 +1340,19 @@ class RadiotopApp(App[None]):
             )
         if self.selected_id not in ids and ids:
             self.selected_id = ids[0]
-            self.panels[self.selected_id].focus()
         self.append_events(events.get("events") or [])
         if isinstance(events.get("seq"), int):
             self.event_seq = max(self.event_seq, int(events["seq"]))
         self.rebuild_incident_table()
+        gaz_label, _ = gazetteer_status(health)
+        res_label, _ = resolver_status(health)
+        if gaz_label in {"ERROR", "LEGACY-CONFIG"} or res_label == "ERROR":
+            badge = "ERR"
+        elif gaz_label != "SPATIALITE" or res_label != "SPATIALITE":
+            badge = "WARN"
+        else:
+            badge = "OK"
+        self.report_status(badge)
 
     def _write_event(self, log: RichLog, event: dict) -> None:
         severity = str(event.get("severity") or "info")
@@ -1170,14 +1459,9 @@ class RadiotopApp(App[None]):
         self.visible_incidents = list(reversed(filtered[-200:]))
         summary = self.incident_summary
         report = self.audit.get("report") or {}
-        missed = report.get("missed", "-")
-        unlabeled = report.get("unlabeledSkips", "-")
-        errors = report.get("errors", "-")
-        audit_bad = bool(
-            isinstance(errors, (int, float)) and int(errors) > 0
-        ) or bool(isinstance(missed, (int, float)) and int(missed) > 0)
+        audit_text, audit_bad = audit_strip(report)
         header = self.query_one("#incidents-header", Static)
-        header.update(Content.assemble(
+        header_parts = [
             (" INCIDENTS ", "bold reverse"),
             ("  confirmed ", "dim"),
             (str(summary.get("confirmed", 0)), "bold green"),
@@ -1210,10 +1494,17 @@ class RadiotopApp(App[None]):
             (self.incident_view, "bold"),
             ("  |  audit ", "dim"),
             (
-                f"missed {missed}  unlabeled {unlabeled}  errors {errors}",
+                audit_text,
                 "bold red" if audit_bad else "dim",
             ),
-        ))
+        ]
+        if not self.visible_incidents:
+            if self.error:
+                message = f"no incidents — {self.error[:100]}"
+            else:
+                message = "no incidents match filters — f source · c state · g view · r refresh"
+            header_parts.append((f"\n {message}", "bold yellow"))
+        header.update(Content.assemble(*header_parts))
         table.clear()
         for record in self.visible_incidents:
             gap = record.get("gapBeforeSeconds")
@@ -1304,6 +1595,16 @@ class RadiotopApp(App[None]):
             return None
         return self.panels.get(self.selected_id)
 
+    def focus_default(self) -> None:
+        try:
+            self.query_one(TabbedContent).active = "incidents"
+        except Exception:
+            pass
+        try:
+            self.query_one("#incidents-table", DataTable).focus()
+        except Exception:
+            super().focus_default()
+
     def action_next_source(self) -> None:
         ids = list(self.panels)
         if not ids:
@@ -1319,6 +1620,9 @@ class RadiotopApp(App[None]):
         index = ids.index(self.selected_id) if self.selected_id in ids else 0
         self.selected_id = ids[(index - 1) % len(ids)]
         self.panels[self.selected_id].focus()
+
+    def refresh_active(self) -> None:
+        self.refresh_data()
 
     def action_refresh(self) -> None:
         self.refresh_data()
@@ -1425,6 +1729,12 @@ class RadiotopApp(App[None]):
             self.tz_offset_hours,
         ))
 
+    def action_pipeline_details(self) -> None:
+        self.push_screen(PipelineScreen(
+            self.health,
+            self.tz_offset_hours,
+        ))
+
     def action_hotspot_details(self) -> None:
         self.notify("Loading hotspot report", timeout=1)
         self.load_hotspots()
@@ -1450,6 +1760,7 @@ class RadiotopApp(App[None]):
             "p                    pause or resume publishing\n"
             "R                    restart selected source capture\n"
             "P                    provider status and today totals\n"
+            "I                    pipeline, gazetteer and resolver status\n"
             "H                    hotspot report\n"
             "i                    focus incidents\n"
             "e / l                focus event log\n"
@@ -1533,3 +1844,24 @@ class RadiotopApp(App[None]):
             severity="information",
         )
         self.call_from_thread(self.refresh_data)
+
+
+class RadiotopApp(SinglePaneApp):
+    TITLE = "radiotop"
+
+    def __init__(
+        self,
+        client: RadioClient,
+        refresh_seconds: float = 5.0,
+        tz_offset_hours: float = 0.0,
+        fan_url: str = "",
+    ):
+        super().__init__(
+            RadiotopPane(
+                client,
+                refresh_seconds=refresh_seconds,
+                tz_offset_hours=tz_offset_hours,
+                fan_url=fan_url,
+            ),
+            title="radiotop",
+        )

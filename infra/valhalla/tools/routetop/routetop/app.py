@@ -36,10 +36,10 @@ for parent in Path(__file__).resolve().parents:
 import routing_common
 
 from tui_common import (
-    APP_THEME,
-    BASE_CSS,
     DialogScreen,
     HelpScreen,
+    ServicePane,
+    SinglePaneApp,
     append_continuation,
     append_label,
     fetch_fan_status,
@@ -500,9 +500,11 @@ class RouteScreen(DialogScreen):
         )
 
 
-class RoutetopApp(App[None]):
-    TITLE = "routetop"
-    CSS = BASE_CSS + """
+class RoutetopPane(ServicePane):
+    tab_id = "routing"
+    tab_title = "Routing"
+    hints = "r refresh  s smoke  l logs  v svc  f filter  1/2 routes/logs  ? help"
+    DEFAULT_CSS = """
     #routes {
         height: 1fr;
     }
@@ -525,7 +527,6 @@ class RoutetopApp(App[None]):
     }
     """
     BINDINGS = [
-        Binding("q", "quit", "Quit"),
         Binding("r", "refresh", "Refresh"),
         Binding("s", "smoke", "Smoke"),
         Binding("l", "logs", "Logs"),
@@ -550,8 +551,6 @@ class RoutetopApp(App[None]):
         fan_url: str = "",
     ):
         super().__init__()
-        self.register_theme(APP_THEME)
-        self.theme = APP_THEME.name
         self.url = url
         self.refresh_seconds = refresh_seconds
         self.cloud = cloud
@@ -596,7 +595,6 @@ class RoutetopApp(App[None]):
             with TabPane("Logs", id="logs"):
                 yield Static(id="logs-header")
                 yield RichLog(id="logs-log", highlight=False, markup=False)
-        yield Footer()
 
     def update_resource_layout(self) -> None:
         container = self.query_one("#resources", Horizontal)
@@ -666,6 +664,16 @@ class RoutetopApp(App[None]):
             self.cloud_info = cloud_result
         self._last_updated_at = time.monotonic()
         self.update_view()
+        code = self.status.get("statusCode")
+        if self.status_error or (code is not None and code != 200):
+            badge = "ERR" if code != 200 else "WARN"
+        elif self.routes_error:
+            badge = "WARN"
+        elif code == 200:
+            badge = "OK"
+        else:
+            badge = "?"
+        self.report_status(badge)
 
     def update_view(self) -> None:
         error = self.status_error or self.routes_error
@@ -704,7 +712,8 @@ class RoutetopApp(App[None]):
             header.update(Text.assemble(
                 (" ROUTES ", "bold reverse"),
                 ("  ", ""),
-                (str(self.routes_error), "bold red"),
+                (f"no routes — {str(self.routes_error)[:120]}", "bold red"),
+                ("  check routing API URL/secret or press r", "dim"),
             ))
         else:
             parts: list[tuple[str, str]] = [
@@ -717,6 +726,15 @@ class RoutetopApp(App[None]):
                 parts.extend([
                     ("  ", ""),
                     (str(self.routes_error), "bold yellow"),
+                ])
+            elif not self.visible_routes:
+                if not (self.api_url and self.api_secret):
+                    hint = "no routes — configure routing API secret or wait for traffic"
+                else:
+                    hint = "no recent route requests yet — press s to smoke test"
+                parts.extend([
+                    ("  ", ""),
+                    (hint, "bold yellow"),
                 ])
             header.update(Text.assemble(*parts))
         table = self.query_one("#routes-table", DataTable)
@@ -850,6 +868,19 @@ class RoutetopApp(App[None]):
         if 0 <= index < len(self.visible_routes):
             self.push_screen(RouteScreen(self.visible_routes[index], self.tz_offset))
 
+    def focus_default(self) -> None:
+        try:
+            self.query_one(TabbedContent).active = "routes"
+        except Exception:
+            pass
+        try:
+            self.query_one("#routes-table", DataTable).focus()
+        except Exception:
+            super().focus_default()
+
+    def refresh_active(self) -> None:
+        self.refresh_data()
+
     def action_refresh(self) -> None:
         self.refresh_data()
 
@@ -893,6 +924,39 @@ class RoutetopApp(App[None]):
             "question mark        this help\n"
             "q                    quit\n",
         ))
+
+
+class RoutetopApp(SinglePaneApp):
+    TITLE = "routetop"
+
+    def __init__(
+        self,
+        url: str = "",
+        refresh_seconds: int = 30,
+        cloud: bool = False,
+        host_url: str = "",
+        ssh_host: str = "",
+        ssh_key: str = "",
+        api_url: str = "",
+        api_secret: str = "",
+        tz_offset: float = 0,
+        fan_url: str = "",
+    ):
+        super().__init__(
+            RoutetopPane(
+                url=url,
+                refresh_seconds=refresh_seconds,
+                cloud=cloud,
+                host_url=host_url,
+                ssh_host=ssh_host,
+                ssh_key=ssh_key,
+                api_url=api_url,
+                api_secret=api_secret,
+                tz_offset=tz_offset,
+                fan_url=fan_url,
+            ),
+            title="routetop",
+        )
 
 
 def main() -> None:

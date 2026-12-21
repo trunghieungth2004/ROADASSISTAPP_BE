@@ -84,6 +84,31 @@ class TodayHealthTest(unittest.TestCase):
 
 
 
+    def test_counts_extraction_and_resolver_latency_percentiles(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        records = [
+            {
+                "ts": now,
+                "type": "FLOOD",
+                "candidateState": "confirmed",
+                "extractionLatencyMs": 100.0,
+                "resolverLatencyMs": 10.0,
+            },
+            {
+                "ts": now,
+                "type": "FLOOD",
+                "candidateState": "confirmed",
+                "extractionLatencyMs": 300.0,
+                "resolverLatencyMs": 30.0,
+            },
+        ]
+        result = _today_health(FakeIncidents(records), "Asia/Ho_Chi_Minh")
+        self.assertIsNotNone(result["extractionLatencyMsP50"])
+        self.assertIsNotNone(result["extractionLatencyMsP95"])
+        self.assertIsNotNone(result["resolverLatencyMsP50"])
+        self.assertIsNotNone(result["resolverLatencyMsP95"])
+
+
     def test_summary_keeps_compact_sources_and_publish_fields(self) -> None:
         summary = _summary_from_health({
             "status": "ok",

@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist watch map tiles sync schedule
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/infra/watch-tiles/README.md
+
+[Timer]
+OnCalendar=Sun *-*-* 05:15:00
+OnCalendar=Sun *-*-* 07:15:00
+Persistent=true
+RandomizedDelaySec=60
+Unit=watch-tiles-sync.service
+
+[Install]
+WantedBy=timers.target

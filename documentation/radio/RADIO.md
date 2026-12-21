@@ -22,29 +22,34 @@ infra/radio/
     transcripts.py
     extract.py
     geocode.py
+    geodb.py
+    resolver.py
     jobs.py
     retention.py
     publish.py
     main.py
     cli.py
   data/
-    hcmc_gazetteer.json
+    hcmc_admin_areas.json
     hcmc_boundary.json
-    hcmc_segments.json
+    hcmc_gazetteer.sqlite
     gazetteer_overrides.json
   scripts/
     build_boundary.py
-    build_gazetteer.py
-    build_gazetteer.sh
-    validate_gazetteer.py
-    build_segments.py
-    compact_segments.py
+    build_admin_areas.py
+    build_spatialite.py
+    validate_spatialite.py
     build_geo.sh
     convert_model.sh
   cloud/
     gazetteer/
       Dockerfile
       refresh.py
+      requirements.txt
+      setup.sh
+    resolver/
+      Dockerfile
+      app.py
       requirements.txt
       setup.sh
   deploy/
@@ -70,6 +75,11 @@ infra/radio/
     rebuild_projection.py
     reprocess.py
     gazetteer_sync.py
+    cleanup_legacy_geo.py
+    replay_resolver.py
+    eval_accuracy.py
+    build_hotwords.py
+    export_bpe_vocab.py
     install_monitoring.sh
     install_gazetteer_sync.sh
     radiotop/
@@ -88,16 +98,13 @@ functions/service/radio/
   radioService.ts
   radioExtractService.ts
   cloudflareExtract.ts
-  radioAnchors.ts
+  radioGeoResolver.ts
   radioIncidentRules.ts
-  radioLocation.ts
   radioText.ts
-  segmentIndex.ts
   hcmcBoundary.ts
   mapTilerGeocoder.ts
   data/
     hcmc_boundary.json
-    segment_index.json
 ```
 
 The route, controller, auth middleware and request schema stay in the shared
@@ -114,27 +121,52 @@ sherpa-onnx Zipformer model. Both are mounted from the host and are gitignored.
 The container runs as UID 1000, so `models/` must be writable by that user;
 `setup.sh` creates both directories before Compose starts.
 
-The checked-in gazetteer is generated from OSM and clipped to the merged-HCMC
-polygon in `data/hcmc_boundary.json`; the boundary, gazetteer and segment
-builders live under `scripts/` and `data/`. The boundary is rebuilt from OCHA
-HDX COD-AB Vietnam `vnm_admin1.geojson` (`VNM.032`, post-2025 HCMC including
-Côn Đảo) with `scripts/build_boundary.py`. See
-[PIPELINES.md](../backend/PIPELINES.md#gazetteer) for the build command and coverage.
-The same pipeline can publish a weekly artifact to GCS and update each node
-during the common downtime:
+The canonical gazetteer is the SQLite + SpatiaLite database built from OSM,
+clipped to the merged-HCMC polygon in `data/hcmc_boundary.json`, with admin
+areas from `data/hcmc_admin_areas.json` (OCHA HDX COD-AB 2026 plus historical
+province polygons). The builder, schema, clue parsing, resolver, rollout and
+cleanup/teardown plan are documented in
+[SQLITE_GAZETTEER.md](SQLITE_GAZETTEER.md); there is no JSON or legacy
+resolver fallback. The Pi gateway (`infra/pi-gateway/`) owns Caddy and serves
+routing and watch tiles on one Tailscale Funnel with separate tokens; radio
+Compose no longer includes Caddy. The same pipeline publishes a weekly
+artifact to GCS and updates each node during common downtime:
+
+The resolver uses Vietnamese query normalization (`infra/radio/app/searchtext.py`)
+for abbreviations, number words/digits and light phonetic confusions, plus
+lazy fuzzy candidate retrieval for short corrupted clues. Exact normalized
+lookup remains primary; fuzzy proposals pass through the same scope, locality,
+anchor, component, traffic and ambiguity gates. Resolver output and persisted
+incident/outbox/transcript records carry `matchMethod`, `matchScore`,
+`matchMargin` and `collisionCount` (when available), and `GET /health` exposes
+provider/resolver latency and timeout/rate-limit/error counters for reliability
+analysis. The active gazetteer schema is v3 (geometric intersections, component
+bridge/tunnel/layer/oneway attributes, expanded POI classes and variant
+aliases), while the resolver keeps read compatibility with v1 and v2 artifacts
+during staged rollouts. Backfill treats `runtime/location-overrides.json` as
+authoritative: reject overrides are not auto-resolved, relocate overrides keep
+exact human coordinates and structural IDs, and keep overrides preserve the
+reviewed point/label.
 
 ```bash
 cd infra/radio
 RADIO_GAZETTEER_SYNC=on bash setup.sh -ll
 GCLOUD_PROJECT=roadassistapp-c2e37 bash setup.sh -gazetteer
+GCLOUD_PROJECT=roadassistapp-c2e37 bash cloud/resolver/setup.sh setup
 ```
 
 `RADIO_GAZETTEER_SYNC=on` sets
-`RADIO_GAZETTEER_PATH=/data/gazetteer/current/hcmc_gazetteer.json` and installs
-`radio-gazetteer.timer`. The updater verifies the manifest and SHA-256, runs
-the boundary/schema validation, swaps the artifact atomically, restarts the
-radio service, and rolls back on a failed health check. See
-[PIPELINES.md](../backend/PIPELINES.md#weekly-gazetteer-artifact) and
+`RADIO_GAZETTEER_PATH=/data/gazetteer/current/hcmc_gazetteer.sqlite` and
+installs `radio-gazetteer.timer`. The updater verifies the manifest and
+SHA-256, validates SQLite, swaps atomically, restarts the radio service, and
+rolls back on a failed health check. The radio image
+and host runtime need `libsqlite3-mod-spatialite`; the Pi setup packages it in
+the image. Same-name roads on the mainland and in Côn Đảo can span ~235 km;
+extract candidates keep `componentSpanMeters` under a 500 km cap, and extract
+API 4xx validation/rate-limit responses are not attributed to the resolver.
+See
+[PIPELINES.md](../backend/PIPELINES.md#weekly-gazetteer-artifact),
+[SQLITE_GAZETTEER.md](SQLITE_GAZETTEER.md) and
 [MONITORING.md](MONITORING.md).
 
 ## Local LL quick start
@@ -178,33 +210,25 @@ openssl rand -hex 32
 `npm run setup:secrets --prefix functions` copies the backend side into
 `RADIO_INGEST_SECRET`. Leave both empty for dry-run-only LL testing.
 
-The Gemini and MapTiler keys are not in this container. Gemini lives in
-`functions/config/gemini.json`; MapTiler uses the same public key as FE/MOBILE
-and is configured as `MAPTILER_KEY` in the backend environment. The backend
-`/radio/extract` endpoint uses both: Gemini returns a schema-constrained
-traffic decision, evidence quote and location anchors; the backend verifies
-the evidence, resolves the anchors through the candidate road component or
-MapTiler and returns publishable incidents. When a long road has no in-city
-component, the resolver uses the named anchor nearest that road instead of an
-arbitrary anchor, and drops the incident when no anchor is within 3 km.
-Cloudflare fallback incidents are capped at `RADIO_FALLBACK_CONFIDENCE`
-(default 0.85) and returned with their raw `providerConfidence` and
-`fallback: true`; the cap keeps fallback output in the watch/candidate path
-instead of auto-confirming. Gemini returns a `checks` array alongside
-`incidents`; when a checked `CONGESTION`/`HAZARD` candidate is missing from
-`incidents`, the backend logs the missing labels and returns the partial
-Gemini result with a `Thiếu địa điểm` reason by default
-(`RADIO_INCOMPLETE_FALLBACK=off`). Set `RADIO_INCOMPLETE_FALLBACK=cloudflare`
-to opt back into automatic fallback on incomplete results. Provider 429/5xx/
-timeout errors fall back when `RADIO_EXTRACT_FALLBACK=cloudflare`. The total
-backend deadline is `RADIO_EXTRACT_DEADLINE_MS` (default 25000, below the
-radio client timeout of 30 s), with `RADIO_GEMINI_TIMEOUT_MS` (15000),
-`RADIO_GEMINI_MAX_ATTEMPTS` (2, no timeout retry) and
-`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Gemini errors, incomplete labels,
-fallback decisions and latencies are logged as structured JSON without
-keys. The radio client retries read timeouts zero times by default
-(`RADIO_EXTRACT_RETRY_ATTEMPTS=1`). Set `RADIO_EXTRACTOR=gemini` and `RADIO_EXTRACT_URL` in `.env` to use
-that path instead of local rules.
+The Gemini key is not in this container. Gemini lives in
+`functions/config/gemini.json`. The backend `/radio/extract` endpoint calls
+Gemini for the schema-constrained traffic decision, evidence quote and clue
+fields, then sends the clue payload to the Python `radio-geo-resolver` Cloud
+Run service backed by the same SpatiaLite database. There is no legacy
+TypeScript or MapTiler incident-resolution fallback: if the resolver rejects
+or is unavailable, extraction fails closed. `MAPTILER_KEY` remains only for
+the separate `/radio/geocode` utility. Cloudflare fallback incidents are
+capped at `RADIO_FALLBACK_CONFIDENCE` (default 0.85) and returned with raw
+`providerConfidence` and `fallback: true`. Gemini returns a `checks` array
+alongside `incidents`; missing checked locations produce a partial result with
+`Thiếu địa điểm` by default (`RADIO_INCOMPLETE_FALLBACK=off`). Set
+`RADIO_INCOMPLETE_FALLBACK=cloudflare` for automatic Cloudflare fallback on
+incomplete results; provider 429/5xx/timeout errors fall back when
+`RADIO_EXTRACT_FALLBACK=cloudflare`. The total backend deadline is
+`RADIO_EXTRACT_DEADLINE_MS` (default 25000), with
+`RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2) and
+`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Set `RADIO_EXTRACTOR=gemini` and
+`RADIO_EXTRACT_URL` in `.env` to use that path instead of local rules.
 
 Build and start:
 
@@ -722,7 +746,7 @@ Timestamps show the full system date and time in GMT by default. Use
 `--tz-offset HOURS` or `z` / `Z` inside the dashboard. The header shows the
 host uptime, today's fallback count and rate, publish outcome counts, queue
 state, freshness and an alert when any source has an active gap or
-empty-transcript streak. The provider strip shows today's fallback rate and reasons. The resource row
+empty-transcript streak. The provider strip shows today's fallback rate and reasons plus provider p95 latency/error counts. The resource row
 has separate cards:
 
 - **PI RESOURCES**: CPU, load, RAM, disk, temperature, custom 12V fan line
@@ -745,8 +769,14 @@ terminals. See [12V PWM Fan Control](../operations/FAN.md).
 interval, keeps the last good snapshot with a stale/error badge, uses
 `If-None-Match` for `/health`, loads audit data every 60 seconds and fetches
 hotspot reports in a worker thread. Provider, hotspot, help and incident
-modals share a scrollable dialog shell; the incident detail shows
-`publishable`.
+modals share a scrollable dialog shell; provider detail adds p50/p95/last
+latency, timeout/rate-limit/HTTP/network error counters, error types and
+fallback history; pipeline detail adds contents/POI/derived-intersection/
+alias counts and resolver latency percentiles; incident detail shows
+`publishable`, match provenance (`matchMethod`/`matchScore`/`matchMargin`/
+`collisionCount`), latency and backfill state; and the incidents audit strip
+reflects override failures, quarantined records, cross-scope outliers and
+missing entity metadata.
 
 Keys:
 
@@ -984,17 +1014,14 @@ docker compose exec -T radio python -m tools.reprocess \
 
 ### Re-geocoding legacy incidents
 
-`tools/regeocode_incidents.py` reviews records that have no
-`locationPrecision`. It matches gazetteer names, aliases and `Đường` prefix
-variants, writes a report under `runtime/audit/`, and does not change anything
-by default. `--apply` writes a timestamped backup of `incidents.jsonl`, fills
-`component` precision when the historical point is within 1 km of a matching
-component, and snaps only the clear single/nearest-component cases farther
-away. Settings with no clear component match remain in the report for review.
-
-Records with a manual decision in `runtime/location-overrides.json` are
-skipped. Use `tools/location_overrides.py` for decisions that cannot be
-snapped automatically instead of editing the ledger.
+The legacy JSON/TypeScript re-geocoder is retired with the old pipeline. The
+active SpatiaLite resolver does not fall back to MapTiler or JSON artifacts;
+new records are resolved through the Python resolver. To inspect or replay
+historical records without mutating them, use `tools/replay_resolver.py`.
+To reprocess recent or failed segments through the active resolver, use
+`tools/reprocess.py`. Records with a manual decision in
+`runtime/location-overrides.json` are skipped; maintain those decisions with
+`tools/location_overrides.py` instead of editing the ledger.
 
 ## Within-source duplicates
 
@@ -1289,7 +1316,7 @@ still built on Cloud Run and pulled weekly.
 | Raspberry Pi OS + Docker | 1–2 GB |
 | Zipformer-vi-30M int8 | ~0.5–1 GB |
 | Python worker + ffmpeg | 1 GB |
-| Valhalla + Caddy | ~1–1.5 GB |
+| Valhalla + Pi gateway Caddy | ~1–1.5 GB |
 | Headroom | ~1.5–2 GB |
 
 ### Coral USB KWS sidecar
@@ -1577,7 +1604,8 @@ default curve. The config is written under `[pi5]` in
 
 - This deployment starts on the 64 GB SD card. Compose applies JSON-file log
   rotation (`max-size=10m`, `max-file=3`) plus memory/CPU limits to the radio,
-  music-gate, valhalla and caddy services. Keep retention caps and run the
+  music-gate and valhalla services plus the separate Pi gateway Caddy
+  container. Keep retention caps and run the
   daily backup (`tools/backup_radio.py`, `radio-backup.timer`, and the
   healthcheck auto-backup fallback): SQLite online snapshots plus overrides,
   source state, gate config, redacted source metadata and gazetteer state in
@@ -1612,10 +1640,12 @@ default curve. The config is written under `[pi5]` in
 
 - The radio pipeline needs outbound HTTPS to the streams, Hugging Face and the
   backend publish endpoint. No inbound port is required.
-- Valhalla runs on the Pi behind Tailscale Funnel and Caddy. Tile builds stay
-  on the Cloud Run job and the Pi pulls the public current artifacts weekly.
-- The Funnel hostname is `https://routing-pi.tail6d9e76.ts.net`; Caddy enforces
-  a bearer token before forwarding to Valhalla on `127.0.0.1:8002`.
+- Valhalla runs on the Pi behind Tailscale Funnel and the Pi gateway Caddy.
+  Tile builds stay on the Cloud Run job and the Pi pulls the public current
+  artifacts weekly.
+- The Funnel hostname is `https://routing-pi.tail6d9e76.ts.net`; the gateway
+  enforces the routing bearer token before forwarding to Valhalla on
+  `127.0.0.1:8002`, and a separate watch-tiles token for `/watch-tiles/*`.
 
 ### Recommended Pi sequence
 

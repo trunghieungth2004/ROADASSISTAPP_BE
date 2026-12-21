@@ -1,0 +1,37 @@
+:8080 {
+	log {
+		output stdout
+		format json
+	}
+
+	request_body {
+		max_size 2MB
+	}
+
+	@watch_route path /watch-tiles/*
+	@watch_auth header Authorization "Bearer {$WATCH_TILES_AUTH_TOKEN}"
+	@routing_auth header Authorization "Bearer {$ROUTING_AUTH_TOKEN}"
+
+	route {
+		handle @watch_route {
+			handle @watch_auth {
+				uri strip_prefix /watch-tiles
+				root * /srv/watch-tiles
+				file_server
+				header Cache-Control "public, max-age=86400"
+				header X-Content-Type-Options "nosniff"
+			}
+			respond 401
+		}
+		handle @routing_auth {
+			reverse_proxy valhalla:8002 {
+				header_down -Access-Control-Allow-Origin
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 30s
+				}
+			}
+		}
+		respond 401
+	}
+}

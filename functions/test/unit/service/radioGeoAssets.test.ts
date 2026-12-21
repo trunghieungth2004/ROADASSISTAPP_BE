@@ -20,15 +20,11 @@ describe("radio geo assets", () => {
     expect(digest(backend)).toBe(digest(radio));
   });
 
-  it("ships a compact segment index", () => {
+  it("does not ship the legacy segment index", () => {
     const file = path.join(
       ROOT,
       "functions/service/radio/data/segment_index.json",
     );
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    expect(data.version).toBe(1);
-    expect(Array.isArray(data.roads)).toBe(true);
-    expect(data.roads.length).toBeGreaterThan(0);
-    expect(Array.isArray(data.segments)).toBe(true);
+    expect(fs.existsSync(file)).toBe(false);
   });
 });

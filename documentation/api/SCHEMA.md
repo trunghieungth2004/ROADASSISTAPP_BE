@@ -193,7 +193,7 @@ Internal Gemini extraction endpoint; guarded by `X-Radio-Secret`, not an authent
 | `candidates[].lng` | number −180…180 | req |
 | `candidates[].kind` | string ≤40 / null | opt |
 
-The response is the body accepted by `POST /radio/publish`; Gemini returns `locationText`, and the backend resolves it through MapTiler.
+The response is the body accepted by `POST /radio/publish` plus `decision` and `resolverEngine: "spatialite"`; Gemini returns grounded clue fields and the backend delegates placement to the Python SpatiaLite resolver (maps to `POST /resolve`). There is no MapTiler incident-resolution fallback; MapTiler is only the separate `/radio/geocode` utility.
 
 ### `POST /radio/geocode` — `radioGeocode`
 Internal MapTiler geocoder; guarded by `X-Radio-Secret`.

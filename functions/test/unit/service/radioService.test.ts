@@ -22,6 +22,11 @@ const incident = {
   quote: "Ngập nặng ở Cầu Sài Gòn",
   matchedLabel: "Cầu Sài Gòn",
   kind: "bridge",
+  locationPrecision: "segment",
+  entityId: "bridge:fixture",
+  componentId: "bridge:fixture:c0",
+  trafficRelevant: true,
+  resolverVersion: 2,
 };
 
 beforeEach(() => {
@@ -63,6 +68,7 @@ describe("radioService.publishRadio", () => {
       cleared: 0,
       skipped: 0,
       touched: 0,
+      quarantined: 0,
     });
     expect(flagRepository.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -422,6 +428,85 @@ describe("radioService.publishRadio", () => {
         }),
       }),
     );
+  });
+
+  it("quarantines an incident with missing structural metadata", async () => {
+    const result = await publishRadio({
+      source,
+      incidents: [{
+        ...incident,
+        componentId: null,
+      }],
+    });
+    expect(result.published).toBe(0);
+    expect(result.skipped).toBe(1);
+    expect(result.quarantined).toBe(1);
+    expect(flagRepository.create).not.toHaveBeenCalled();
+  });
+
+  it("uses entity identity rather than label strings for dedupe", async () => {
+    jest.mocked(flagRepository.findActiveNear).mockResolvedValue([
+      {
+        id: "old",
+        type: "FLOOD",
+        status: "2",
+        lat: incident.lat,
+        lng: incident.lng,
+        createdAt: new Date().toISOString(),
+        mentionCount: 1,
+        confidence: 0.9,
+        sourceDetail: {
+          station: "VOH3",
+          matchedLabel: "Tên cũ",
+          entityId: "bridge:fixture",
+          componentId: "bridge:fixture:c0",
+          mentions: [],
+        },
+      } as never,
+    ]);
+    const merged = await publishRadio({
+      source,
+      incidents: [incident],
+    });
+    expect(merged.duplicates).toBe(1);
+    expect(flagRepository.mergeRadioMention).toHaveBeenCalled();
+
+    jest.clearAllMocks();
+    jest.mocked(flagRepository.findActiveNear).mockResolvedValue([
+      {
+        id: "other-road",
+        type: "FLOOD",
+        status: "2",
+        lat: incident.lat,
+        lng: incident.lng,
+        createdAt: new Date().toISOString(),
+        mentionCount: 1,
+        confidence: 0.9,
+        sourceDetail: {
+          station: "VOH3",
+          matchedLabel: incident.matchedLabel,
+          entityId: "bridge:other",
+          componentId: "bridge:other:c0",
+          mentions: [],
+        },
+      } as never,
+    ]);
+    jest.mocked(flagRepository.findIngest).mockResolvedValue(null);
+    jest.mocked(flagRepository.countRadioSince).mockResolvedValue(0);
+    jest.mocked(flagRepository.create).mockResolvedValue({
+      id: "f2",
+      type: "FLOOD",
+      lat: incident.lat,
+      lng: incident.lng,
+      status: "2",
+      createdAt: new Date().toISOString(),
+    } as never);
+    const created = await publishRadio({
+      source,
+      incidents: [incident],
+    });
+    expect(created.published).toBe(1);
+    expect(flagRepository.create).toHaveBeenCalled();
   });
 
   it("is idempotent for the same source segment", async () => {

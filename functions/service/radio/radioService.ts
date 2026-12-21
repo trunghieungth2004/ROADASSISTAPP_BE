@@ -8,6 +8,7 @@ import {insideHcmc} from "./hcmcBoundary";
 import {
   isGenericRadioLocation,
   outsideRegionCue,
+  quarantineReason,
 } from "./radioIncidentRules";
 import {enqueueHazardPush} from "../taskQueueService";
 
@@ -79,6 +80,14 @@ type RadioIncident = {
   matchedLabel?: string | null;
   kind?: string | null;
   locationPrecision?: string | null;
+  entityId?: string | null;
+  componentId?: string | null;
+  trafficRelevant?: boolean;
+  resolverVersion?: number;
+  matchMethod?: string;
+  matchScore?: number;
+  matchMargin?: number;
+  collisionCount?: number;
   radiusMeters?: number;
 };
 
@@ -169,6 +178,7 @@ const publishableIncident = (
   Number.isFinite(incident.lng) &&
   inHcmc(incident.lat, incident.lng) &&
   incident.confidence >= minConfidence() &&
+  quarantineReason(incident) === null &&
   !isGenericRadioLocation(
     incident.matchedLabel,
     incident.kind,
@@ -221,19 +231,51 @@ const mentionsOf = (
   );
 };
 
-const labelMatches = (
+const flagIdentity = (
+  flag: flagRepository.FlagRecord,
+): {entityId: string; componentId: string} => {
+  const detail = flag.sourceDetail;
+  let entityId = "";
+  let componentId = "";
+  if (typeof detail === "object" && detail !== null) {
+    const value = detail as Record<string, unknown>;
+    entityId = String(value.entityId ?? "").trim();
+    componentId = String(value.componentId ?? "").trim();
+  }
+  if (!entityId || !componentId) {
+    for (const mention of mentionsOf(flag)) {
+      if (!entityId) entityId = String(mention.entityId ?? "").trim();
+      if (!componentId) componentId = String(mention.componentId ?? "").trim();
+    }
+  }
+  return {entityId, componentId};
+};
+
+const sameEntity = (
   incident: RadioIncident,
   flag: flagRepository.FlagRecord,
 ): boolean => {
-  const detail = flag.sourceDetail;
-  const label = (
-    typeof detail === "object" &&
-    detail !== null &&
-    typeof detail.matchedLabel === "string"
-  ) ? detail.matchedLabel : "";
-  const left = normalise(String(incident.matchedLabel ?? ""));
-  const right = normalise(label);
-  return left !== "" && right !== "" && left === right;
+  const incidentEntity = String(incident.entityId ?? "").trim();
+  const incidentComponent = String(incident.componentId ?? "").trim();
+  const flagIds = flagIdentity(flag);
+  if (
+    incidentComponent &&
+    flagIds.componentId &&
+    incidentComponent === flagIds.componentId
+  ) {
+    return true;
+  }
+  if (
+    incidentEntity &&
+    flagIds.entityId &&
+    incidentEntity === flagIds.entityId
+  ) {
+    return true;
+  }
+  const incidentStructural = Boolean(incidentEntity || incidentComponent);
+  const flagStructural = Boolean(flagIds.entityId || flagIds.componentId);
+  if (incidentStructural && flagStructural) return false;
+  return true;
 };
 
 const closest = (
@@ -269,6 +311,7 @@ const findMatch = async (
     (flag) =>
       flag.type === type &&
       lastSeen(flag) >= now - dedupeWindow(type) &&
+      sameEntity(incident, flag) &&
       withinMeters(incident, flag, dedupeRadius(type)),
   );
   if (sameType.length > 0) {
@@ -280,7 +323,7 @@ const findMatch = async (
     (flag) =>
       flag.type === type &&
       lastSeen(flag) >= now - dedupeWindow(type) &&
-      labelMatches(incident, flag) &&
+      sameEntity(incident, flag) &&
       withinMeters(incident, flag, CORRIDOR_METERS),
   );
   if (corridor.length > 0) {
@@ -350,12 +393,10 @@ const findRepeatMatch = async (
       flag.type === type &&
       isActive(flag) &&
       lastSeen(flag) >= now - (REPEAT_MS[type] ?? 0) &&
+      sameEntity(incident, flag) &&
       (
         withinMeters(incident, flag, dedupeRadius(type)) ||
-        (
-          labelMatches(incident, flag) &&
-          withinMeters(incident, flag, CORRIDOR_METERS)
-        )
+        withinMeters(incident, flag, CORRIDOR_METERS)
       ),
   );
   return closest(incident, candidates) ?? null;
@@ -376,6 +417,14 @@ const mentionFor = (
   severity: type === "CONGESTION" ? severity : null,
   quote: incident.quote ?? null,
   matchedLabel: incident.matchedLabel ?? null,
+  entityId: incident.entityId ?? null,
+  componentId: incident.componentId ?? null,
+  trafficRelevant: incident.trafficRelevant ?? null,
+  resolverVersion: incident.resolverVersion ?? null,
+  matchMethod: incident.matchMethod ?? null,
+  matchScore: incident.matchScore ?? null,
+  matchMargin: incident.matchMargin ?? null,
+  collisionCount: incident.collisionCount ?? null,
 });
 
 const ingestKey = (
@@ -388,7 +437,9 @@ const ingestKey = (
     source.segment ?? "",
     source.heardAt ?? "",
     type,
-    normalise(String(incident.matchedLabel ?? incident.quote ?? "")),
+    String(incident.componentId ?? "").trim() ||
+      String(incident.entityId ?? "").trim() ||
+      normalise(String(incident.matchedLabel ?? incident.quote ?? "")),
     incident.lat.toFixed(5),
     incident.lng.toFixed(5),
   ];
@@ -620,6 +671,7 @@ const publishRadio = async ({
   let duplicates = 0;
   let cleared = 0;
   let skipped = 0;
+  let quarantined = 0;
   let touched = 0;
   const ordered = [...incidents].sort(
     (first, second) =>
@@ -629,6 +681,19 @@ const publishRadio = async ({
 
   for (const incident of ordered) {
     const type = String(incident.type ?? "").toUpperCase();
+    const reason = quarantineReason(incident);
+    if (reason !== null) {
+      quarantined += 1;
+      console.warn(JSON.stringify({
+        event: "radio_publish_quarantined",
+        reason,
+        label: incident.matchedLabel ?? null,
+        entityId: incident.entityId ?? null,
+        componentId: incident.componentId ?? null,
+        kind: incident.kind ?? null,
+        locationPrecision: incident.locationPrecision ?? null,
+      }));
+    }
     if (!publishableIncident(type, incident)) {
       skipped += 1;
       continue;
@@ -726,6 +791,14 @@ const publishRadio = async ({
         matchedLabel: incident.matchedLabel ?? null,
         kind: incident.kind ?? null,
         locationPrecision: incident.locationPrecision ?? null,
+        entityId: incident.entityId ?? null,
+        componentId: incident.componentId ?? null,
+        trafficRelevant: incident.trafficRelevant ?? null,
+        resolverVersion: incident.resolverVersion ?? null,
+        matchMethod: incident.matchMethod ?? null,
+        matchScore: incident.matchScore ?? null,
+        matchMargin: incident.matchMargin ?? null,
+        collisionCount: incident.collisionCount ?? null,
         mentions: [mention],
         stations: source.station ? [source.station] : [],
         sourceCount: source.station ? 1 : 0,
@@ -751,7 +824,7 @@ const publishRadio = async ({
       hazardCount += 1;
     }
   }
-  return {published, duplicates, cleared, skipped, touched};
+  return {published, duplicates, cleared, skipped, touched, quarantined};
 };
 
 export {publishRadio, type RadioIncident, type RadioSource};

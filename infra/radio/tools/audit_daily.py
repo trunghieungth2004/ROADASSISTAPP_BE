@@ -53,7 +53,7 @@ def haversine_meters(
 
 def _geo_summary(root: str, recent: list[dict], records: list[dict]) -> dict:
     boundary = load_hcmc_boundary(
-        boundary_path_for(os.path.join(root, "data", "hcmc_gazetteer.json"))
+        os.path.join(root, "data", "hcmc_boundary.json")
     )
     if boundary is None:
         return {
@@ -209,6 +209,317 @@ def _geo_summary(root: str, recent: list[dict], records: list[dict]) -> dict:
     }
 
 
+def _cluster_records(
+    records: list[dict],
+    threshold_meters: float,
+) -> list[list[dict]]:
+    clusters: list[list[dict]] = []
+    for record in records:
+        lat = record.get("lat")
+        lng = record.get("lng")
+        if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
+            continue
+        placed = False
+        for cluster in clusters:
+            if any(
+                haversine_meters(
+                    float(lat),
+                    float(lng),
+                    float(other["lat"]),
+                    float(other["lng"]),
+                )
+                <= threshold_meters
+                for other in cluster
+            ):
+                cluster.append(record)
+                placed = True
+                break
+        if not placed:
+            clusters.append([record])
+    return clusters
+
+
+def _centroid(records: list[dict]) -> tuple[float, float]:
+    return (
+        sum(float(record["lat"]) for record in records) / len(records),
+        sum(float(record["lng"]) for record in records) / len(records),
+    )
+
+
+def _ledger_summary(
+    records: list[dict],
+    boundary,
+) -> dict:
+    states = Counter(
+        str(record.get("candidateState") or "unknown")
+        for record in records
+    )
+    active = [
+        record for record in records
+        if record.get("candidateState") in {"confirmed", "watch"}
+    ]
+    confirmed = [
+        record for record in records
+        if record.get("candidateState") == "confirmed"
+    ]
+
+    def inside(record: dict) -> bool:
+        lat = record.get("lat")
+        lng = record.get("lng")
+        if (
+            boundary is None
+            or not isinstance(lat, (int, float))
+            or not isinstance(lng, (int, float))
+        ):
+            return True
+        return boundary.contains(float(lat), float(lng))
+
+    def clean(record: dict) -> dict:
+        return {
+            "seq": record.get("seq"),
+            "ts": record.get("ts"),
+            "label": record.get("matchedLabel"),
+            "kind": record.get("kind"),
+            "precision": record.get("locationPrecision"),
+            "state": record.get("candidateState"),
+            "entityId": record.get("entityId"),
+            "componentId": record.get("componentId"),
+            "lat": record.get("lat"),
+            "lng": record.get("lng"),
+        }
+
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for record in active:
+        entity_id = str(record.get("entityId") or "").strip()
+        component_id = str(record.get("componentId") or "").strip()
+        label = hotspots.normalise(str(record.get("matchedLabel") or ""))
+        if entity_id or component_id:
+            key = ("entity", component_id or entity_id)
+        elif label:
+            key = ("label", label)
+        else:
+            continue
+        groups[key].append(record)
+    outliers: list[dict] = []
+    for (kind, key), group in groups.items():
+        if len(group) < 2:
+            continue
+        clusters = _cluster_records(group, 20000.0)
+        if len(clusters) < 2:
+            continue
+        clusters.sort(
+            key=lambda cluster: (
+                -len(cluster),
+                -sum(
+                    1 for item in cluster
+                    if item.get("candidateState") == "confirmed"
+                ),
+                min(int(item.get("seq") or 0) for item in cluster),
+            )
+        )
+        main_points = [
+            (float(item["lat"]), float(item["lng"]))
+            for item in clusters[0]
+            if isinstance(item.get("lat"), (int, float))
+            and isinstance(item.get("lng"), (int, float))
+        ]
+        if not main_points:
+            continue
+        main_centroid = _centroid(clusters[0])
+        for cluster in clusters[1:]:
+            cluster_centroid = _centroid(cluster)
+            if (
+                haversine_meters(
+                    main_centroid[0],
+                    main_centroid[1],
+                    cluster_centroid[0],
+                    cluster_centroid[1],
+                )
+                <= 20000.0
+            ):
+                continue
+            for item in cluster:
+                distance = min(
+                    haversine_meters(
+                        float(item["lat"]),
+                        float(item["lng"]),
+                        point[0],
+                        point[1],
+                    )
+                    for point in main_points
+                )
+                outliers.append({
+                    **clean(item),
+                    "groupKind": kind,
+                    "groupKey": key,
+                    "distanceToMainMeters": round(distance, 1),
+                    "mainClusterSize": len(clusters[0]),
+                    "minorityClusterSize": len(cluster),
+                })
+    outliers.sort(
+        key=lambda item: item["distanceToMainMeters"],
+        reverse=True,
+    )
+    outside_active = [
+        clean(record) for record in active
+        if not inside(record)
+    ]
+    missing_metadata = [
+        clean(record) for record in confirmed
+        if not record.get("entityId")
+        or not record.get("componentId")
+        or not record.get("resolverVersion")
+    ]
+    quarantined = [
+        {
+            **clean(record),
+            "reason": record.get("quarantineReason"),
+        }
+        for record in records
+        if record.get("candidateState") == "quarantined"
+    ]
+    backfill_methods = Counter(
+        str((record.get("backfill") or {}).get("method") or "none")
+        for record in records
+    )
+    resolver_versions = Counter(
+        str(record.get("resolverVersion") or "none")
+        for record in records
+    )
+    return {
+        "raw": len(records),
+        "backfillMethods": dict(backfill_methods),
+        "resolverVersions": dict(resolver_versions),
+        "coordinateSnapCount": int(backfill_methods.get("coordinate_snap") or 0),
+        "overrideMethodCount": int(backfill_methods.get("override") or 0),
+        "states": dict(states),
+        "confirmed": len(confirmed),
+        "active": len(active),
+        "quarantinedCount": len(quarantined),
+        "quarantined": quarantined[:30],
+        "outsideBoundaryActive": outside_active[:30],
+        "outsideBoundaryActiveCount": len(outside_active),
+        "missingEntityMetadataCount": len(missing_metadata),
+        "missingEntityMetadata": missing_metadata[:30],
+        "crossScopeOutliers": outliers[:50],
+        "crossScopeOutlierCount": len(outliers),
+    }
+
+
+def _load_ledger_file(path: str) -> list[dict]:
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def _override_summary(
+    records: list[dict],
+    overrides: dict[int, dict],
+) -> dict:
+    by_seq = {
+        int(record.get("seq") or 0): record
+        for record in records
+        if record.get("seq") is not None
+    }
+    actions = Counter()
+    aligned = Counter()
+    failures = []
+    distances = []
+    for key, override in (overrides or {}).items():
+        try:
+            seq = int(key)
+        except (TypeError, ValueError):
+            continue
+        action = str(override.get("action") or "").strip().lower()
+        if not action:
+            continue
+        actions[action] += 1
+        record = by_seq.get(seq)
+        if record is None:
+            failures.append({
+                "seq": seq,
+                "action": action,
+                "reason": "missing_record",
+            })
+            continue
+        if action == "reject":
+            if (
+                record.get("overrideReject")
+                or record.get("candidateState") == "rejected"
+            ):
+                aligned[action] += 1
+            else:
+                failures.append({
+                    "seq": seq,
+                    "action": action,
+                    "reason": "not_rejected",
+                    "state": record.get("candidateState"),
+                })
+        elif action == "relocate":
+            try:
+                distance = haversine_meters(
+                    float(override.get("lat")),
+                    float(override.get("lng")),
+                    float(record.get("lat")),
+                    float(record.get("lng")),
+                )
+            except (TypeError, ValueError):
+                failures.append({
+                    "seq": seq,
+                    "action": action,
+                    "reason": "missing_coordinates",
+                })
+                continue
+            distances.append(distance)
+            if distance <= 100.0:
+                aligned[action] += 1
+            else:
+                failures.append({
+                    "seq": seq,
+                    "action": action,
+                    "reason": "coordinate_mismatch",
+                    "distanceMeters": round(distance, 1),
+                })
+        elif action == "keep":
+            if (
+                record.get("overrideAction") == "keep"
+                and record.get("candidateState") != "rejected"
+                and record.get("lat") is not None
+                and record.get("lng") is not None
+            ):
+                aligned[action] += 1
+            else:
+                failures.append({
+                    "seq": seq,
+                    "action": action,
+                    "reason": "keep_not_preserved",
+                    "state": record.get("candidateState"),
+                })
+    distances.sort()
+    return {
+        "total": sum(actions.values()),
+        "actions": dict(actions),
+        "aligned": dict(aligned),
+        "failed": len(failures),
+        "failures": failures[:30],
+        "relocateDistanceMeters": {
+            "count": len(distances),
+            "median": round(distances[len(distances) // 2], 1) if distances else None,
+            "max": round(max(distances), 1) if distances else None,
+        },
+    }
+
+
 def build(root: str, days: int, timezone_name: str) -> dict:
     zone = local_zone(timezone_name)
     now = datetime.now(zone)
@@ -305,6 +616,24 @@ def build(root: str, days: int, timezone_name: str) -> dict:
         if gap.get("kind") == "capture_gap"
     ]
     geo = _geo_summary(root, recent, records)
+    boundary = load_hcmc_boundary(
+        os.path.join(root, "data", "hcmc_boundary.json")
+    )
+    ledger = _ledger_summary(records, boundary)
+    overrides = {}
+    overrides_path = os.path.join(runtime, "location-overrides.json")
+    try:
+        with open(overrides_path, encoding="utf-8") as handle:
+            raw_overrides = json.load(handle)
+        if isinstance(raw_overrides, dict):
+            overrides = raw_overrides
+    except (OSError, json.JSONDecodeError):
+        overrides = {}
+    file_records = _load_ledger_file(os.path.join(runtime, "incidents.jsonl"))
+    ledger["fileRecords"] = len(file_records)
+    ledger["projectedRecords"] = len(records)
+    override_report = _override_summary(file_records or records, overrides)
+    ledger["overrideAlignment"] = override_report
     return {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "window": {
@@ -319,6 +648,7 @@ def build(root: str, days: int, timezone_name: str) -> dict:
             "watch": states.get("watch", 0),
             "duplicate": states.get("duplicate", 0),
             "rejected": states.get("rejected", 0),
+            "quarantined": states.get("quarantined", 0),
             "outOfScope": states.get("out_of_scope", 0),
             "fallback": len(fallback),
             "precisionNone": len(precision_none),
@@ -334,12 +664,25 @@ def build(root: str, days: int, timezone_name: str) -> dict:
             "geoOutsideRegionQuotes": geo.get("outsideRegionQuoteCount", 0),
             "geoNonLocationLabels": geo.get("nonLocationLabelCount", 0),
             "ledgerConfirmedPrecisionNone": geo.get("ledgerConfirmedPrecisionNone", 0),
+            "ledgerRaw": ledger.get("raw", 0),
+            "ledgerFileRecords": ledger.get("fileRecords", 0),
+            "ledgerProjectedRecords": ledger.get("projectedRecords", 0),
+            "ledgerConfirmed": ledger.get("confirmed", 0),
+            "ledgerQuarantined": ledger.get("quarantinedCount", 0),
+            "ledgerCrossScopeOutliers": ledger.get("crossScopeOutlierCount", 0),
+            "ledgerMissingEntityMetadata": ledger.get("missingEntityMetadataCount", 0),
+            "ledgerOutsideBoundaryActive": ledger.get("outsideBoundaryActiveCount", 0),
+            "overrideTotal": override_report.get("total", 0),
+            "overrideFailed": override_report.get("failed", 0),
+            "ledgerCoordinateSnap": ledger.get("coordinateSnapCount", 0),
+            "ledgerOverrideMethod": ledger.get("overrideMethodCount", 0),
         },
         "multiLocation": multi_location,
         "sameResponseCollapses": collapses,
         "fallback": fallback,
         "precisionNone": precision_none,
         "geo": geo,
+        "ledger": ledger,
         "coverage": {
             "host": coverage_report.get("host"),
             "sources": [
@@ -446,6 +789,45 @@ def render(report: dict) -> str:
             lines.append(
                 f"  {item['label']} {item['spanMeters']}m "
                 f"{item['records']} records"
+            )
+    summary = report.get("summary") or {}
+    if summary.get("ledgerCrossScopeOutliers") or summary.get("ledgerQuarantined"):
+        lines.append("")
+        lines.append(
+            f"ledger raw {summary.get('ledgerRaw')} "
+            f"file {summary.get('ledgerFileRecords')} "
+            f"projected {summary.get('ledgerProjectedRecords')} "
+            f"confirmed {summary.get('ledgerConfirmed')} "
+            f"quarantined {summary.get('ledgerQuarantined')} "
+            f"cross-scope outliers {summary.get('ledgerCrossScopeOutliers')} "
+            f"missing metadata {summary.get('ledgerMissingEntityMetadata')} "
+            f"coordinate-snap {summary.get('ledgerCoordinateSnap')} "
+            f"override-method {summary.get('ledgerOverrideMethod')}"
+        )
+    override = (report.get("ledger") or {}).get("overrideAlignment") or {}
+    if override.get("total"):
+        lines.append("")
+        lines.append(
+            f"overrides total {override.get('total')} "
+            f"aligned {sum((override.get('aligned') or {}).values())} "
+            f"failed {override.get('failed')}"
+        )
+    ledger = report.get("ledger") or {}
+    if ledger.get("crossScopeOutliers"):
+        lines.append("")
+        lines.append("cross-scope outliers")
+        for item in ledger.get("crossScopeOutliers", [])[:15]:
+            lines.append(
+                f"  #{item['seq']} {item['label']} {item['state']} "
+                f"{item['lat']:.5f},{item['lng']:.5f} "
+                f"{item['distanceToMainMeters']}m from main"
+            )
+    if ledger.get("quarantined"):
+        lines.append("")
+        lines.append("quarantined records")
+        for item in ledger.get("quarantined", [])[:10]:
+            lines.append(
+                f"  #{item['seq']} {item['label']} {item['reason']}"
             )
     return "\n".join(lines)
 

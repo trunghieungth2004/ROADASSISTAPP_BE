@@ -1,6 +1,7 @@
 import {AppError} from "../../utils/errors";
 
 type Candidate = {
+  id?: string | null;
   name: string;
 };
 
@@ -12,10 +13,14 @@ const INCIDENT_SCHEMA = {
       enum: ["FLOOD", "ACCIDENT", "OBSTRUCTION", "CONGESTION"],
     },
     roadText: {type: "string"},
+    candidateId: {type: "string"},
     locationText: {type: "string"},
     fromText: {type: "string"},
     toText: {type: "string"},
+    nearText: {type: "string"},
+    directionText: {type: "string"},
     landmarkText: {type: "string"},
+    localityText: {type: "string"},
     evidenceQuote: {type: "string"},
     confidence: {type: "number", minimum: 0, maximum: 1},
     cleared: {type: "boolean"},
@@ -37,11 +42,8 @@ const SCHEMA = {
 };
 const SYSTEM = `Bạn là bộ lọc sự cố giao thông radio TP.HCM. Trả về JSON theo schema.
 Chỉ true nếu có sự cố thực tế đang xảy ra tại TP.HCM hiện tại với địa điểm cụ thể.
-Bản tin có thể xen kẽ Hà Nội hoặc tỉnh/thành khác; bỏ qua các đoạn nói về
-Hà Nội, Hải Phòng, Đà Nẵng, Cần Thơ hoặc mốc ngoài TP.HCM như Cầu Thăng Long,
-Cầu Thanh Trì, Cầu Chương Dương, Cầu Vĩnh Tuy, Sân bay Nội Bài, Sông Hồng,
-Hà Đông, Long Biên, Thạch Bàn, Cổ Linh, Đàm Quang Trung, Xã Đàn, Lĩnh Nam,
-kể cả khi tên đường trùng với đường ở TP.HCM.
+Bản tin có thể xen kẽ tỉnh/thành khác; bỏ qua các đoạn nói về địa danh nằm
+ngoài TP.HCM hiện tại, kể cả khi tên đường trùng với đường ở TP.HCM.
 Không loại địa điểm chỉ vì tên tỉnh cũ Bình Dương, Bà Rịa–Vũng Tàu hoặc
 tên đường/cầu nằm trong hay cắt qua TP.HCM hiện tại.
 Nếu bản tin có tai nạn/ngập/chắn đường, chọn đúng loại gốc, không chọn CONGESTION phụ.
@@ -54,8 +56,16 @@ Không gộp nhiều địa điểm vào một object.
 roadText là tên đường/cầu/ngã tư chính, không dùng tên phường/quận.
 Nếu bản tin nêu đoạn giữa hai mốc ('từ A đến B', 'từ A hướng về B',
 'giữa A và B'), điền fromText và toText bằng hai mốc.
+nearText là mốc dùng 'gần', 'cạnh', 'ngay chân', 'trước', 'sau', 'đối diện'.
+directionText chỉ là hướng di chuyển như 'hướng đi Tây Ninh', 'hướng về
+Đồng Nai'; không dùng directionText làm địa điểm sự cố. Nếu mốc là giao lộ
+hoặc đường cụ thể trên tuyến thì đưa vào toText hoặc landmarkText.
+landmarkText là mốc cụ thể khác không phải đầu/cuối đoạn.
+localityText là phường/xã/quận/huyện/tỉnh/thành phố hoặc tên tỉnh cũ như
+Bình Dương, Bà Rịa–Vũng Tàu, TP.HCM nếu bản tin nêu rõ.
 Nếu chỉ nêu một mốc giao cắt, điền landmarkText.
 Không đặt tên đường chính vào fromText/toText.
+Mọi trường manh mối phải được lấy từ evidenceQuote hoặc câu liền kề.
 Nếu có danh sách ứng viên, chọn đúng tên ứng viên làm roadText.
 locationText là roadText kèm mốc giao lộ/hướng đi nếu có.
 evidenceQuote phải là đoạn nguyên văn trong bản tin, không diễn giải.
@@ -110,7 +120,11 @@ const promptFor = (
 ): string => {
   const names = candidates
     .slice(0, 10)
-    .map((candidate) => candidate.name)
+    .map((candidate) =>
+      candidate.id ?
+        `${candidate.name} [id=${candidate.id}]` :
+        candidate.name,
+    )
     .filter(Boolean);
   const lines = [];
   if (names.length > 0) {
@@ -205,10 +219,14 @@ const callCloudflare = async (
   const incidents = rawIncidents.map((item) => ({
     type: item.type,
     roadText: item.roadText,
+    candidateId: item.candidateId,
     locationText: item.locationText,
     fromText: item.fromText,
     toText: item.toText,
+    nearText: item.nearText,
+    directionText: item.directionText,
     landmarkText: item.landmarkText,
+    localityText: item.localityText,
     evidenceQuote: item.evidenceQuote,
     confidence: item.confidence,
     cleared: item.cleared === true,
@@ -217,10 +235,14 @@ const callCloudflare = async (
     incidents.push({
       type: parsed.type,
       roadText: parsed.roadText,
+      candidateId: parsed.candidateId,
       locationText: parsed.locationText,
       fromText: parsed.fromText,
       toText: parsed.toText,
+      nearText: parsed.nearText,
+      directionText: parsed.directionText,
       landmarkText: parsed.landmarkText,
+      localityText: parsed.localityText,
       evidenceQuote: parsed.evidenceQuote,
       confidence: parsed.confidence,
       cleared: parsed.cleared === true,

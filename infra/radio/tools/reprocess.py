@@ -8,7 +8,11 @@ from app.asr import AsrEngine
 from app.capture import segment_start, segment_timing
 from app.config import load_settings
 from app.gate import TrafficGate
-from app.geocode import HCMC_BOUNDS, Gazetteer
+from app.geocode import (
+    HCMC_BOUNDS,
+    load_gazetteer,
+    resolve_gazetteer_path,
+)
 from app.remote_extract import build_extractor
 from app.sources import load_sources
 
@@ -67,7 +71,10 @@ def main() -> None:
         sources = [source for source in sources if source.id == args.source]
     if not sources:
         raise SystemExit("no matching source")
-    gazetteer = Gazetteer(settings.gazetteer_path, HCMC_BOUNDS)
+    gazetteer = load_gazetteer(
+        resolve_gazetteer_path(settings.gazetteer_path),
+        HCMC_BOUNDS,
+    )
     asr = AsrEngine(settings)
     directory = os.path.join(settings.data_dir, "audit")
     os.makedirs(directory, exist_ok=True)

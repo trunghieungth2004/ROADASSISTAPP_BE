@@ -16,6 +16,7 @@ RUN apt-get update \
         ffmpeg \
         libgomp1 \
         libsndfile1 \
+        libsqlite3-mod-spatialite \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
 
@@ -33,6 +34,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY app /app/app
 COPY data /app/data
+COPY scripts /app/scripts
 COPY tools /app/tools
 
 RUN useradd --create-home --shell /usr/sbin/nologin radio \

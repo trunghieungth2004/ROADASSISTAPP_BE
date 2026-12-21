@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist watch map tiles sync
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/infra/watch-tiles/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/roadassist-watch-tiles
+ExecStart=/usr/bin/python3 /home/archlinux/roadassist-watch-tiles/pi/watch_tiles_sync.py --root /home/archlinux/roadassist-watch-tiles --manifest-url __MANIFEST_URL__ --keep 2
+Nice=10
+IOSchedulingClass=idle

@@ -1,6 +1,8 @@
 import logging
+import math
 import os
 import time
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Any
 
@@ -10,12 +12,32 @@ from .config import Settings
 from .dedupe import TranscriptDeduper
 from .extract import Extractor, usable_matches
 from .gate import GateDecision, TrafficGate
-from .geocode import Gazetteer, component_span_meters
+from .geocode import component_span_meters
 from .transcripts import TranscriptStore
 
 
 LOGGER = logging.getLogger("radio.extract")
 RETRY_ATTEMPTS = 1
+COMPONENT_SPAN_MAX_METERS = 500000.0
+
+
+def _sample_points(points, limit: int = 100):
+    if len(points) <= limit:
+        return list(points)
+    if limit <= 1:
+        return [points[0]]
+    step = (len(points) - 1) / (limit - 1)
+    return [points[round(index * step)] for index in range(limit)]
+
+
+def _bounded_span(value: Any) -> float:
+    try:
+        span = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(span):
+        return 0.0
+    return max(0.0, min(span, COMPONENT_SPAN_MAX_METERS))
 
 
 def _retry_attempts() -> int:
@@ -56,7 +78,7 @@ class RemoteExtractor:
     def __init__(
         self,
         settings: Settings,
-        gazetteer: Gazetteer,
+        gazetteer: Any,
         source_id: str = "voh3",
         gate: TrafficGate | None = None,
         store: TranscriptStore | None = None,
@@ -72,11 +94,25 @@ class RemoteExtractor:
             "gemini": self._new_provider_stats(),
             "cloudflare": self._new_provider_stats(),
         }
+        self._provider_latency: dict[str, deque[float]] = {
+            "gemini": deque(maxlen=200),
+            "cloudflare": deque(maxlen=200),
+        }
         self._fallback_stats: dict[str, Any] = {
             "total": 0,
             "byReason": {},
             "lastAt": None,
+            "lastReason": None,
         }
+        self._resolver_stats: dict[str, Any] = {
+            "engine": "spatialite",
+            "lastSuccessAt": None,
+            "lastError": None,
+            "lastLatencyMs": None,
+            "latencyMsP50": None,
+            "latencyMsP95": None,
+        }
+        self._resolver_latency: deque[float] = deque(maxlen=200)
 
     @staticmethod
     def _new_provider_stats() -> dict[str, Any]:
@@ -86,19 +122,50 @@ class RemoteExtractor:
             "failures": 0,
             "lastSuccessAt": None,
             "lastError": None,
+            "timeouts": 0,
+            "rateLimited": 0,
+            "httpErrors": 0,
+            "networkErrors": 0,
+            "errorsByType": {},
+            "lastLatencyMs": None,
+            "latencyMsP50": None,
+            "latencyMsP95": None,
         }
+
+    @staticmethod
+    def _percentile(values: deque[float], fraction: float) -> float | None:
+        if not values:
+            return None
+        ordered = sorted(values)
+        index = min(
+            len(ordered) - 1,
+            max(0, int(round((len(ordered) - 1) * fraction))),
+        )
+        return round(float(ordered[index]), 1)
 
     def _record_provider(
         self,
         provider: str,
         success: bool,
         error: str | None = None,
+        *,
+        latency_ms: float | None = None,
+        category: str | None = None,
     ) -> None:
         stats = self._provider_stats.setdefault(
             provider,
             self._new_provider_stats(),
         )
         stats["calls"] += 1
+        if latency_ms is not None:
+            samples = self._provider_latency.setdefault(
+                provider,
+                deque(maxlen=200),
+            )
+            samples.append(float(latency_ms))
+            stats["lastLatencyMs"] = round(float(latency_ms), 1)
+            stats["latencyMsP50"] = self._percentile(samples, 0.5)
+            stats["latencyMsP95"] = self._percentile(samples, 0.95)
         if success:
             stats["success"] += 1
             stats["lastSuccessAt"] = datetime.now(timezone.utc).isoformat()
@@ -106,6 +173,17 @@ class RemoteExtractor:
         else:
             stats["failures"] += 1
             stats["lastError"] = error
+            if category:
+                errors = stats.setdefault("errorsByType", {})
+                errors[category] = int(errors.get(category) or 0) + 1
+                if category == "timeout":
+                    stats["timeouts"] += 1
+                elif category == "rate_limited":
+                    stats["rateLimited"] += 1
+                elif category.startswith("http_"):
+                    stats["httpErrors"] += 1
+                elif category == "network":
+                    stats["networkErrors"] += 1
 
     def _record_fallback(self, reason: str) -> None:
         self._fallback_stats["total"] = int(
@@ -116,6 +194,7 @@ class RemoteExtractor:
         self._fallback_stats["lastAt"] = datetime.now(
             timezone.utc
         ).isoformat()
+        self._fallback_stats["lastReason"] = reason
 
     def health(self) -> dict[str, Any]:
         return {
@@ -137,6 +216,7 @@ class RemoteExtractor:
                 "byReason": dict(self._fallback_stats.get("byReason") or {}),
                 "lastAt": self._fallback_stats.get("lastAt"),
             },
+            "resolver": dict(self._resolver_stats),
             "gate": self.gate.health(),
             "dedupe": self.deduper.health(),
             "transcripts": self.store.stats(self.source_id),
@@ -175,33 +255,54 @@ class RemoteExtractor:
 
     def _candidates(self, transcript: str) -> list[dict[str, Any]]:
         matches = usable_matches(self.gazetteer.match(transcript, 40), 20)
-        return [
-            {
-                "name": match.entry.name,
-                "aliases": list(match.entry.aliases[:8]),
-                "lat": match.entry.lat,
-                "lng": match.entry.lng,
-                "kind": match.entry.kind,
+        result = []
+        for match in matches:
+            entry = match.entry
+            span = entry.span_meters
+            if span <= 0.0 and entry.component_count() > 1:
+                span = component_span_meters(entry.components)
+            span = _bounded_span(span)
+            entity_ids = list(dict.fromkeys(
+                value for value in entry.entity_ids if value
+            ))
+            component_ids = list(dict.fromkeys(
+                value for value in entry.component_ids if value
+            ))
+            result.append({
+                "id": entity_ids[0] if len(entity_ids) == 1 else None,
+                "name": entry.name,
+                "aliases": list(entry.aliases[:8]),
+                "lat": entry.lat,
+                "lng": entry.lng,
+                "kind": entry.kind,
                 "points": [
-                    [lat, lng] for lat, lng in match.entry.points[:100]
+                    [lat, lng]
+                    for lat, lng in _sample_points(entry.points, 100)
                 ],
                 "components": [
-                    [[lat, lng] for lat, lng in component[:100]]
-                    for component in match.entry.components[:60]
+                    [
+                        [lat, lng]
+                        for lat, lng in _sample_points(component, 100)
+                    ]
+                    for component in entry.components[:60]
                 ],
-                "ambiguous": match.entry.ambiguous,
-                "generic": match.entry.generic,
-                "inHcmc": match.entry.in_hcmc,
-                "manual": match.entry.manual,
-                "componentCount": match.entry.component_count(),
-                "componentSpanMeters": (
-                    round(component_span_meters(match.entry.components), 1)
-                    if match.entry.component_count() > 1
-                    else 0.0
+                "entityIds": entity_ids,
+                "componentIds": component_ids,
+                "componentScopes": [
+                    list(scope)
+                    for scope in entry.component_scopes[:60]
+                ],
+                "ambiguous": entry.ambiguous,
+                "generic": entry.generic,
+                "inHcmc": entry.in_hcmc,
+                "manual": entry.manual,
+                "componentCount": entry.component_count(),
+                "componentSpanMeters": round(span, 1),
+                "trafficRelevant": bool(
+                    getattr(entry, "traffic_relevant", True)
                 ),
-            }
-            for match in matches
-        ]
+            })
+        return result
 
     def _record(
         self,
@@ -245,6 +346,9 @@ class RemoteExtractor:
                         "incidents": result.get("incidents"),
                         "engine": result.get("engine"),
                         "fallbackReason": result.get("fallbackReason"),
+                        "latencyMs": result.get("latencyMs"),
+                        "resolverLatencyMs": result.get("resolverLatencyMs"),
+                        "telemetry": result.get("telemetry"),
                     }
                 ),
                 "error": error,
@@ -444,11 +548,24 @@ class RemoteExtractor:
             "transcript": transcript,
             "candidates": candidates,
         }
+        request_started = time.monotonic()
         try:
             response = _post_with_retry(self.settings, body)
         except httpx.HTTPError as error:
+            latency_ms = (time.monotonic() - request_started) * 1000.0
             LOGGER.warning("radio extract API unreachable: %s", error)
-            self._record_provider("gemini", False, str(error))
+            category = (
+                "timeout"
+                if isinstance(error, httpx.TimeoutException)
+                else "network"
+            )
+            self._record_provider(
+                "gemini",
+                False,
+                str(error),
+                latency_ms=latency_ms,
+                category=category,
+            )
             self.gate.record(True, gate.shadow)
             result = self._skipped(
                 "radio extract API unreachable",
@@ -458,6 +575,8 @@ class RemoteExtractor:
                 gate.shadow,
                 gate.reason,
             )
+            result["latencyMs"] = round(latency_ms, 1)
+            result["errorCategory"] = category
             self._record(
                 source,
                 transcript,
@@ -468,9 +587,16 @@ class RemoteExtractor:
                 timing=timing,
             )
             return result
+        latency_ms = (time.monotonic() - request_started) * 1000.0
         if response.status_code == 429:
             LOGGER.warning("radio extract API rate limited")
-            self._record_provider("gemini", False, "rate limited")
+            self._record_provider(
+                "gemini",
+                False,
+                "rate limited",
+                latency_ms=latency_ms,
+                category="rate_limited",
+            )
             cooldown = int(self.settings.radio_extract_cooldown_seconds)
             if cooldown > 0:
                 self._cooldown_until = time.monotonic() + cooldown
@@ -483,6 +609,7 @@ class RemoteExtractor:
                 gate.shadow,
                 gate.reason,
             )
+            result["latencyMs"] = round(latency_ms, 1)
             self._record(
                 source,
                 transcript,
@@ -493,10 +620,17 @@ class RemoteExtractor:
             )
             return result
         if response.status_code >= 400:
+            status_category = (
+                "http_5xx" if response.status_code >= 500 else "http_4xx"
+            )
+            if response.status_code >= 500:
+                self._resolver_stats["lastError"] = f"HTTP {response.status_code}"
             self._record_provider(
                 "gemini",
                 False,
                 f"HTTP {response.status_code}",
+                latency_ms=latency_ms,
+                category=status_category,
             )
             self.gate.record(True, gate.shadow)
             self._record(
@@ -528,13 +662,35 @@ class RemoteExtractor:
             "decision": decision,
         }
         engine = str(data.get("provider") or "gemini")
+        resolver_engine = str(data.get("resolverEngine") or "spatialite")
+        self._resolver_stats["engine"] = resolver_engine
+        self._resolver_stats["lastSuccessAt"] = datetime.now(timezone.utc).isoformat()
+        self._resolver_stats["lastError"] = None
+        resolver_latency = data.get("resolverLatencyMs")
+        if isinstance(resolver_latency, (int, float)):
+            self._resolver_latency.append(float(resolver_latency))
+            self._resolver_stats["lastLatencyMs"] = round(
+                float(resolver_latency), 1
+            )
+            self._resolver_stats["latencyMsP50"] = self._percentile(
+                self._resolver_latency, 0.5
+            )
+            self._resolver_stats["latencyMsP95"] = self._percentile(
+                self._resolver_latency, 0.95
+            )
         fallback_reason = data.get("fallbackReason")
         if engine == "cloudflare" and isinstance(fallback_reason, str):
-            self._record_provider("gemini", False, fallback_reason)
+            self._record_provider(
+                "gemini",
+                False,
+                fallback_reason,
+                latency_ms=latency_ms,
+                category=f"fallback_{fallback_reason}",
+            )
             self._record_fallback(fallback_reason)
         elif isinstance(fallback_reason, str) and fallback_reason:
             self._record_fallback(fallback_reason)
-        self._record_provider(engine, True)
+        self._record_provider(engine, True, latency_ms=latency_ms)
         result = {
             "text": request["transcript"],
             "incidents": incidents,
@@ -546,6 +702,9 @@ class RemoteExtractor:
             "gate": gate.reason,
             "gemini_called": True,
             "fallbackReason": fallback_reason,
+            "latencyMs": round(latency_ms, 1),
+            "resolverLatencyMs": resolver_latency,
+            "telemetry": data.get("telemetry"),
         }
         self.gate.record(True, gate.shadow)
         if incidents or (
@@ -573,7 +732,7 @@ class RemoteExtractor:
 
 def build_extractor(
     settings: Settings,
-    gazetteer: Gazetteer,
+    gazetteer: Any,
     source_id: str = "voh3",
     gate: TrafficGate | None = None,
     store: TranscriptStore | None = None,

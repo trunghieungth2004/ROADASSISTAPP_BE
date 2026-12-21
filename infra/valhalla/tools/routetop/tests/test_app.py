@@ -114,6 +114,66 @@ class RoutetopAppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertIsInstance(app.screen, HelpScreen)
 
+    async def test_focus_detail_logs_and_help(self):
+        status = {"statusCode": 200, "latencyMs": 10, "body": {}, "error": None}
+        host = {"statusCode": 200, "body": {}, "error": None}
+        routes = {
+            "statusCode": 200,
+            "routes": [{
+                "id": "r1",
+                "lastSeenAt": "2026-12-19T00:00:00+00:00",
+                "createdAt": "2026-12-19T00:00:00+00:00",
+                "origin": {"lat": 10.7, "lng": 106.6},
+                "destination": {"lat": 10.8, "lng": 106.7},
+                "cached": False,
+                "routeCount": 1,
+                "primary": {
+                    "distanceMeters": 1000,
+                    "durationSeconds": 60,
+                    "source": "valhalla",
+                    "steps": [],
+                },
+            }],
+            "error": None,
+        }
+        remote = {"data": {}, "error": None}
+        with (
+            patch.object(routing_common, "status", return_value=status),
+            patch.object(routing_common, "host_health", return_value=host),
+            patch.object(routing_common, "recent_routes", return_value=routes),
+            patch.object(routing_common, "remote_probe", return_value=remote),
+            patch.object(routing_common, "container_logs", return_value={"text": "log line"}),
+        ):
+            app = RoutetopApp(
+                url="https://valhalla.example",
+                refresh_seconds=999,
+                host_url="http://host/health",
+                ssh_host="pi@example",
+                api_url="https://api.example",
+                api_secret="secret",
+            )
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.pause(0.7)
+                self.assertEqual(app.screen.focused.id, "routes-table")
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                self.assertIsInstance(app.screen, RouteScreen)
+                await pilot.press("escape")
+                await pilot.pause(0.3)
+                self.assertEqual(app.screen.focused.id, "routes-table")
+                await pilot.press("l")
+                await pilot.pause(0.4)
+                self.assertEqual(app.screen.focused.id, "logs-log")
+                await pilot.press("1")
+                await pilot.pause(0.3)
+                self.assertEqual(app.screen.focused.id, "routes-table")
+                await pilot.press("question_mark")
+                await pilot.pause(0.3)
+                self.assertIsInstance(app.screen, HelpScreen)
+                await pilot.press("escape")
+                await pilot.pause(0.3)
+                self.assertEqual(app.screen.focused.id, "routes-table")
+
     async def test_resource_layout_stacks_on_narrow_terminal(self):
         with patch.object(routing_common, "status", return_value={}):
             app = RoutetopApp(

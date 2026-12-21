@@ -492,9 +492,9 @@ gazetteer_manifest_url() {
 
 gazetteer_path() {
   if [ "$RADIO_GAZETTEER_SYNC" = "on" ]; then
-    printf '/data/gazetteer/current/hcmc_gazetteer.json'
+    printf '/data/gazetteer/current/hcmc_gazetteer.sqlite'
   else
-    printf '/app/data/hcmc_gazetteer.json'
+    printf '/app/data/hcmc_gazetteer.sqlite'
   fi
 }
 

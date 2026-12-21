@@ -7,10 +7,15 @@ import threading
 import unicodedata
 from collections import Counter, deque
 from datetime import datetime, timezone
+from typing import Any
 
 from .config import Settings
 from .geocode import HCMC_BOUNDS, boundary_path_for, haversine_meters, load_hcmc_boundary
-from .validation import is_non_location_label, outside_region_cue
+from .validation import (
+    is_non_location_label,
+    outside_region_cue,
+    structural_quarantine_reason,
+)
 
 
 LOGGER = logging.getLogger("radio.incidents")
@@ -166,6 +171,7 @@ def summarise(records: list[dict]) -> dict:
         "cleared": states["cleared"],
         "outOfScope": states["out_of_scope"],
         "rejected": states["rejected"],
+        "quarantined": states["quarantined"],
     }
 
 
@@ -240,6 +246,7 @@ class IncidentStore:
         record["overrideAction"] = action
         record["overrideReason"] = override.get("reason")
         if action == "relocate":
+            record.pop("overrideReject", None)
             record["lat"] = override.get("lat")
             record["lng"] = override.get("lng")
             if override.get("label"):
@@ -247,12 +254,16 @@ class IncidentStore:
             if override.get("kind"):
                 record["kind"] = override["kind"]
             record["locationPrecision"] = (
-                override.get("precision") or "regeocoded"
+                override.get("precision")
+                or record.get("locationPrecision")
+                or "regeocoded"
             )
         elif action == "reject":
             record["overrideReject"] = True
-        elif action == "keep" and override.get("precision"):
-            record["locationPrecision"] = override["precision"]
+        elif action == "keep":
+            record.pop("overrideReject", None)
+            if override.get("precision"):
+                record["locationPrecision"] = override["precision"]
 
     def _overrides_file_mtime(self) -> float | None:
         try:
@@ -384,6 +395,36 @@ class IncidentStore:
                     return False
         return True
 
+    @staticmethod
+    def _identity(record: dict) -> tuple[str, str]:
+        return (
+            str(record.get("entityId") or "").strip(),
+            str(record.get("componentId") or "").strip(),
+        )
+
+    @classmethod
+    def _has_structural_identity(cls, record: dict) -> bool:
+        entity_id, component_id = cls._identity(record)
+        return bool(entity_id or component_id)
+
+    @classmethod
+    def _same_entity(cls, left: dict, right: dict) -> bool:
+        left_entity, left_component = cls._identity(left)
+        right_entity, right_component = cls._identity(right)
+        if left_component and right_component:
+            return left_component == right_component
+        if left_entity and right_entity:
+            return left_entity == right_entity
+        left_label = _normalise(str(left.get("matchedLabel") or ""))
+        right_label = _normalise(str(right.get("matchedLabel") or ""))
+        if not left_label or not right_label:
+            return False
+        return (
+            left_label == right_label
+            or left_label in right_label
+            or right_label in left_label
+        )
+
     def _cluster_match(self, record: dict, prior: dict) -> bool:
         if not self._pair_match(record, prior):
             return False
@@ -413,18 +454,23 @@ class IncidentStore:
             str(record.get("quote") or ""),
             str(prior.get("quote") or ""),
         )
-        current = _normalise(str(record.get("matchedLabel") or ""))
-        previous_label = _normalise(str(prior.get("matchedLabel") or ""))
+        both_structural = (
+            self._has_structural_identity(record)
+            and self._has_structural_identity(prior)
+        )
+        same_entity = self._same_entity(record, prior)
         if (
-            record.get("segment") and
-            record.get("segment") == prior.get("segment") and
-            current and
-            previous_label and
-            current != previous_label
+            not both_structural
+            and record.get("segment")
+            and record.get("segment") == prior.get("segment")
+            and _normalise(str(record.get("matchedLabel") or ""))
+            != _normalise(str(prior.get("matchedLabel") or ""))
         ):
             return False
         if hazard and age <= HAZARD_QUOTE_MS and similarity >= QUOTE_SIMILARITY:
             return True
+        if both_structural and not same_entity:
+            return False
         segment = str(record.get("segmentId") or "")
         prior_segment = str(prior.get("segmentId") or "")
         if segment and segment == prior_segment:
@@ -446,32 +492,26 @@ class IncidentStore:
             similarity >= QUOTE_SIMILARITY
         ):
             return True
-        if not current or not previous_label:
+        if not same_entity:
             return False
-        same_label = (
-            current == previous_label or
-            current in previous_label or
-            previous_label in current
-        )
         if (
             incident_type == "CONGESTION" and
             distance <= 1000 and
             similarity >= QUOTE_SIMILARITY
         ):
             return True
-        if same_label:
-            if incident_type != prior_type and similarity < CORRIDOR_SIMILARITY:
-                return False
-            corridor = CORRIDOR_METERS.get(incident_type, CORRIDOR_METERS["ACCIDENT"])
-            if distance > corridor:
-                return False
-            return distance <= 1500 or similarity >= CORRIDOR_SIMILARITY
-        return False
+        if incident_type != prior_type and similarity < CORRIDOR_SIMILARITY:
+            return False
+        corridor = CORRIDOR_METERS.get(incident_type, CORRIDOR_METERS["ACCIDENT"])
+        if distance > corridor:
+            return False
+        return distance <= 1500 or similarity >= CORRIDOR_SIMILARITY
 
     def _supporting_match(self, record: dict, confirmed: list[dict]) -> dict | None:
-        label = _normalise(str(record.get("matchedLabel") or ""))
-        if not label:
-            return None
+        if not self._has_structural_identity(record):
+            label = _normalise(str(record.get("matchedLabel") or ""))
+            if not label:
+                return None
         moment = _moment(record.get("ts"))
         if moment is None:
             return None
@@ -482,7 +522,7 @@ class IncidentStore:
                 record.get("type") or ""
             ).upper():
                 continue
-            if _normalise(str(prior.get("matchedLabel") or "")) != label:
+            if not self._same_entity(record, prior):
                 continue
             previous = _moment(prior.get("ts"))
             if previous is None:
@@ -510,6 +550,9 @@ class IncidentStore:
             return "rejected", f"outside-region quote cue: {cue}"
         if record.get("duplicateOf") is not None:
             return "duplicate", f"duplicate of #{record.get('duplicateOf')}"
+        quarantine_reason = record.get("backfillQuarantineReason") or record.get("quarantineReason")
+        if quarantine_reason:
+            return "quarantined", f"structural gate: {quarantine_reason}"
         if record.get("locationQuality") == "generic":
             return "rejected", "generic location label"
         if record.get("publishable"):
@@ -538,6 +581,12 @@ class IncidentStore:
             and record.get("duplicateOf") is None
         ]
 
+    def _record_identity_key(self, record: dict) -> tuple[Any, ...]:
+        entity_id, component_id = self._identity(record)
+        if entity_id or component_id:
+            return (entity_id, component_id)
+        return ("label", _normalise(str(record.get("matchedLabel") or "")))
+
     def _refresh_states(self) -> None:
         confirmed = self._confirmed_records()
         for record in self._records:
@@ -565,18 +614,30 @@ class IncidentStore:
         for record in self._records:
             if record.get("candidateState") != "watch":
                 continue
-            label = _normalise(str(record.get("matchedLabel") or ""))
+            entity_id, component_id = self._identity(record)
+            identity = (
+                (entity_id, component_id)
+                if (entity_id or component_id)
+                else ("label", _normalise(str(record.get("matchedLabel") or "")))
+            )
             moment = _moment(record.get("ts"))
             root = None
-            if label and moment is not None:
+            if identity[0] and moment is not None:
                 for candidate in reversed(roots):
                     if str(candidate.get("type") or "") != str(
                         record.get("type") or ""
                     ):
                         continue
-                    if _normalise(str(
-                        candidate.get("matchedLabel") or ""
-                    )) != label:
+                    candidate_identity = self._identity(candidate)
+                    candidate_key = (
+                        candidate_identity
+                        if any(candidate_identity)
+                        else (
+                            "label",
+                            _normalise(str(candidate.get("matchedLabel") or "")),
+                        )
+                    )
+                    if candidate_key != identity:
                         continue
                     previous = _moment(candidate.get("ts"))
                     if previous is None:
@@ -648,6 +709,10 @@ class IncidentStore:
         kind = str(record.get("kind") or "").strip().lower()
         quality = self._label_quality(label, kind)
         outside_cue = outside_region_cue(str(record.get("quote") or ""))
+        quarantine_reason = (
+            record.get("backfillQuarantineReason")
+            or structural_quarantine_reason(record)
+        )
         publishable = (
             incident_type in PUBLISHABLE_TYPES
             and confidence_value >= self.settings.min_confidence
@@ -655,6 +720,7 @@ class IncidentStore:
             and not out_of_scope
             and quality != "generic"
             and outside_cue is None
+            and not quarantine_reason
             and not bool(record.get("cleared"))
             and not bool(record.get("overrideReject"))
         )
@@ -665,14 +731,17 @@ class IncidentStore:
         record["locationQuality"] = quality
         record["outsideRegionCue"] = outside_cue
         record["outOfScope"] = out_of_scope
+        record["quarantined"] = bool(quarantine_reason)
+        record["quarantineReason"] = quarantine_reason
         record["duplicateOf"] = None
         record["clusterId"] = f"incident-{record.get('seq')}"
         for prior in reversed(self._records):
             if (
                 record.get("segment") and
                 record.get("segment") == prior.get("segment") and
-                _normalise(str(record.get("matchedLabel") or "")) !=
-                _normalise(str(prior.get("matchedLabel") or ""))
+                self._has_structural_identity(record) and
+                self._has_structural_identity(prior) and
+                not self._same_entity(record, prior)
             ):
                 break
             if not self._cluster_match(record, prior):
@@ -766,12 +835,26 @@ class IncidentStore:
                             "locationPrecision": incident.get(
                                 "locationPrecision"
                             ),
+                            "entityId": incident.get("entityId"),
+                            "componentId": incident.get("componentId"),
+                            "trafficRelevant": incident.get(
+                                "trafficRelevant"
+                            ),
+                            "resolverVersion": incident.get(
+                                "resolverVersion"
+                            ),
+                            "matchMethod": incident.get("matchMethod"),
+                            "matchScore": incident.get("matchScore"),
+                            "matchMargin": incident.get("matchMargin"),
+                            "collisionCount": incident.get("collisionCount"),
                             "confidence": incident.get("confidence"),
                             "providerConfidence": incident.get(
                                 "providerConfidence"
                             ),
                             "fallback": bool(incident.get("fallback")),
                             "fallbackReason": gemini.get("fallbackReason"),
+                            "extractionLatencyMs": gemini.get("latencyMs"),
+                            "resolverLatencyMs": gemini.get("resolverLatencyMs"),
                             "cleared": bool(incident.get("cleared")),
                             "quote": incident.get("quote"),
                             "transcript": str(row.get("text") or "")[:2000],
@@ -847,12 +930,22 @@ class IncidentStore:
                     "lng": incident.get("lng"),
                     "segmentId": incident.get("segmentId"),
                     "locationPrecision": incident.get("locationPrecision"),
+                    "entityId": incident.get("entityId"),
+                    "componentId": incident.get("componentId"),
+                    "trafficRelevant": incident.get("trafficRelevant"),
+                    "resolverVersion": incident.get("resolverVersion"),
+                    "matchMethod": incident.get("matchMethod"),
+                    "matchScore": incident.get("matchScore"),
+                    "matchMargin": incident.get("matchMargin"),
+                    "collisionCount": incident.get("collisionCount"),
                     "confidence": incident.get("confidence"),
                     "providerConfidence": incident.get(
                         "providerConfidence"
                     ),
                     "fallback": bool(incident.get("fallback")),
                     "fallbackReason": extraction.get("fallbackReason"),
+                    "extractionLatencyMs": extraction.get("latencyMs"),
+                    "resolverLatencyMs": extraction.get("resolverLatencyMs"),
                     "cleared": bool(incident.get("cleared")),
                     "quote": incident.get("quote"),
                     "transcript": transcript[:2000],

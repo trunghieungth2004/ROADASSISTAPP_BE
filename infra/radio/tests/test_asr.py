@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from app.asr import _decode_sherpa_chunks, _sherpa_chunk_config
+from app.asr import _decode_sherpa_chunks, _sherpa_chunk_config, sherpa_recognizer_options
 
 
 class FakeStream:
@@ -102,6 +102,36 @@ class SherpaChunkTests(unittest.TestCase):
             self.assertEqual(maximum, 0.0)
             self.assertEqual(minimum, 6.0)
             self.assertEqual(pad, 0.0)
+
+
+    def test_recognizer_options_default_greedy(self):
+        with patch.dict(os.environ, {
+            "ASR_SHERPA_DECODING": "greedy_search",
+            "ASR_SHERPA_HOTWORDS_FILE": "",
+            "ASR_SHERPA_HOTWORDS_DEFAULT": "",
+        }, clear=False):
+            options = sherpa_recognizer_options("/models/test")
+        self.assertEqual(options["decoding_method"], "greedy_search")
+        self.assertNotIn("hotwords_file", options)
+        self.assertNotIn("bpe_vocab", options)
+
+    def test_recognizer_options_enable_hotwords_and_beam(self):
+        with patch.dict(os.environ, {
+            "ASR_SHERPA_DECODING": "greedy_search",
+            "ASR_SHERPA_HOTWORDS_FILE": "/data/hotwords.txt",
+            "ASR_SHERPA_HOTWORDS_SCORE": "2.0",
+            "ASR_SHERPA_BPE_VOCAB": "",
+        }, clear=False):
+            options = sherpa_recognizer_options("/models/test")
+        self.assertEqual(options["decoding_method"], "modified_beam_search")
+        self.assertEqual(options["max_active_paths"], 4)
+        self.assertEqual(options["hotwords_file"], "/data/hotwords.txt")
+        self.assertEqual(options["hotwords_score"], 2.0)
+        self.assertEqual(options["modeling_unit"], "bpe")
+        self.assertEqual(
+            options["bpe_vocab"],
+            "/models/test/bpe.vocab",
+        )
 
 
 if __name__ == "__main__":

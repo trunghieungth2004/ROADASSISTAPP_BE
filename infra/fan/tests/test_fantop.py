@@ -8,6 +8,8 @@ sys.path.insert(0, os.path.join(FAN_ROOT, "fantop"))
 
 from fantop.app import (
     FantopApp,
+    HelpScreen,
+    PointForm,
     curve_points,
     settings_text,
     status_summary_text,
@@ -15,6 +17,7 @@ from fantop.app import (
     validate_point,
     validate_settings,
 )
+from fantop.client import FanError
 
 
 class FakeClient:
@@ -154,6 +157,45 @@ class FantopTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.3)
             self.assertEqual(client.mode, "fixed")
 
+
+    async def test_table_focus_cursor_enter_edit_and_help(self):
+        client = FakeClient()
+        app = FantopApp(client, refresh_seconds=999)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.5)
+            table = app.query_one("#curve-table")
+            self.assertEqual(app.screen.focused.id, "curve-table")
+            await pilot.press("down")
+            await pilot.pause(0.2)
+            self.assertEqual(table.cursor_row, 1)
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            self.assertIsInstance(app.screen, PointForm)
+            await pilot.press("escape")
+            await pilot.pause(0.3)
+            self.assertEqual(app.screen.focused.id, "curve-table")
+            await pilot.press("question_mark")
+            await pilot.pause(0.3)
+            self.assertIsInstance(app.screen, HelpScreen)
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            self.assertEqual(app.screen.focused.id, "curve-table")
+
+    async def test_telemetry_error_has_retry_hint(self):
+        class ErrorClient(FakeClient):
+            def status(self):
+                raise FanError("fan controller offline")
+
+            def config(self):
+                raise FanError("fan controller offline")
+
+        app = FantopApp(ErrorClient(), refresh_seconds=999)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.6)
+            status = str(app.query_one("#status").render())
+            self.assertIn("telemetry unavailable", status)
+            self.assertIn("fan controller offline", status)
+            self.assertIn("press r to retry", status)
 
 if __name__ == "__main__":
     unittest.main()

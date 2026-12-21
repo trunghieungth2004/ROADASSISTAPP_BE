@@ -1,13 +1,11 @@
 import {STATUS_FLAGS} from "../constants/status";
 import * as flagRepository from "../repository/flagRepository";
 import {lineStringHitsCircles} from "../utils/geo";
-import {nearestSegmentAnywhere} from "./radio/segmentIndex";
 
 type HotspotKind = "blackspot" | "bottleneck" | "hotspot";
 
 type Hotspot = {
   key: string;
-  segmentId?: string;
   road: string;
   lat: number;
   lng: number;
@@ -54,7 +52,6 @@ type HotspotReport = {
 type HotspotOptions = {
   days?: number;
   minCount?: number;
-  maxMeters?: number;
 };
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -138,14 +135,12 @@ const radiusFor = (kind: HotspotKind): number => {
 const buildHotspots = async ({
   days = 30,
   minCount = 1,
-  maxMeters = 300,
 }: HotspotOptions = {}): Promise<HotspotReport> => {
   const now = Date.now();
   const since = new Date(now - days * 24 * HOUR_MS).toISOString();
   const flags = await flagRepository.findSince(since, MAX_FLAGS);
   const groups = new Map<string, {
     key: string;
-    segmentId?: string;
     road: string;
     lat: number;
     lng: number;
@@ -164,10 +159,9 @@ const buildHotspots = async ({
     const lng = Number(flag.lng);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
     countedFlags += 1;
-    const snap = nearestSegmentAnywhere(lat, lng, maxMeters);
     const cell = String(flag.geoHash ?? "").slice(0, CELL_PRECISION) ||
       `${lat.toFixed(4)},${lng.toFixed(4)}`;
-    const key = snap ? `seg:${snap.segmentId}` : `cell:${cell}`;
+    const key = `cell:${cell}`;
     const created = moment(flag.createdAt) ?? now;
     const seen = moment(flag.lastSeenAt) ?? created;
     const localHour = new Date(created + HCMC_OFFSET_MS).getUTCHours();
@@ -175,10 +169,9 @@ const buildHotspots = async ({
     if (!group) {
       group = {
         key,
-        segmentId: snap?.segmentId,
-        road: snap?.road ?? "Unknown cell",
-        lat: snap?.lat ?? lat,
-        lng: snap?.lng ?? lng,
+        road: "Unknown cell",
+        lat,
+        lng,
         radio: 0,
         user: 0,
         types: {},
@@ -208,7 +201,6 @@ const buildHotspots = async ({
     const kind = kindOf(accidents, congestion, peak.share);
     hotspots.push({
       key: group.key,
-      ...(group.segmentId ? {segmentId: group.segmentId} : {}),
       road: group.road,
       lat: group.lat,
       lng: group.lng,
@@ -256,8 +248,7 @@ const buildHotspots = async ({
 };
 
 const cacheKey = (options: HotspotOptions): string =>
-  `${options.days ?? 30}:${options.minCount ?? 1}:` +
-  `${options.maxMeters ?? 300}`;
+  `${options.days ?? 30}:${options.minCount ?? 1}`;
 
 const buildHotspotsCached = async (
   options: HotspotOptions = {},

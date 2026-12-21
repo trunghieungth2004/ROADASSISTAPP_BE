@@ -48,16 +48,40 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--decoding", default="greedy_search")
+    parser.add_argument("--max-active-paths", type=int, default=4)
+    parser.add_argument("--hotwords-file", default="")
+    parser.add_argument("--hotwords-score", type=float, default=1.5)
+    parser.add_argument("--modeling-unit", default="bpe")
+    parser.add_argument("--bpe-vocab", default="")
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
 
+    options = {
+        "decoding_method": args.decoding,
+        "num_threads": args.threads,
+    }
+    if args.decoding == "modified_beam_search":
+        options["max_active_paths"] = args.max_active_paths
+    if args.hotwords_file:
+        options.update({
+            "decoding_method": "modified_beam_search",
+            "hotwords_file": args.hotwords_file,
+            "hotwords_score": args.hotwords_score,
+            "modeling_unit": args.modeling_unit,
+        })
+        bpe_vocab = args.bpe_vocab or os.path.join(
+            args.model_dir,
+            "bpe.vocab",
+        )
+        if args.modeling_unit in {"bpe", "bbpe", "cjkchar+bpe"}:
+            options["bpe_vocab"] = bpe_vocab
+        options.setdefault("max_active_paths", args.max_active_paths)
     recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=pick(args.model_dir, ["encoder*.int8.onnx", "encoder*.onnx"]),
         decoder=pick(args.model_dir, ["decoder*.onnx"]),
         joiner=pick(args.model_dir, ["joiner*.int8.onnx", "joiner*.onnx"]),
         tokens=os.path.join(args.model_dir, "tokens.txt"),
-        num_threads=args.threads,
-        decoding_method=args.decoding,
+        **options,
     )
     with open(args.manifest, encoding="utf-8") as handle:
         items = json.load(handle)
@@ -100,7 +124,9 @@ def main() -> None:
     summary = {
         "model": os.path.basename(os.path.normpath(args.model_dir)),
         "threads": args.threads,
-        "decoding": args.decoding,
+        "decoding": options.get("decoding_method", args.decoding),
+        "hotwordsFile": args.hotwords_file,
+        "hotwordsScore": args.hotwords_score if args.hotwords_file else None,
         "files": len(rows),
         "wallSeconds": round(wall, 3),
         "audioSeconds": round(audio_seconds, 3),

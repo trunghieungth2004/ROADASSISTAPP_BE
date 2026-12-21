@@ -27,7 +27,11 @@ from .gate import TrafficGate
 from .incidents import IncidentStore, load_overrides
 from .projection import IncidentProjection
 from .remote_extract import build_extractor
-from .geocode import HCMC_BOUNDS, Gazetteer, normalise
+from .geocode import (
+    HCMC_BOUNDS,
+    load_gazetteer,
+    resolve_gazetteer_path,
+)
 from .hoststats import sample as host_resources
 from .publish import Publisher
 from .sources import load_sources
@@ -67,16 +71,8 @@ async def lifespan(app: FastAPI):
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    gazetteer_path = settings.gazetteer_path
-    if not os.path.exists(gazetteer_path):
-        gazetteer_path = "/app/data/hcmc_gazetteer.json"
-    if not os.path.exists(gazetteer_path):
-        gazetteer_path = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "data",
-            "hcmc_gazetteer.json",
-        )
-    gazetteer = Gazetteer(gazetteer_path, HCMC_BOUNDS)
+    gazetteer_path = resolve_gazetteer_path(settings.gazetteer_path)
+    gazetteer = load_gazetteer(gazetteer_path, HCMC_BOUNDS)
     asr = AsrEngine(settings)
     sources = load_sources(settings)
     store = TranscriptStore(settings)
@@ -95,13 +91,10 @@ async def lifespan(app: FastAPI):
         )
     publisher = Publisher(settings)
     events = EventBus(settings)
+    ward_names = gazetteer.ward_names()
     incidents = IncidentStore(
         settings,
-        ward_names={
-            normalise(entry.name)
-            for entry in gazetteer.entries
-            if entry.kind == "ward"
-        },
+        ward_names=ward_names,
         overrides=load_overrides(
             os.path.join(settings.data_dir, "location-overrides.json"),
         ),
@@ -181,9 +174,27 @@ def _provider_health(extractors: dict) -> dict:
                 "cooldownSeconds": 0,
                 "lastSuccessAt": None,
                 "lastError": None,
+                "timeouts": 0,
+                "rateLimited": 0,
+                "httpErrors": 0,
+                "networkErrors": 0,
+                "lastLatencyMs": None,
+                "latencyMsP50": None,
+                "latencyMsP95": None,
             })
-            for key in ("calls", "success", "failures"):
+            for key in (
+                "calls",
+                "success",
+                "failures",
+                "timeouts",
+                "rateLimited",
+                "httpErrors",
+                "networkErrors",
+            ):
                 item[key] += int(stats.get(key) or 0)
+            for key in ("lastLatencyMs", "latencyMsP50", "latencyMsP95"):
+                if stats.get(key) is not None:
+                    item[key] = stats[key]
             last_success = stats.get("lastSuccessAt")
             if last_success and (
                 item["lastSuccessAt"] is None or
@@ -200,6 +211,13 @@ def _provider_health(extractors: dict) -> dict:
                 "cooldownSeconds": 0,
                 "lastSuccessAt": None,
                 "lastError": None,
+                "timeouts": 0,
+                "rateLimited": 0,
+                "httpErrors": 0,
+                "networkErrors": 0,
+                "lastLatencyMs": None,
+                "latencyMsP50": None,
+                "latencyMsP95": None,
             })
             gemini["cooldownSeconds"] = max(
                 gemini["cooldownSeconds"],
@@ -262,10 +280,28 @@ def _today_health(incidents, timezone_name: str) -> dict:
         for record in today
         if record.get("fallback")
     )
+    def latency_percentile(key: str, fraction: float) -> float | None:
+        values = []
+        for record in today:
+            value = record.get(key)
+            if isinstance(value, (int, float)):
+                values.append(float(value))
+        if not values:
+            return None
+        values.sort()
+        index = min(
+            len(values) - 1,
+            max(0, int(round((len(values) - 1) * fraction))),
+        )
+        return round(values[index], 1)
     return {
         "incidents": len(today),
         "engines": dict(engines),
         "precision": dict(precision),
+        "extractionLatencyMsP50": latency_percentile("extractionLatencyMs", 0.5),
+        "extractionLatencyMsP95": latency_percentile("extractionLatencyMs", 0.95),
+        "resolverLatencyMsP50": latency_percentile("resolverLatencyMs", 0.5),
+        "resolverLatencyMsP95": latency_percentile("resolverLatencyMs", 0.95),
         "fallback": fallback,
         "fallbackRate": round(fallback / len(today), 3) if today else 0.0,
         "fallbackReasons": dict(fallback_reasons),
@@ -314,7 +350,7 @@ def _fetch_remote_health(
     if not url:
         return None
     if url in cache:
-        return cache[url]  # type: ignore[return-value]
+        return cache[url]
     try:
         with urllib.request.urlopen(url, timeout=2.0) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -370,9 +406,10 @@ def _gazetteer_health() -> dict:
     except OSError:
         modified_at = None
         age_seconds = None
+    summary = app.state.gazetteer.summary()
     return {
         "path": path,
-        "entries": len(app.state.gazetteer.entries),
+        **summary,
         "modifiedAt": modified_at,
         "ageSeconds": age_seconds,
     }
@@ -430,7 +467,7 @@ def _health_payload() -> dict:
         "workerMusic": app.state.worker.music_health(),
         "sources": sources,
         "gazetteer": _gazetteer_health(),
-        "gazetteer_entries": len(app.state.gazetteer.entries),
+        "gazetteer_entries": app.state.gazetteer.entry_count(),
         "queue": app.state.worker.queue_stats(),
         "publishQueue": app.state.publisher.queue_stats(),
         "publish": app.state.publisher.publish_stats(),
@@ -449,7 +486,7 @@ def _get_health_payload() -> tuple[dict, bytes, str, bool]:
         ):
             return (
                 payload,
-                _HEALTH_CACHE["body"],  # type: ignore[return-value]
+                _HEALTH_CACHE["body"],
                 str(_HEALTH_CACHE["etag"]),
                 False,
             )

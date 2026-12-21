@@ -1,23 +1,15 @@
 import {AppError, ValidationError} from "../../utils/errors";
 import {callCloudflare, cloudflareConfig} from "./cloudflareExtract";
 import {insideHcmc} from "./hcmcBoundary";
-import {geocodeLocation} from "./mapTilerGeocoder";
+import {callGeoResolver} from "./radioGeoResolver";
 import {
-  aliasSupported,
   classifyType,
   isForecastQuote,
   isGenericRadioLocation,
   outsideRegionCue,
   quoteSupportsLabel,
 } from "./radioIncidentRules";
-import {derivedAnchors} from "./radioAnchors";
-import {resolveIntersectionLocation} from "./radioLocation";
-import {normalise} from "./radioText";
-import {
-  nearestSegment,
-  roadIndexFor,
-  roadIndicesFor,
-} from "./segmentIndex";
+import {containsTerm, normalise} from "./radioText";
 
 const GEMINI_URL =
   "https://generativelanguage.googleapis.com/v1beta/models";
@@ -34,14 +26,6 @@ const TYPES = new Set([
   "CONGESTION",
 ]);
 const SEVERITIES = new Set(["LOW", "MEDIUM", "HIGH"]);
-const KIND_RANK: Record<string, number> = {
-  road: 0,
-  bridge: 0,
-  tunnel: 0,
-  junction: 0,
-  landmark: 1,
-  ward: 2,
-};
 const GENERIC_ALIASES = new Set([
   "cau",
   "cao toc",
@@ -58,54 +42,10 @@ const GENERIC_ALIASES = new Set([
   "tinh lo",
   "xa lo",
 ]);
-const GEOCODE_MAX_DRIFT_METERS = 3000;
-const ENFORCE_ANCHOR_DISTANCE_METERS = 5000;
-const LEGACY_ANCHOR_DISTANCE_METERS = 12000;
-const ANCHOR_FALLBACK_METERS = 3000;
-const COMPONENT_SNAP_METERS = 1200;
-const WEAK_ANCHOR_KINDS = new Set([
-  "district",
-  "hamlet",
-  "neighbourhood",
-  "place",
-  "quarter",
-  "suburb",
-  "village",
-  "ward",
-]);
-const GENERIC_ANCHOR_KINDS = new Set([
-  "bridge",
-  "junction",
-  "road",
-  "tunnel",
-]);
 const MAX_CANDIDATES = 50;
-const GEOCODE_POLICIES = new Set(["legacy", "components", "enforce"]);
-
-type GeocodePolicy = "legacy" | "components" | "enforce";
-
-const geocodePolicy = (): GeocodePolicy => {
-  const value = (process.env.RADIO_GEOCODE_POLICY ?? "legacy")
-    .trim()
-    .toLowerCase();
-  return GEOCODE_POLICIES.has(value) ? value as GeocodePolicy : "legacy";
-};
-
-const usesComponents = (): boolean => geocodePolicy() !== "legacy";
-
-const maxAnchorDistance = (): number =>
-  geocodePolicy() === "enforce" ?
-    ENFORCE_ANCHOR_DISTANCE_METERS : LEGACY_ANCHOR_DISTANCE_METERS;
-
-const envNumber = (name: string, fallback: number): number => {
-  const value = Number(process.env[name] ?? fallback);
-  return Number.isFinite(value) ? value : fallback;
-};
-
-const unanchoredRoadMaxMeters = (): number =>
-  Math.max(200, envNumber("RADIO_UNANCHORED_ROAD_MAX_METERS", 1500));
 
 type Candidate = {
+  id?: string | null;
   name: string;
   aliases?: string[];
   lat: number;
@@ -113,12 +53,16 @@ type Candidate = {
   kind?: string;
   points?: number[][];
   components?: number[][][];
+  entityIds?: string[];
+  componentIds?: string[];
+  componentScopes?: string[][];
   ambiguous?: boolean;
   generic?: boolean;
   inHcmc?: boolean;
   manual?: boolean;
   componentCount?: number;
   componentSpanMeters?: number;
+  trafficRelevant?: boolean;
 };
 
 type Source = Record<string, unknown>;
@@ -137,11 +81,51 @@ type Incident = {
   kind?: string;
   segmentId?: string;
   locationPrecision?: string;
+  entityId?: string;
+  componentId?: string;
+  trafficRelevant?: boolean;
+  resolverVersion?: number;
+  matchMethod?: string;
+  matchScore?: number;
+  matchMargin?: number;
+  collisionCount?: number;
 };
 
 type Decision = {
   isTrafficIncident: boolean;
   reason: string;
+};
+
+type ResolvedPoint = {
+  lat: number;
+  lng: number;
+  label: string;
+  kind?: string;
+  segmentId?: string;
+  locationPrecision?: string;
+  aliases: string[];
+  entityId?: string;
+  componentId?: string;
+  trafficRelevant?: boolean;
+  grounded?: boolean;
+  resolverVersion?: number;
+  matchMethod?: string;
+  matchScore?: number;
+  matchMargin?: number;
+  collisionCount?: number;
+  matchAlias?: string;
+  matchQuery?: string;
+};
+
+type ResolverTelemetry = {
+  calls: number;
+  totalLatencyMs: number;
+  rejections: number;
+  rejectionReasons: Record<string, number>;
+};
+
+type ExtractionTelemetry = {
+  resolver: ResolverTelemetry;
 };
 
 const RESPONSE_SCHEMA = {
@@ -182,9 +166,13 @@ const RESPONSE_SCHEMA = {
             enum: ["LOW", "MEDIUM", "HIGH"],
           },
           roadText: {type: "STRING"},
+          candidateId: {type: "STRING"},
           fromText: {type: "STRING"},
           toText: {type: "STRING"},
+          nearText: {type: "STRING"},
+          directionText: {type: "STRING"},
           landmarkText: {type: "STRING"},
+          localityText: {type: "STRING"},
           locationText: {type: "STRING"},
           evidenceQuote: {type: "STRING"},
           confidence: {type: "NUMBER"},
@@ -204,6 +192,11 @@ const RESPONSE_SCHEMA = {
 
 const inHcmc = (lat: number, lng: number): boolean =>
   insideHcmc(lat, lng);
+
+const envNumber = (name: string, fallback: number): number => {
+  const value = Number(process.env[name] ?? fallback);
+  return Number.isFinite(value) ? value : fallback;
+};
 
 const candidateIndex = (candidates: Candidate[]): Map<string, Candidate> => {
   const index = new Map<string, Candidate>();
@@ -225,6 +218,7 @@ const promptFor = (
   candidates: Candidate[],
 ): string => {
   const compact = candidates.map((candidate) => ({
+    id: candidate.id ?? null,
     name: candidate.name,
     aliases: (candidate.aliases ?? []).slice(0, 6),
     kind: candidate.kind ?? null,
@@ -234,14 +228,11 @@ Quyết định bản tin có mô tả một sự cố giao thông thực tế �
 TP.HCM hiện tại hay không.
 Bản tin có thể xen kẽ nhiều địa phương; chỉ trích xuất sự cố có địa điểm và nội dung
 thuộc TP.HCM hiện tại (gồm TP.HCM cũ, Bình Dương cũ, Bà Rịa–Vũng Tàu cũ). Bỏ qua
-hoàn toàn các đoạn nói về tỉnh/thành khác như Hà Nội, Hải Phòng, Đà Nẵng, Cần Thơ,
-kể cả khi tên đường/cầu trùng với đường ở TP.HCM. Nếu địa điểm là mốc ngoài TP.HCM
-như Cầu Thăng Long, Cầu Thanh Trì, Cầu Chương Dương, Cầu Vĩnh Tuy, Cầu Nhật Tân,
-Sân bay Nội Bài, Sông Hồng, Hà Đông, Long Biên, Thạch Bàn, Cổ Linh, Đàm Quang Trung,
-Xã Đàn, Lĩnh Nam thì bỏ qua.
-Không loại địa điểm chỉ vì tên tỉnh cũ như Bình Dương, Bà Rịa–Vũng Tàu hoặc tên
-đường/cầu nằm trong hay cắt qua TP.HCM hiện tại; hệ thống sẽ kiểm tra ranh giới
-hình học sau khi trích xuất.
+hoàn toàn các đoạn nói về tỉnh/thành hoặc địa danh nằm ngoài TP.HCM hiện tại,
+kể cả khi tên đường/cầu trùng với đường ở TP.HCM. Không loại địa điểm chỉ vì tên
+tỉnh cũ như Bình Dương, Bà Rịa–Vũng Tàu hoặc tên đường/cầu nằm trong hay cắt qua
+TP.HCM hiện tại; hệ thống sẽ kiểm tra ranh giới hành chính và hình học sau khi
+trích xuất.
 Chỉ coi là sự cố khi hội đủ: sự kiện FLOOD/ACCIDENT/OBSTRUCTION/CONGESTION
 đang xảy ra, địa điểm giao thông cụ thể, và evidenceQuote trích nguyên văn.
 Không coi là sự cố: lịch sử, chiến tranh, sức khỏe, quảng cáo, âm nhạc,
@@ -264,7 +255,8 @@ Chỉ dùng địa điểm có trong nội dung bản tin; không suy đoán đ�
 ở TP.HCM khi ngữ cảnh nêu rõ một tỉnh/thành khác.
 Nếu không chắc chắn hoặc thiếu địa điểm cụ thể, trả về isTrafficIncident=false và incidents=[].
 Không tạo địa điểm, không tạo tọa độ, không suy đoán.
-Với mỗi sự cố, trả về: type, roadText, fromText, toText, landmarkText, locationText,
+Với mỗi sự cố, trả về: type, roadText, candidateId (nếu ứng viên có id),
+fromText, toText, nearText, directionText, landmarkText, localityText, locationText,
 evidenceQuote, confidence, cleared.
 roadText là tên đường/cầu/hầm/ngã tư chính, không dùng tên phường/xã/quận.
 Nếu bản tin có cả tên đường và tên phường, chọn đường/cầu làm roadText
@@ -276,11 +268,22 @@ Luôn điền cả hai khi bản tin nêu một đoạn giữa hai mốc:
 Chỉ điền một mốc khi bản tin chỉ nêu một mốc.
 Không đặt tên đường chính vào fromText/toText; chỉ đặt tên giao lộ,
 cầu, ngã tư hoặc mốc giao cắt. Bỏ tiền tố 'giao lộ', 'ngã tư', 'ngã ba'.
+nearText là mốc được nêu bằng 'gần', 'cạnh', 'ngay chân', 'trước', 'sau',
+'đối diện' (ví dụ 'gần chợ Bến Thành', 'cạnh cầu vượt').
+directionText chỉ là hướng di chuyển như 'hướng đi Tây Ninh', 'hướng về
+Đồng Nai', 'về phía Bình Dương'; không bao giờ dùng directionText làm địa
+điểm sự cố. Nếu mốc là giao lộ/đường cụ thể trên tuyến (ví dụ 'hướng về
+ngã tư Bảy Hiền') thì đưa mốc đó vào toText hoặc landmarkText, không đưa
+vào directionText.
 landmarkText là mốc cụ thể khác không phải đầu/cuối đoạn.
+localityText là tên phường/xã/quận/huyện/tỉnh/thành phố hoặc tên tỉnh cũ
+như Bình Dương, Bà Rịa–Vũng Tàu, TP.HCM nếu bản tin nêu rõ.
 locationText là tên đầy đủ để geocode, gồm đường và các mốc nếu có.
 evidenceQuote phải là một đoạn nguyên văn trong bản tin, tối đa 300 ký tự.
 evidenceQuote phải chứa tên đường/cầu hoặc mốc địa điểm cụ thể của sự cố;
 không dùng tên ứng viên chỉ xuất hiện ở lời chào, quảng cáo hoặc cuối bản tin.
+Mọi trường manh mối phải được lấy từ chính evidenceQuote hoặc câu liền kề,
+không suy đoán từ lời chào, quảng cáo hay phần cuối bản tin.
 confidence từ 0.90 đến 0.99 khi rõ ràng; 0.85 khi đông chậm nhẹ nhưng địa điểm cụ thể;
 từ 0.70 đến 0.84 khi còn mơ hồ; dưới 0.70 thì không nên trả về.
 Với CONGESTION, trả về severity: LOW khi di chuyển chậm, MEDIUM khi ùn tắc
@@ -310,8 +313,8 @@ severity='MEDIUM'.
 Ví dụ dương: 'Đường Thăng Long giao với Phan Trúc Duyện xe đông chậm.'
 → CONGESTION, roadText='Thăng Long', toText='Phan Trúc Duyện',
 locationText='Thăng Long, Phan Trúc Duyện', severity='MEDIUM'.
-Ví dụ âm: 'Kẹt xe trên cầu Thăng Long hướng về sân bay Nội Bài.'
-→ false, vì thuộc Hà Nội, không thuộc TP.HCM.
+Ví dụ âm: 'Kẹt xe trên một cây cầu và sân bay ngoài TP.HCM.'
+→ false, vì địa điểm nằm ngoài TP.HCM.
 Ví dụ âm: 'Đường đông xe vào giờ cao điểm.' → false, vì không có tên đường cụ thể.`;
   const lines = template.trim().split("\n");
   if (compact.length > 0) {
@@ -362,27 +365,8 @@ const modelText = (payload: unknown): string => {
     .join("");
 };
 
-const haversineMeters = (
-  first: number[],
-  second: number[],
-): number => {
-  const radius = 6371000;
-  const phi1 = first[0] * Math.PI / 180;
-  const phi2 = second[0] * Math.PI / 180;
-  const deltaPhi = (second[0] - first[0]) * Math.PI / 180;
-  const deltaLambda = (second[1] - first[1]) * Math.PI / 180;
-  const a =
-    Math.sin(deltaPhi / 2) ** 2 +
-    Math.cos(phi1) * Math.cos(phi2) *
-    Math.sin(deltaLambda / 2) ** 2;
-  return 2 * radius * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-};
-
 const textValue = (value: unknown): string =>
   typeof value === "string" ? value.trim() : "";
-
-const candidateRank = (candidate: Candidate): number =>
-  KIND_RANK[candidate.kind ?? ""] ?? 1;
 
 const findCandidate = (
   text: string,
@@ -394,641 +378,133 @@ const findCandidate = (
   if (direct) return direct;
   let best: Candidate | undefined;
   let bestLength = 0;
+  const paddedWanted = ` ${wanted} `;
   for (const [alias, candidate] of index) {
     if (GENERIC_ALIASES.has(alias)) continue;
-    if (
-      alias.length > bestLength &&
-      (wanted.includes(alias) || alias.includes(wanted))
-    ) {
-      best = candidate;
-      bestLength = alias.length;
+    const paddedAlias = ` ${alias} `;
+    if (paddedWanted.includes(paddedAlias) || paddedAlias.includes(paddedWanted)) {
+      if (alias.length > bestLength) {
+        best = candidate;
+        bestLength = alias.length;
+      }
     }
   }
   return best;
 };
 
-const findSpecificCandidate = (
-  text: string,
-  index: Map<string, Candidate>,
-): Candidate | undefined => {
-  const wanted = normalise(text);
-  if (!wanted || GENERIC_ALIASES.has(wanted)) return undefined;
-  const direct = index.get(wanted);
-  if (direct && direct.kind !== "ward") return direct;
-  let best: Candidate | undefined;
-  let bestRank = Number.POSITIVE_INFINITY;
-  let bestLength = 0;
-  for (const [alias, candidate] of index) {
-    if (GENERIC_ALIASES.has(alias)) continue;
-    if (!(wanted.includes(alias) || alias.includes(wanted))) continue;
-    const rank = candidateRank(candidate);
-    if (
-      rank < bestRank ||
-      (rank === bestRank && alias.length > bestLength)
-    ) {
-      best = candidate;
-      bestRank = rank;
-      bestLength = alias.length;
-    }
-  }
-  return best && best.kind !== "ward" ? best : undefined;
-};
-
-const cleanPoints = (points: unknown): number[][] => {
-  if (!Array.isArray(points)) return [];
-  return points.filter((point) =>
-    Array.isArray(point) &&
-    point.length >= 2 &&
-    Number.isFinite(point[0]) &&
-    Number.isFinite(point[1]),
-  ) as number[][];
-};
-
-const validPoints = (candidate: Candidate): number[][] =>
-  cleanPoints(candidate.points);
-
-const insidePoints = (points: number[][]): number[][] =>
-  points.filter((point) => inHcmc(point[0], point[1]));
-
-const componentCache = new WeakMap<Candidate, number[][][]>();
-
-const candidateComponents = (candidate: Candidate): number[][][] => {
-  if (!usesComponents()) {
-    const points = insidePoints(validPoints(candidate));
-    return points.length >= 2 ? [points] : [];
-  }
-  const cached = componentCache.get(candidate);
-  if (cached) return cached;
-  const components = (candidate.components ?? [])
-    .map((component) => insidePoints(cleanPoints(component)))
-    .filter((component) => component.length >= 2);
-  let result = components;
-  if (result.length === 0) {
-    const points = insidePoints(validPoints(candidate));
-    if (points.length >= 2) result = [points];
-  }
-  componentCache.set(candidate, result);
-  return result;
-};
-
-const hasStrongAnchor = (anchors: Candidate[]): boolean =>
-  anchors.some(
-    (anchor) =>
-      !WEAK_ANCHOR_KINDS.has(anchor.kind ?? "") &&
-      anchor.generic !== true,
-  );
-
-const hasGenericAnchor = (anchors: Candidate[]): boolean =>
-  anchors.some(
-    (anchor) =>
-      GENERIC_ANCHOR_KINDS.has(anchor.kind ?? "") &&
-      anchor.generic !== true,
-  );
-
-const contextReason = (
-  road: Candidate,
-  anchors: Candidate[],
-): string | null => {
-  if (road.ambiguous !== true && road.generic !== true) {
-    return null;
-  }
-  if (road.generic === true) {
-    if (hasGenericAnchor(anchors)) return null;
-    return anchors.length === 0 ?
-      "generic_no_anchor" : "generic_weak_anchor";
-  }
-  if (hasStrongAnchor(anchors)) return null;
-  return anchors.length === 0 ?
-    "ambiguous_no_anchor" : "ambiguous_weak_anchor";
-};
-
-const shadowLog = (
-  reason: string,
-  road: Candidate,
-  anchors: Candidate[],
-  extra: Record<string, unknown> = {},
-): void => {
-  if (geocodePolicy() !== "components") return;
-  console.info(JSON.stringify({
-    event: "geocode_shadow",
-    reason,
-    label: road.name,
-    componentCount: candidateComponents(road).length,
-    anchorCount: anchors.length,
-    ...extra,
-  }));
-};
-
-const contextRejected = (
-  road: Candidate,
-  anchors: Candidate[],
-): boolean => {
-  const policy = geocodePolicy();
-  if (policy === "legacy") return false;
-  const reason = contextReason(road, anchors);
-  if (!reason) return false;
-  if (policy === "enforce") return true;
-  shadowLog(reason, road, anchors);
-  return false;
-};
-
-const anchorPoints = (candidate: Candidate): number[][] => {
-  const components = candidateComponents(candidate);
-  if (components.length > 0) return components.flat();
-  const points = insidePoints(validPoints(candidate));
-  if (points.length > 0) return points;
-  if (inHcmc(candidate.lat, candidate.lng)) {
-    return [[candidate.lat, candidate.lng]];
-  }
-  return [];
-};
-
-const componentScore = (
-  points: number[][],
-  anchors: Candidate[],
-): number => {
-  let score = 0;
-  for (const anchor of anchors) {
-    const targets = anchorPoints(anchor);
-    let nearest = Number.POSITIVE_INFINITY;
-    for (const point of points) {
-      for (const target of targets) {
-        nearest = Math.min(nearest, haversineMeters(point, target));
-      }
-    }
-    score += nearest;
-  }
-  return score;
-};
-
-const nearestDistance = (
-  points: number[][],
-  target: number[],
-): number => {
-  let nearest = Number.POSITIVE_INFINITY;
-  for (const point of points) {
-    nearest = Math.min(nearest, haversineMeters(point, target));
-  }
-  return nearest;
-};
-
-const anchoredPoint = (
-  road: Candidate | undefined,
-  anchors: Candidate[],
-): {point: number[]; anchorDistance: number} | null => {
-  if (!road || anchors.length === 0) return null;
-  const components = candidateComponents(road);
-  if (components.length === 0) return null;
-  let points = components[0];
-  if (components.length > 1) {
-    let bestScore = Number.POSITIVE_INFINITY;
-    for (const component of components) {
-      const score = componentScore(component, anchors);
-      if (score < bestScore) {
-        bestScore = score;
-        points = component;
-      }
-    }
-  }
-  if (points.length < 2) return null;
-  const targets = anchors.map(anchorPoints);
-  let best: number[] | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (const point of points) {
-    let score = 0;
-    for (const anchorTargets of targets) {
-      score += Math.min(
-        ...anchorTargets.map((target) => haversineMeters(point, target)),
-      );
-    }
-    if (score < bestScore) {
-      best = point;
-      bestScore = score;
-    }
-  }
-  if (!best) return null;
-  const point = best;
-  const anchorDistance = Math.min(
-    ...targets.flat().map((target) => haversineMeters(point, target)),
-  );
-  return {point, anchorDistance};
-};
-
-const snapToComponents = (
-  components: number[][][],
-  target: number[],
-): {point: number[]; distance: number} | null => {
-  let best: number[] | null = null;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (const component of components) {
-    for (const point of component) {
-      const distance = haversineMeters(point, target);
-      if (distance < bestDistance) {
-        best = point;
-        bestDistance = distance;
-      }
-    }
-  }
-  return best ? {point: best, distance: bestDistance} : null;
-};
-
-type ResolvedLocation = {
-  lat: number;
-  lng: number;
-  label: string;
-  kind?: string;
-  segmentId?: string;
-  locationPrecision?: string;
-};
-
-const safeGeocode = async (
-  text: string,
-): Promise<Awaited<ReturnType<typeof geocodeLocation>>> => {
-  try {
-    return await geocodeLocation(text);
-  } catch {
-    return null;
-  }
-};
-
-const resolveMultiComponent = async (
-  road: Candidate,
-  components: number[][][],
-  locationText: string,
-): Promise<ResolvedLocation | null> => {
-  if (!locationText) return null;
-  const geocoded = await safeGeocode(locationText);
-  if (!geocoded) return null;
-  if (isGenericRadioLocation(geocoded.label, geocoded.kind, "geocode")) {
-    return null;
-  }
-  const snapped = snapToComponents(
-    components,
-    [geocoded.lat, geocoded.lng],
-  );
-  if (!snapped || snapped.distance > COMPONENT_SNAP_METERS) return null;
-  return {
-    lat: snapped.point[0],
-    lng: snapped.point[1],
-    label: road.name,
-    kind: road.kind,
-    locationPrecision: "component",
-  };
-};
-
-const resolveWithAnchors = (
-  road: Candidate,
-  components: number[][][],
-  anchors: Candidate[],
-): ResolvedLocation | null => {
-  if (anchors.length === 0) return null;
-  const anchored = anchoredPoint(road, anchors);
-  if (anchored && anchored.anchorDistance <= maxAnchorDistance()) {
-    if (
-      geocodePolicy() === "components" &&
-      anchored.anchorDistance > ENFORCE_ANCHOR_DISTANCE_METERS
-    ) {
-      shadowLog("anchor_distance", road, anchors, {
-        anchorDistance: Math.round(anchored.anchorDistance),
-      });
-    }
-    return {
-      lat: anchored.point[0],
-      lng: anchored.point[1],
-      label: road.name,
-      kind: road.kind,
-      locationPrecision: "component",
-    };
-  }
-  if (components.length > 0) return null;
-  const roadPoints = validPoints(road);
-  if (roadPoints.length === 0 && inHcmc(road.lat, road.lng)) {
-    roadPoints.push([road.lat, road.lng]);
-  }
-  if (roadPoints.length === 0) return null;
-  let chosen: Candidate | null = null;
-  let chosenDistance = Number.POSITIVE_INFINITY;
-  for (const anchor of anchors) {
-    const targets = anchorPoints(anchor);
-    if (targets.length === 0) continue;
-    let nearest = Number.POSITIVE_INFINITY;
-    for (const target of targets) {
-      for (const roadPoint of roadPoints) {
-        nearest = Math.min(
-          nearest,
-          haversineMeters(roadPoint, target),
-        );
-      }
-    }
-    if (nearest < chosenDistance) {
-      chosenDistance = nearest;
-      chosen = anchor;
-    }
-  }
-  if (!chosen || chosenDistance > ANCHOR_FALLBACK_METERS) return null;
-  const point = anchorPoints(chosen)[0];
-  if (!point) return null;
-  return {
-    lat: point[0],
-    lng: point[1],
-    label: road.name,
-    kind: road.kind,
-    locationPrecision: "anchor",
-  };
-};
-
-const segmentAlignedPoint = (
-  road: Candidate,
-  components: number[][][],
-): number[] | null => {
-  const indices = roadIndicesFor(road);
-  if (indices.length === 0) return null;
-  let best: {point: number[]; distance: number} | null = null;
-  for (const component of components) {
-    for (const point of component) {
-      const segment = nearestSegment(
-        indices,
-        point[0],
-        point[1],
-        2000,
-      );
-      if (!segment) continue;
-      if (!best || segment.distance < best.distance) {
-        best = {point, distance: segment.distance};
-      }
-    }
-  }
-  return best?.point ?? null;
-};
-
-const geometrySpanMeters = (candidate: Candidate): number => {
-  const points = insidePoints(validPoints(candidate));
-  if (points.length < 2) return 0;
-  let maximum = 0;
-  for (let index = 0; index < points.length; index += 1) {
-    for (let other = index + 1; other < points.length; other += 1) {
-      const distance = haversineMeters(points[index], points[other]);
-      if (distance > maximum) maximum = distance;
-    }
-  }
-  return maximum;
-};
-
-const resolveWithoutAnchors = (
-  road: Candidate,
-  components: number[][][],
-): ResolvedLocation | null => {
-  const span = geometrySpanMeters(road);
-  const isRoad = !road.kind || road.kind === "road";
-  if (isRoad && span > unanchoredRoadMaxMeters()) {
-    if (geocodePolicy() === "enforce") return null;
-    if (geocodePolicy() === "components") {
-      console.info(JSON.stringify({
-        event: "geocode_shadow",
-        reason: "unanchored_long_road",
-        label: road.name,
-        spanMeters: Math.round(span),
-      }));
-    }
-  }
-  const aligned = segmentAlignedPoint(road, components);
-  if (aligned) {
-    return {
-      lat: aligned[0],
-      lng: aligned[1],
-      label: road.name,
-      kind: road.kind,
-      locationPrecision: "component",
-    };
-  }
-  if (components.length !== 1) return null;
-  const point = components[0].reduce((best, current) =>
-    nearestDistance([current], [road.lat, road.lng]) <
-    nearestDistance([best], [road.lat, road.lng]) ?
-      current : best,
-  );
-  return {
-    lat: point[0],
-    lng: point[1],
-    label: road.name,
-    kind: road.kind,
-    locationPrecision: "component",
-  };
-};
-
-const resolveByGeocode = async (
-  road: Candidate | undefined,
-  components: number[][][],
-  anchors: Candidate[],
-  locationText: string,
-): Promise<ResolvedLocation | null> => {
-  if (!locationText) return null;
-  const geocoded = await safeGeocode(locationText);
-  if (!geocoded) return null;
-  if (isGenericRadioLocation(geocoded.label, geocoded.kind, "geocode")) {
-    return null;
-  }
-  const referencePoints = components.flat();
-  for (const anchor of anchors) {
-    referencePoints.push(...anchorPoints(anchor));
-  }
-  if (road && referencePoints.length === 0) {
-    referencePoints.push([road.lat, road.lng]);
-  }
-  const drifted = referencePoints.length > 0 &&
-    nearestDistance(
-      referencePoints,
-      [geocoded.lat, geocoded.lng],
-    ) > GEOCODE_MAX_DRIFT_METERS;
-  if (drifted) return null;
-  return {
-    lat: geocoded.lat,
-    lng: geocoded.lng,
-    label: road?.name ?? geocoded.label,
-    kind: road?.kind ?? geocoded.kind,
-    locationPrecision: "geocode",
-  };
-};
-
-const snapAnchor = (
-  road: Candidate,
-  anchor: Candidate,
-): {point: number[]; distance: number} | null => {
-  const anchored = anchoredPoint(road, [anchor]);
-  if (!anchored) return null;
-  if (anchored.anchorDistance > maxAnchorDistance()) return null;
-  if (
-    geocodePolicy() === "components" &&
-    anchored.anchorDistance > ENFORCE_ANCHOR_DISTANCE_METERS
-  ) {
-    shadowLog("anchor_distance", road, [anchor], {
-      anchorDistance: Math.round(anchored.anchorDistance),
-    });
-  }
-  return {point: anchored.point, distance: anchored.anchorDistance};
-};
-
-const intersectionAnchorsFor = (
-  road: Candidate | undefined,
-  texts: {from: string; to: string; landmark: string},
-  index: Map<string, Candidate>,
-  transcript: string,
-  quote: string,
-): Candidate[] => {
-  const anchors: Candidate[] = [];
-  const seen = new Set<string>();
-  const add = (
-    candidate: Candidate | undefined,
-    roadLikeOnly: boolean,
-  ): void => {
-    if (!candidate) return;
-    if (road && candidate.name === road.name) return;
-    if (roadLikeOnly && roadIndexFor(candidate.name) === undefined) return;
-    const key = normalise(candidate.name);
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    anchors.push(candidate);
-  };
-  add(findCandidate(texts.from, index), false);
-  add(findCandidate(texts.to, index), false);
-  if (anchors.length < 2) {
-    add(findCandidate(texts.landmark, index), true);
-  }
-  const known = new Set(anchors.map((anchor) => normalise(anchor.name)));
-  const derived = derivedAnchors(
-    road,
-    transcript,
-    quote,
-    [...new Set(index.values())],
-    known,
-  );
-  for (const candidate of derived) {
-    const key = normalise(candidate.name);
-    if (known.has(key)) continue;
-    known.add(key);
-    anchors.push(candidate);
-  }
-  return anchors;
-};
-
-const addAnchorCandidate = (
-  candidate: Candidate | undefined,
-  road: Candidate | undefined,
-  names: Set<string>,
-  anchors: Candidate[],
-): void => {
-  if (!candidate || names.has(candidate.name)) return;
-  if (road && candidate.name === road.name) return;
-  if (anchorPoints(candidate).length === 0) return;
-  names.add(candidate.name);
-  anchors.push(candidate);
-};
-
-const resolveLocation = async (
+const resolverPayload = (
   row: Record<string, unknown>,
-  index: Map<string, Candidate>,
-  transcript: string,
   quote: string,
-): Promise<ResolvedLocation | null> => {
-  const roadText = textValue(row.roadText);
-  const fromText = textValue(row.fromText);
-  const toText = textValue(row.toText);
-  const landmarkText = textValue(row.landmarkText);
-  const anchorTexts = [fromText, toText, landmarkText].filter(Boolean);
-  const locationText = textValue(row.locationText) ||
-    [roadText, landmarkText, fromText, toText].filter(Boolean).join(", ");
-  let roadCandidate = findCandidate(roadText, index);
-  if (!roadCandidate || roadCandidate.kind === "ward") {
-    roadCandidate = findSpecificCandidate(locationText, index) ??
-      roadCandidate;
+): Record<string, unknown> => ({
+  type: textValue(row.type).toUpperCase(),
+  roadText: textValue(row.roadText),
+  candidateId: textValue(row.candidateId),
+  fromText: textValue(row.fromText),
+  toText: textValue(row.toText),
+  nearText: textValue(row.nearText),
+  directionText: textValue(row.directionText),
+  landmarkText: textValue(row.landmarkText),
+  localityText: textValue(row.localityText),
+  locationText: textValue(row.locationText),
+  evidenceQuote: quote,
+});
+
+const recordResolverRejection = (
+  telemetry: ResolverTelemetry,
+  reasons: string[] | undefined,
+): void => {
+  telemetry.rejections += 1;
+  for (const reason of reasons ?? ["unknown"]) {
+    telemetry.rejectionReasons[reason] =
+      (telemetry.rejectionReasons[reason] ?? 0) + 1;
   }
-  const intersectionAnchors = intersectionAnchorsFor(
-    roadCandidate,
-    {from: fromText, to: toText, landmark: landmarkText},
-    index,
-    transcript,
-    quote,
-  );
-  const anchorCandidates: Candidate[] = [];
-  const anchorNames = new Set<string>();
-  for (const anchorText of anchorTexts) {
-    addAnchorCandidate(
-      findCandidate(anchorText, index),
-      roadCandidate,
-      anchorNames,
-      anchorCandidates,
-    );
-  }
-  for (const anchor of intersectionAnchors) {
-    if (anchor.kind === "ward") continue;
-    addAnchorCandidate(
-      anchor,
-      roadCandidate,
-      anchorNames,
-      anchorCandidates,
-    );
-  }
-  const specificAnchors = anchorCandidates.filter(
-    (anchor) => anchor.kind !== "ward",
-  );
-  const anchors = specificAnchors.length > 0 ?
-    specificAnchors : anchorCandidates;
-  const components = roadCandidate ?
-    candidateComponents(roadCandidate) : [];
-  if (roadCandidate && contextRejected(roadCandidate, anchors)) {
-    return null;
-  }
-  const intersected = resolveIntersectionLocation(
-    roadCandidate,
-    intersectionAnchors,
-    snapAnchor,
-  );
-  if (intersected) return intersected;
-  if (roadCandidate && components.length > 1 && anchors.length === 0) {
-    return resolveMultiComponent(roadCandidate, components, locationText);
-  }
-  if (roadCandidate && anchors.length > 0) {
-    return resolveWithAnchors(roadCandidate, components, anchors);
-  }
-  if (
-    roadCandidate &&
-    anchors.length === 0 &&
-    components.length === 1
-  ) {
-    return resolveWithoutAnchors(roadCandidate, components);
-  }
-  const geocoded = await resolveByGeocode(
-    roadCandidate,
-    components,
-    anchors,
-    locationText,
-  );
-  if (geocoded) return geocoded;
-  if (roadCandidate?.kind === "road") return null;
-  const candidate = findSpecificCandidate(locationText || roadText, index) ??
-    findCandidate(locationText || roadText, index);
-  if (!candidate) return null;
-  if (contextRejected(candidate, anchors)) return null;
-  if (
-    candidate.kind === "road" &&
-    candidateComponents(candidate).length > 1
-  ) {
-    return null;
-  }
-  return {
-    lat: candidate.lat,
-    lng: candidate.lng,
-    label: candidate.name,
-    kind: candidate.kind,
-    locationPrecision: "candidate",
-  };
 };
+
+const callIncidentResolver = async (
+  row: Record<string, unknown>,
+  quote: string,
+  transcript: string,
+  telemetry: ResolverTelemetry,
+): Promise<ResolvedPoint | null> => {
+  const started = Date.now();
+  telemetry.calls += 1;
+  try {
+    const remote = await callGeoResolver(
+      transcript,
+      resolverPayload(row, quote),
+    );
+    telemetry.totalLatencyMs += Date.now() - started;
+    if (!remote.accepted || !remote.resolved) {
+      recordResolverRejection(telemetry, remote.reasons);
+      console.info(JSON.stringify({
+        event: "radio_geo_resolver_rejected",
+        reasons: remote.reasons ?? [],
+        roadText: textValue(row.roadText),
+        ambiguity: remote.ambiguity ?? {},
+      }));
+      return null;
+    }
+    const location = remote.resolved;
+    if (!Number.isFinite(location.lat) || !Number.isFinite(location.lng)) {
+      return null;
+    }
+    if (remote.grounded === false || location.grounded === false) {
+      return null;
+    }
+    if (location.trafficRelevant === false) {
+      return null;
+    }
+    return {
+      lat: location.lat,
+      lng: location.lng,
+      label: location.label,
+      kind: location.kind,
+      locationPrecision: location.locationPrecision,
+      segmentId: location.segmentId ?? undefined,
+      aliases: Array.isArray(location.aliases) ? location.aliases : [],
+      entityId: location.entityId ?? undefined,
+      componentId: location.componentId ?? undefined,
+      trafficRelevant: location.trafficRelevant,
+      grounded: location.grounded,
+      resolverVersion: location.resolverVersion ?? 2,
+      matchMethod: location.matchMethod,
+      matchScore: location.matchScore,
+      matchMargin: location.matchMargin,
+      collisionCount: location.collisionCount,
+      matchAlias: location.matchAlias,
+      matchQuery: location.matchQuery,
+    };
+  } catch (error) {
+    telemetry.totalLatencyMs += Date.now() - started;
+    recordResolverRejection(telemetry, ["resolver_error"]);
+    console.warn(JSON.stringify({
+      event: "radio_geo_resolver_error",
+      message: error instanceof Error ?
+        error.message.slice(0, 300) : String(error).slice(0, 300),
+    }));
+    return null;
+  }
+};
+
+const incidentKeys = (
+  resolved: ResolvedPoint,
+  matchedCandidate: Candidate | undefined,
+): string[] => [
+  resolved.label,
+  resolved.matchAlias ?? "",
+  resolved.matchQuery ?? "",
+  ...(matchedCandidate?.aliases ?? []),
+  ...resolved.aliases,
+]
+  .map((value) => normalise(value))
+  .filter((key) => key.length >= 4);
 
 const parseIncident = async (
   row: Record<string, unknown>,
   transcriptText: string,
   transcript: string,
   index: Map<string, Candidate>,
+  telemetry: ResolverTelemetry,
 ): Promise<Incident | null> => {
   const declaredType = String(row.type ?? "").toUpperCase();
   const confidence = Number(row.confidence);
@@ -1037,9 +513,7 @@ const parseIncident = async (
   const quoteText = normalise(quote);
   if (!TYPES.has(declaredType) || !quoteText) return null;
   if (!transcriptText.includes(quoteText)) return null;
-  if (isForecastQuote(quoteText)) {
-    return null;
-  }
+  if (isForecastQuote(quoteText)) return null;
   if (
     [quote, textValue(row.roadText), textValue(row.locationText)]
       .some((value) => outsideRegionCue(value) !== null)
@@ -1050,10 +524,14 @@ const parseIncident = async (
     return null;
   }
   const type = classifyType(declaredType, quoteText, transcriptText);
-  const resolved = await resolveLocation(row, index, transcript, quote);
-  if (resolved === null || !inHcmc(resolved.lat, resolved.lng)) {
-    return null;
-  }
+  const resolved = await callIncidentResolver(
+    row,
+    quote,
+    transcript,
+    telemetry,
+  );
+  if (resolved === null) return null;
+  if (!inHcmc(resolved.lat, resolved.lng)) return null;
   if (isGenericRadioLocation(
     resolved.label,
     resolved.kind,
@@ -1061,26 +539,25 @@ const parseIncident = async (
   )) {
     return null;
   }
-  if (!aliasSupported(
-    resolved.label,
-    (value) => findCandidate(value, index),
-    transcriptText,
-  )) {
+  const matchedCandidate = findCandidate(resolved.label, index);
+  const supportedAliases = [
+    ...(matchedCandidate?.aliases ?? []),
+    ...resolved.aliases,
+  ];
+  if (!incidentKeys(resolved, matchedCandidate)
+    .some((key) => containsTerm(transcriptText, key))) {
     return null;
   }
-  const matchedCandidate = findCandidate(resolved.label, index);
   const quoteGrounded = quoteSupportsLabel(
     quoteText,
     resolved.label,
-    matchedCandidate?.aliases,
+    supportedAliases,
   );
   const resolvedConfidence = quoteGrounded ?
-    confidence :
-    Math.min(confidence, 0.85);
+    confidence : Math.min(confidence, 0.85);
   const severity = textValue(row.severity).toUpperCase();
   const resolvedSeverity = type === "CONGESTION" ?
-    (SEVERITIES.has(severity) ? severity : "MEDIUM") :
-    undefined;
+    (SEVERITIES.has(severity) ? severity : "MEDIUM") : undefined;
   return {
     type,
     lat: resolved.lat,
@@ -1096,6 +573,14 @@ const parseIncident = async (
       {segmentId: resolved.segmentId} : {}),
     ...(resolved.locationPrecision !== undefined ?
       {locationPrecision: resolved.locationPrecision} : {}),
+    ...(resolved.entityId !== undefined ? {entityId: resolved.entityId} : {}),
+    ...(resolved.componentId !== undefined ? {componentId: resolved.componentId} : {}),
+    ...(resolved.trafficRelevant !== undefined ? {trafficRelevant: resolved.trafficRelevant} : {}),
+    ...(resolved.resolverVersion !== undefined ? {resolverVersion: resolved.resolverVersion} : {}),
+    ...(resolved.matchMethod !== undefined ? {matchMethod: resolved.matchMethod} : {}),
+    ...(resolved.matchScore !== undefined ? {matchScore: resolved.matchScore} : {}),
+    ...(resolved.matchMargin !== undefined ? {matchMargin: resolved.matchMargin} : {}),
+    ...(resolved.collisionCount !== undefined ? {collisionCount: resolved.collisionCount} : {}),
   };
 };
 
@@ -1142,7 +627,16 @@ const resolveIncidents = async (
   incidents: Incident[];
   decision: Decision;
   incomplete: string[];
+  telemetry: ExtractionTelemetry;
 }> => {
+  const telemetry: ExtractionTelemetry = {
+    resolver: {
+      calls: 0,
+      totalLatencyMs: 0,
+      rejections: 0,
+      rejectionReasons: {},
+    },
+  };
   if (typeof raw !== "object" || raw === null) {
     throw new AppError("Gemini returned an invalid incident list", 502);
   }
@@ -1159,6 +653,7 @@ const resolveIncidents = async (
         reason: reason || "Gemini classified the transcript as non-traffic",
       },
       incomplete: checks.map((check) => check.label),
+      telemetry,
     };
   }
   const list = payload.incidents;
@@ -1174,12 +669,15 @@ const resolveIncidents = async (
       transcriptText,
       transcript,
       index,
+      telemetry.resolver,
     );
     if (incident === null) continue;
-    const locationKey = incident.segmentId ??
+    const locationKey = incident.componentId ??
+      incident.segmentId ??
       `${incident.lat.toFixed(3)}:${incident.lng.toFixed(3)}`;
     const key = (
-      `${incident.type}:${normalise(incident.matchedLabel ?? "")}:` +
+      `${incident.type}:` +
+      `${incident.entityId ?? normalise(incident.matchedLabel ?? "")}:` +
       locationKey
     );
     if (seen.has(key)) continue;
@@ -1210,6 +708,7 @@ const resolveIncidents = async (
       ),
     },
     incomplete,
+    telemetry,
   };
 };
 
@@ -1420,7 +919,10 @@ const extractRadio = async ({
         })),
         decision: resolved.decision,
         provider: "gemini",
+        resolverEngine: "spatialite",
         fallbackReason: undefined,
+        resolverLatencyMs: resolved.telemetry.resolver.totalLatencyMs,
+        telemetry: resolved.telemetry,
       },
       incomplete: resolved.incomplete,
     };
@@ -1457,7 +959,10 @@ const extractRadio = async ({
       ),
       decision: resolved.decision,
       provider: "cloudflare",
+      resolverEngine: "spatialite",
       fallbackReason: undefined,
+      resolverLatencyMs: resolved.telemetry.resolver.totalLatencyMs,
+      telemetry: resolved.telemetry,
     };
   };
 

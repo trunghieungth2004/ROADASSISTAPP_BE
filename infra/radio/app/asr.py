@@ -195,6 +195,57 @@ def _decode_sherpa_chunks(
     return " ".join(parts).strip(), chunks
 
 
+def sherpa_recognizer_options(model: str) -> dict[str, Any]:
+    decoding = os.getenv(
+        "ASR_SHERPA_DECODING",
+        "greedy_search",
+    ).strip() or "greedy_search"
+    options: dict[str, Any] = {
+        "decoding_method": decoding,
+    }
+    if decoding == "modified_beam_search":
+        try:
+            paths = int(os.getenv("ASR_SHERPA_MAX_ACTIVE_PATHS", "4"))
+        except ValueError:
+            paths = 4
+        options["max_active_paths"] = max(1, min(32, paths))
+    hotwords_file = os.getenv("ASR_SHERPA_HOTWORDS_FILE", "").strip()
+    if not hotwords_file:
+        default_hotwords = os.getenv(
+            "ASR_SHERPA_HOTWORDS_DEFAULT",
+            "",
+        ).strip()
+        if default_hotwords:
+            candidate = (
+                default_hotwords
+                if os.path.isabs(default_hotwords)
+                else os.path.join(model, default_hotwords)
+            )
+            if os.path.exists(candidate):
+                hotwords_file = candidate
+    if hotwords_file:
+        if options["decoding_method"] != "modified_beam_search":
+            options["decoding_method"] = "modified_beam_search"
+            options.setdefault("max_active_paths", 4)
+        try:
+            score = float(os.getenv("ASR_SHERPA_HOTWORDS_SCORE", "1.5"))
+        except ValueError:
+            score = 1.5
+        options["hotwords_file"] = hotwords_file
+        options["hotwords_score"] = score
+        modeling_unit = os.getenv(
+            "ASR_SHERPA_MODELING_UNIT",
+            "bpe",
+        ).strip() or "bpe"
+        options["modeling_unit"] = modeling_unit
+        if modeling_unit in {"bpe", "cjkchar+bpe", "bbpe"}:
+            bpe_vocab = os.getenv("ASR_SHERPA_BPE_VOCAB", "").strip()
+            if not bpe_vocab:
+                bpe_vocab = os.path.join(model, "bpe.vocab")
+            options["bpe_vocab"] = bpe_vocab
+    return options
+
+
 class AsrEngine:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -208,6 +259,7 @@ class AsrEngine:
             import sherpa_onnx
 
             model = self.settings.asr_model
+            options = sherpa_recognizer_options(model)
             self._sherpa = sherpa_onnx.OfflineRecognizer.from_transducer(
                 encoder=os.getenv(
                     "ASR_SHERPA_ENCODER",
@@ -226,10 +278,7 @@ class AsrEngine:
                     os.path.join(model, "tokens.txt"),
                 ),
                 num_threads=self.settings.asr_cpu_threads,
-                decoding_method=os.getenv(
-                    "ASR_SHERPA_DECODING",
-                    "greedy_search",
-                ),
+                **options,
             )
             return
         if self.settings.asr_backend == "faster-whisper":

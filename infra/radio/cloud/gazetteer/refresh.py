@@ -22,6 +22,10 @@ BOUNDARY = os.getenv(
     "GAZETTEER_BOUNDARY",
     "/app/data/hcmc_boundary.json",
 )
+ADMIN_AREAS = os.getenv(
+    "GAZETTEER_ADMIN_AREAS",
+    "/app/data/hcmc_admin_areas.json",
+)
 OVERRIDES = os.getenv(
     "GAZETTEER_OVERRIDES",
     "/app/data/gazetteer_overrides.json",
@@ -30,7 +34,9 @@ MIN_ENTRIES = os.getenv("GAZETTEER_MIN_ENTRIES", "30000")
 MAX_AMBIGUOUS_RATIO = os.getenv("GAZETTEER_MAX_AMBIGUOUS_RATIO", "0.15")
 MAX_ENTRY_DROP = os.getenv("GAZETTEER_MAX_ENTRY_DROP", "0.05")
 PUBLIC_BASE = os.getenv("GAZETTEER_PUBLIC_BASE", "").rstrip("/")
-SCHEMA_VERSION = 2
+PUBLISH_CURRENT = os.getenv("GAZETTEER_PUBLISH_CURRENT", "1").strip() != "0"
+SCHEMA_VERSION = 3
+SPATIALITE_SCHEMA_VERSION = 3
 
 
 def download(url: str, path: str) -> str:
@@ -51,19 +57,25 @@ def download(url: str, path: str) -> str:
     return actual
 
 
-def build(pbf: str, output: str) -> None:
+def build(pbf: str, spatialite_output: str, pbf_md5: str) -> None:
     subprocess.run(
         [
             sys.executable,
-            "/app/scripts/build_gazetteer.py",
+            "/app/scripts/build_spatialite.py",
             "--pbf",
             pbf,
             "--output",
-            output,
+            spatialite_output,
+            "--admin",
+            ADMIN_AREAS,
             "--overrides",
             OVERRIDES,
             "--boundary",
             BOUNDARY,
+            "--osm-url",
+            OSM_URL,
+            "--osm-md5",
+            pbf_md5,
         ],
         check=True,
     )
@@ -73,7 +85,7 @@ def validate(artifact: str, output: str) -> dict:
     subprocess.run(
         [
             sys.executable,
-            "/app/scripts/validate_gazetteer.py",
+            "/app/scripts/validate_spatialite.py",
             "--input",
             artifact,
             "--boundary",
@@ -83,6 +95,7 @@ def validate(artifact: str, output: str) -> dict:
             "--max-ambiguous-ratio",
             MAX_AMBIGUOUS_RATIO,
             "--require-metadata",
+            "--require-scope",
             "--output",
             output,
         ],
@@ -121,15 +134,15 @@ def check_drop(previous: dict, report: dict) -> None:
     new_entries = int((report.get("counts") or {}).get("entries") or 0)
     if not old_entries:
         return
-    allowed = old_entries * (1 - float(MAX_ENTRY_DROP))
+    allowed = old_entries * (1.0 - float(MAX_ENTRY_DROP))
     if new_entries < allowed:
         raise RuntimeError(
-            f"entry count dropped from {old_entries} to {new_entries}"
+            f"spatialite entry count dropped from {old_entries} to {new_entries}"
         )
 
 
 def upload(
-    artifact: str,
+    spatialite_artifact: str,
     validation_path: str,
     report: dict,
     pbf_md5: str,
@@ -137,29 +150,63 @@ def upload(
     if not BUCKET:
         raise RuntimeError("GAZETTEER_BUCKET is required")
     version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    artifact_sha = sha256(artifact)
-    artifact_bytes = os.path.getsize(artifact)
+    artifact_sha = sha256(spatialite_artifact)
+    artifact_bytes = os.path.getsize(spatialite_artifact)
     client = storage.Client()
     bucket = client.bucket(BUCKET)
     previous = previous_manifest(bucket)
     check_drop(previous, report)
+    meta = report.get("schemaMeta") or {}
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
         "version": version,
+        "format": "spatialite",
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "osmUrl": OSM_URL,
         "osmMd5": pbf_md5,
         "attribution": "OpenStreetMap contributors, ODbL",
-        "artifactUrl": public_url(version, "hcmc_gazetteer.json"),
-        "validationUrl": public_url(version, "validation.json"),
+        "spatialiteVersion": report.get("spatialiteVersion"),
+        "spatialiteSchemaVersion": report.get("schemaVersion"),
+        "spatialiteSchemaExpected": SPATIALITE_SCHEMA_VERSION,
+        "adminVersion": meta.get("admin_version"),
+        "adminSources": json.loads(meta.get("admin_sources") or "[]"),
+        "artifactUrl": public_url(version, "hcmc_gazetteer.sqlite"),
         "artifactSha256": artifact_sha,
         "artifactBytes": artifact_bytes,
+        "validationUrl": public_url(version, "validation.json"),
         "counts": report.get("counts") or {},
         "ambiguousRatio": report.get("ambiguousRatio"),
+        "spatialite": {
+            "format": "spatialite",
+            "filename": "hcmc_gazetteer.sqlite",
+            "url": public_url(version, "hcmc_gazetteer.sqlite"),
+            "sha256": artifact_sha,
+            "bytes": artifact_bytes,
+            "schemaVersion": report.get("schemaVersion"),
+            "spatialiteVersion": report.get("spatialiteVersion"),
+            "counts": report.get("counts") or {},
+        },
+        "licenses": [
+            {
+                "name": "OpenStreetMap ODbL",
+                "url": "https://www.openstreetmap.org/copyright",
+            },
+            {
+                "name": "OCHA HDX COD-AB Viet Nam CC BY-IGO",
+                "url": "https://data.humdata.org/dataset/cod-ab-vnm",
+            },
+            {
+                "name": "geoBoundaries gbOpen VNM ADM1 CC BY 4.0",
+                "url": "https://www.geoboundaries.org/",
+            },
+        ],
     }
     bucket.blob(
-        f"{PREFIX}/versions/{version}/hcmc_gazetteer.json"
-    ).upload_from_filename(artifact, content_type="application/json")
+        f"{PREFIX}/versions/{version}/hcmc_gazetteer.sqlite"
+    ).upload_from_filename(
+        spatialite_artifact,
+        content_type="application/vnd.sqlite3",
+    )
     bucket.blob(
         f"{PREFIX}/versions/{version}/validation.json"
     ).upload_from_filename(validation_path, content_type="application/json")
@@ -167,9 +214,10 @@ def upload(
     bucket.blob(
         f"{PREFIX}/versions/{version}/manifest.json"
     ).upload_from_string(payload, content_type="application/json")
-    current = bucket.blob(f"{PREFIX}/current/manifest.json")
-    current.cache_control = "no-cache, max-age=0"
-    current.upload_from_string(payload, content_type="application/json")
+    if PUBLISH_CURRENT:
+        current = bucket.blob(f"{PREFIX}/current/manifest.json")
+        current.cache_control = "no-cache, max-age=0"
+        current.upload_from_string(payload, content_type="application/json")
     return manifest
 
 
@@ -177,15 +225,15 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         pbf = root / "vietnam.osm.pbf"
-        artifact = root / "hcmc_gazetteer.json"
+        spatialite_artifact = root / "hcmc_gazetteer.sqlite"
         validation_path = root / "validation.json"
         pbf_md5 = download(OSM_URL, str(pbf))
-        build(str(pbf), str(artifact))
-        report = validate(str(artifact), str(validation_path))
+        build(str(pbf), str(spatialite_artifact), pbf_md5)
+        report = validate(str(spatialite_artifact), str(validation_path))
         if not report.get("ok"):
-            raise RuntimeError("gazetteer validation failed")
+            raise RuntimeError("spatialite gazetteer validation failed")
         manifest = upload(
-            str(artifact),
+            str(spatialite_artifact),
             str(validation_path),
             report,
             pbf_md5,

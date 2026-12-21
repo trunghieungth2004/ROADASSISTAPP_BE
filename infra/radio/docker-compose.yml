@@ -231,35 +231,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-
-  caddy:
-    profiles:
-      - routing
-    image: caddy:2.10-alpine
-    ports:
-      - "127.0.0.1:8080:8080"
-    env_file:
-      - ${VALHALLA_ENV_FILE:-./.valhalla.env}
-    volumes:
-      - ./config/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ${RADIO_RUNTIME_DIR:-./runtime}/caddy:/data
-      - ${RADIO_RUNTIME_DIR:-./runtime}/caddy/config:/config
-    depends_on:
-      valhalla:
-        condition: service_healthy
-    restart: unless-stopped
-    mem_limit: 256m
-    cpus: 0.5
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - "wget -q -O- http://127.0.0.1:2019/config/ >/dev/null || exit 1"
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 15s

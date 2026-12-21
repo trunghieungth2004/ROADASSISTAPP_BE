@@ -1,4 +1,5 @@
 from .components import ConfirmScreen, DialogScreen, HelpScreen
+from .pane import ServicePane, SinglePaneApp
 from .fan import fan_rpm_text, fetch_fan_status, pi_fan_summary
 from .format import (
     age_seconds,
@@ -18,6 +19,7 @@ from .resources import (
     radio_service_text,
     should_stack_resources,
 )
+from .shell import MasterShellApp, MasterTabBar, ServiceScreen, TabButton
 from .theme import APP_THEME, BASE_CSS
 
 __all__ = [
@@ -26,6 +28,12 @@ __all__ = [
     "ConfirmScreen",
     "DialogScreen",
     "HelpScreen",
+    "MasterShellApp",
+    "MasterTabBar",
+    "ServicePane",
+    "ServiceScreen",
+    "SinglePaneApp",
+    "TabButton",
     "age_seconds",
     "append_continuation",
     "append_label",
