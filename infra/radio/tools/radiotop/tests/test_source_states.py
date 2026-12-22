@@ -159,22 +159,27 @@ class SourceStateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.pane._pane_badge, "WARN")
 
     async def test_both_source_cards_show_equal_height_exit_rows(self):
-        self.window_state = "live"
-        app = RadiotopApp(
-            TwoSourceClient("live"),
-            refresh_seconds=999,
-        )
-        async with app.run_test(size=(140, 50)) as pilot:
-            await pilot.pause(0.5)
-            voh3 = app.panels["voh3"]
-            vov91 = app.panels["vov91"]
-            voh3_text = str(voh3.render())
-            vov91_text = str(vov91.render())
-            self.assertIn("exits 4/h", voh3_text)
-            self.assertIn("HTTP 502", voh3_text)
-            self.assertIn("exits 0/h", vov91_text)
-            self.assertIn("no capture exits", vov91_text)
-            self.assertEqual(voh3.region.height, vov91.region.height)
+        for width in (100, 120, 140):
+            self.window_state = "live"
+            app = RadiotopApp(
+                TwoSourceClient("live"),
+                refresh_seconds=999,
+            )
+            async with app.run_test(size=(width, 50)) as pilot:
+                await pilot.pause(0.5)
+                voh3 = app.panels["voh3"]
+                vov91 = app.panels["vov91"]
+                voh3_text = str(voh3.render())
+                vov91_text = str(vov91.render())
+                self.assertIn("exits 4/h", voh3_text)
+                self.assertIn("HTTP 502", voh3_text)
+                self.assertIn("exits 0/h", vov91_text)
+                self.assertIn("no capture exits", vov91_text)
+                self.assertEqual(
+                    voh3.region.height,
+                    vov91.region.height,
+                    f"source card heights differ at width {width}",
+                )
 
     async def test_grouped_view_collapses_event_siblings(self):
         app = RadiotopApp(
