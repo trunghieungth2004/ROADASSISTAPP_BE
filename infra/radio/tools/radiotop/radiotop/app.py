@@ -1035,15 +1035,24 @@ class SourcePanel(Static):
             ("  ", ""),
             (sparkline(list(self.history)), color),
         ])
-        if exits_hour or exit_reason:
-            parts.extend([
-                ("\nexits ", "dim"),
-                (f"{exits_hour}/h", "yellow" if exits_hour else "bold"),
-            ])
-            if exit_at:
-                parts.append((f"  {segment_age(exit_at)} ago", "dim"))
-            if exit_reason:
-                parts.append((f"  {str(exit_reason)[:48]}", "yellow"))
+        exit_age = f"{segment_age(exit_at)} ago" if exit_at else "-"
+        reason_text = str(exit_reason or "").strip()
+        if len(reason_text) > 40:
+            reason_text = reason_text[:39].rstrip() + "…"
+        if not reason_text:
+            reason_text = (
+                "no capture exits"
+                if not exits_hour and not exit_at else "-"
+            )
+        parts.extend([
+            ("\nexits ", "dim"),
+            (f"{exits_hour}/h", "yellow" if exits_hour else "bold"),
+            (f"  {exit_age}", "dim"),
+            (
+                f"  {reason_text}",
+                "yellow" if exits_hour and exit_reason else "dim",
+            ),
+        ])
         if error:
             parts.append((f"\n{str(error)[:80]}", "red"))
         self.border_title = name

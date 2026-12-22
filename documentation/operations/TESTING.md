@@ -44,8 +44,9 @@ gate regression fixtures, cluster diameter cap, incremental projection
 equivalence and cursor queries, capture fallback/url refresh,
 backup/restore sanitization, health monitor thresholds, merged-HCMC candidate
 span clamping, and non-resolver error attribution; the radiotop suite
-adds 40 client/UI tests including focus, Enter detail/dialogs, empty states,
-worker-music window errors, capture-exit reasons and retention thresholds.
+adds 41 client/UI tests including focus, Enter detail/dialogs, empty states,
+worker-music window errors, equal-height capture-exit rows and retention
+thresholds.
 The standalone fan suite adds 27 tests for curve
 steps, fixed/override modes, API validation, sysfs PWM, tach
 startup/recovery, fail-safe status, official Pi fan telemetry and fantop

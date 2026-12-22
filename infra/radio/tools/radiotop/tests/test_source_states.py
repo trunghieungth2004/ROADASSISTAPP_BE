@@ -98,6 +98,28 @@ class ExitReasonClient(FakeClient):
         return payload
 
 
+class TwoSourceClient(FakeClient):
+    def health(self):
+        payload = super().health()
+        voh3 = payload["sources"][0]
+        voh3.update({
+            "capture_exits_last_hour": 4,
+            "last_capture_exit_at": "2026-12-22T14:30:00+00:00",
+            "last_capture_exit_reason": "capture exited with code 1: HTTP 502",
+        })
+        vov91 = dict(voh3)
+        vov91.update({
+            "id": "vov91",
+            "name": "VOV91",
+            "frequency": "FM 91.0",
+            "capture_exits_last_hour": 0,
+            "last_capture_exit_at": None,
+            "last_capture_exit_reason": None,
+        })
+        payload["sources"].append(vov91)
+        return payload
+
+
 class SourceStateTest(unittest.IsolatedAsyncioTestCase):
     async def test_off_hours_state(self):
         app = RadiotopApp(
@@ -135,6 +157,24 @@ class SourceStateTest(unittest.IsolatedAsyncioTestCase):
             header = str(app.query_one("#header").render())
             self.assertIn("voh3 exit x1", header)
             self.assertEqual(app.pane._pane_badge, "WARN")
+
+    async def test_both_source_cards_show_equal_height_exit_rows(self):
+        self.window_state = "live"
+        app = RadiotopApp(
+            TwoSourceClient("live"),
+            refresh_seconds=999,
+        )
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause(0.5)
+            voh3 = app.panels["voh3"]
+            vov91 = app.panels["vov91"]
+            voh3_text = str(voh3.render())
+            vov91_text = str(vov91.render())
+            self.assertIn("exits 4/h", voh3_text)
+            self.assertIn("HTTP 502", voh3_text)
+            self.assertIn("exits 0/h", vov91_text)
+            self.assertIn("no capture exits", vov91_text)
+            self.assertEqual(voh3.region.height, vov91.region.height)
 
     async def test_grouped_view_collapses_event_siblings(self):
         app = RadiotopApp(

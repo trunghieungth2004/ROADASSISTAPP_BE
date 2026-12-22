@@ -61,9 +61,10 @@ resolver status, latency percentiles, compact retained-audio usage, worker
 music error windows (`errorsLastHour`, `consecutiveErrors`, last success/error)
 and per-source ingest details (capture state, last segment age, exits/stalls
 per hour, last exit time/reason and cadence alerts); `--once` prints the same
-health fields as JSON. Source cards and the header also show recent capture
-exit counts/reasons, and the tab badge turns `WARN` for capture exits/stalls
-or consecutive worker-music failures. Press `S` for the audio retention dialog
+health fields as JSON. Source cards always show a capture-exit row (`exits N/h  age  reason`; normal
+sources show `exits 0/h  -  no capture exits` so both cards stay the same
+height), the header shows recent exit counts, and the tab badge turns `WARN`
+for capture exits/stalls or consecutive worker-music failures. Press `S` for the audio retention dialog
 showing the current cap in GB, retained archive bytes/count/oldest/newest,
 free data disk and directory. Enter a cap and press Enter or Save; `0` disables
 retention and clears the archive. Local input errors stay in the dialog, while
