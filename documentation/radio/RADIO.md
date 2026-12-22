@@ -450,7 +450,12 @@ At the active 64 kbps MP3 rate the two sources generate roughly 1 GB/day, so
 fraction of the 33 GB free space on the current 59 GB card. Warn at 80% of
 the cap and 80% disk use; if a longer labeled corpus is needed, use at most
 8 GB on the SD card or point `RADIO_RETAINED_AUDIO_DIR` at external/NVMe
-storage. The deployment default remains `0` so retention is opt-in.
+storage. The deployment default remains `0` so retention is opt-in. The
+production Pi is configured with `RADIO_AUDIO_RETENTION_GB=4`,
+`RADIO_AUDIO_RETENTION_RESERVE_MB=2048`, and persisted
+`runtime/radio-settings.json` `{"audioRetentionGb": 4.0}`; `/health`,
+`/settings`, live `PATCH /settings`, and archive creation/pruning were
+verified after deployment.
 
 ## Multiple sources
 

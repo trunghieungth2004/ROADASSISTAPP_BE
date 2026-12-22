@@ -165,7 +165,11 @@ Disk notes: the Pi currently has a 59 GB SD card with about 33 GB free; two
 versions of merged-TP.HCM light + dark tiles use about 1.78 GB (207,236
 files). Monitor disk/inode use and move the runtime to NVMe/USB if a longer
 retention or larger coverage is needed; old Docker images are reclaimable
-separately.
+separately. On the current Pi `watch-tiles-sync.timer` and
+`watch-tiles-health.timer` are active user units (`linger` enabled); the
+15-minute audit writes `runtime/watch-tiles/health/latest.json` with
+`ok: true`, checks authenticated gateway manifest/tile responses, and updates
+the sync heartbeat on no-op runs.
 
 Cleanup:
 

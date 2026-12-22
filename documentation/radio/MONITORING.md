@@ -240,7 +240,10 @@ Music worker status exposes cumulative `errors`, `errorsLastHour`,
 non-zero consecutive errors degrade health. Extraction retries raise on
 429/5xx/network failures instead of skipping candidates; only permanent 4xx
 errors end the job immediately. Capture exits now retain an upstream HTTP or
-playlist failure reason for diagnosis. `coverage.py` and `audit_daily.py`
+playlist failure reason for diagnosis. On the production Pi the deployed
+health probe reports `ok: true` with consecutive music errors at `0` and
+`errorsLastHour` at `0` while historical cumulative errors remain visible.
+`coverage.py` and `audit_daily.py`
 print a text summary unless `--json` is used.
 
 ## Pi/local incident audit

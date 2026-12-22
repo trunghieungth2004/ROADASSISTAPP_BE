@@ -261,10 +261,15 @@ RADIO_DEPLOY_MODE=cc      # Cloud Build, cloud VM
 ```
 
 `--only radio` uses `RADIO_DEPLOY_MODE`; the deploy script still uses the same
-gcloud auth gate as every other step. Recommended production radio audio
-retention is `RADIO_AUDIO_RETENTION_GB=4` with
+gcloud auth gate as every other step. Production radio audio retention is
+`RADIO_AUDIO_RETENTION_GB=4` with
 `RADIO_AUDIO_RETENTION_RESERVE_MB=2048` (runtime setting persists in
-`runtime/radio-settings.json`; backup includes it). The interactive deploy menu asks for the
+`runtime/radio-settings.json`; backup includes it). The production Pi image
+was deployed by rsyncing `infra/radio` source while preserving `.env`,
+`config`, `models`, and `runtime`, tagging the previous image
+`roadassist-radio:pre-retention-20261222` for rollback, building
+`roadassist-radio:local`, and recreating only the `radio` container under the
+`music-gate` profile. The interactive deploy menu asks for the
 radio mode when step 6 is selected. `LL` asks for the device (`here` or `pi`).
 For `here`, it builds and starts the local node with the 68M Zipformer. For
 `pi`, it installs Docker, Compose and `acl`, configures Docker log rotation,
@@ -442,7 +447,10 @@ Because SQLite is required, deploy with staged artifact / per-node cutover:
 --stage-only` validates it on a node without switching live; then cut over and
 promote `current`.
 
-Deploy the Python spatialite resolver separately before deploying Functions:
+Deploy the Python spatialite resolver separately before deploying Functions;
+the resolver image tag hashes `app/resolver.py` and related files, so
+deploying the resolver service updates the same `radio-geo-resolver` Cloud Run
+service in place (current production revision serves 100% traffic):
 
 ```bash
 cd infra/radio
