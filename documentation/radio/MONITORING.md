@@ -77,8 +77,11 @@ resolver pipeline (`pipeline: "spatialite"`, format, path, schema, counts) and
 the last resolver engine/status. `radiotop` shows `geo:SPATIALITE` and
 `res:SPATIALITE`; `P` shows provider latency/error/fallback detail, `I` shows
 full pipeline/gazetteer details including schema/POI/intersection counts,
-resolver latency and compact retained-audio usage, and `S` edits the bounded
-audio retention cap live. The `RADIO SERVICE` card shows retained usage/cap.
+resolver latency, compact retained-audio usage, worker music window errors and
+per-source ingest exits/stalls/reasons, and `S` edits the bounded audio
+retention cap live. The `RADIO SERVICE` card shows retained usage/cap/percent
+and worker music errors in the last hour/consecutive failures. Source cards
+and the header surface recent capture exit counts and reasons.
 `GET /settings` and `PATCH /settings` require `X-Radio-Control`; `/health`
 exposes `settings.audioRetentionGb` and archive `retention` counts and ages.
 Incident detail shows match provenance, extraction/resolver

@@ -117,6 +117,14 @@ def status_text(payload, action_state=None, tz_offset=7.0):
     gateway = payload.get("gateway")
     current_version = payload.get("current") or payload.get("version") or "-"
     age_seconds = _number(payload.get("ageSeconds"))
+    heartbeat_age = _number(payload.get("heartbeatAgeSeconds"))
+    stale_seconds = _number(payload.get("staleSeconds"))
+    last_check_at = payload.get("lastCheckAt") or state.get("lastCheckAt")
+    last_check_status = payload.get("lastCheckStatus") or state.get("lastCheckStatus") or "-"
+    last_check_error = payload.get("lastError") or state.get("lastError")
+    health_timer_info = payload.get("healthTimerInfo") if isinstance(payload.get("healthTimerInfo"), dict) else {}
+    health_timer_state = str(payload.get("healthTimer") or health_timer_info.get("state") or "unknown")
+    audit = payload.get("audit") if isinstance(payload.get("audit"), dict) else {}
 
     text.append(" WATCH TILES ", "bold reverse")
     text.append("  status ", "dim")
@@ -127,6 +135,18 @@ def status_text(payload, action_state=None, tz_offset=7.0):
     text.append(
         f"{duration_text(age_seconds)} ago" if age_seconds is not None else "-",
         "bold",
+    )
+    heartbeat_style = (
+        "bold red"
+        if heartbeat_age is not None
+        and stale_seconds is not None
+        and heartbeat_age > stale_seconds
+        else "bold"
+    )
+    text.append("  checked ", "dim")
+    text.append(
+        f"{duration_text(heartbeat_age)} ago" if heartbeat_age is not None else "-",
+        heartbeat_style,
     )
     timer_state = str(payload.get("timer") or timer_info.get("state") or "unknown")
     text.append("  timer ", "dim")
@@ -147,6 +167,75 @@ def status_text(payload, action_state=None, tz_offset=7.0):
     _append_field(text, "previous", state.get("previous") or last_pull.get("previous") or "-", "bold")
     manifest_url = manifest.get("url") or last_pull.get("manifestUrl") or "-"
     _append_field(text, "manifest", manifest_url, "dim")
+    check_style = "bold red" if last_check_status == "failed" else "bold"
+    _append_field(
+        text,
+        "last check",
+        f"{last_check_status} at {_timestamp(last_check_at, tz_offset)} ({_age(last_check_at)})",
+        check_style,
+    )
+    if last_check_error:
+        _append_field(text, "error", str(last_check_error)[:180], "bold red")
+
+    _append_section(text, "HEALTH AUDIT")
+    if audit.get("available"):
+        audit_ok = audit.get("ok")
+        audit_value = (
+            "ok" if audit_ok is True
+            else "failed" if audit_ok is False
+            else "-"
+        )
+        audit_style = (
+            "bold green" if audit_ok is True
+            else "bold red" if audit_ok is False
+            else "bold yellow"
+        )
+        _append_field(text, "result", audit_value, audit_style, first=True)
+        _append_field(
+            text,
+            "checked",
+            f"{_timestamp(audit.get('ts'), tz_offset)} ({_age(audit.get('ts'))})",
+            "bold",
+        )
+        audit_checks = audit.get("checks") if isinstance(audit.get("checks"), dict) else {}
+        if audit_checks:
+            passed = sum(
+                1 for item in audit_checks.values()
+                if isinstance(item, dict) and item.get("ok") is True
+            )
+            failed = [
+                str(name) for name, item in audit_checks.items()
+                if isinstance(item, dict) and item.get("ok") is False
+            ]
+            check_value = f"{passed} ok, {len(failed)} failed"
+            if failed:
+                check_value += f" ({', '.join(failed[:4])})"
+            _append_field(
+                text,
+                "checks",
+                check_value,
+                "bold red" if failed else "bold green",
+            )
+        problems = audit.get("problems") if isinstance(audit.get("problems"), list) else []
+        if problems:
+            _append_field(
+                text,
+                "problems",
+                "; ".join(str(item) for item in problems[:3])[:180],
+                "bold red",
+            )
+        elif audit.get("error"):
+            _append_field(text, "error", str(audit.get("error"))[:180], "bold red")
+        failures_24h = _number(audit.get("failures24h")) or 0
+        if failures_24h:
+            _append_field(
+                text,
+                "24h failures",
+                f"{int(failures_24h)}  last {_age(audit.get('lastFailureAt'))}",
+                "bold yellow",
+            )
+    else:
+        _append_field(text, "result", "unavailable", "dim", first=True)
 
     _append_section(text, "LATEST MANIFEST / BUNDLE")
     if manifest.get("fetched"):
@@ -284,6 +373,17 @@ def status_text(payload, action_state=None, tz_offset=7.0):
     if timer_info.get("last"):
         timer_line += f"  last {timer_info['last']}"
     _append_field(text, "timer", timer_line, "bold" if timer_state == "active" else "bold yellow")
+    health_timer_line = health_timer_state
+    if health_timer_info.get("next"):
+        health_timer_line += f"  next {health_timer_info['next']}"
+    if health_timer_info.get("last"):
+        health_timer_line += f"  last {health_timer_info['last']}"
+    _append_field(
+        text,
+        "health timer",
+        health_timer_line,
+        "bold" if health_timer_state == "active" else "bold yellow",
+    )
     _append_field(
         text,
         "state",

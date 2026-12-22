@@ -44,14 +44,15 @@ gate regression fixtures, cluster diameter cap, incremental projection
 equivalence and cursor queries, capture fallback/url refresh,
 backup/restore sanitization, health monitor thresholds, merged-HCMC candidate
 span clamping, and non-resolver error attribution; the radiotop suite
-adds 28 client/UI tests including focus, Enter detail/dialogs, and empty
-states. The standalone fan suite adds 27 tests for curve
+adds 40 client/UI tests including focus, Enter detail/dialogs, empty states,
+worker-music window errors, capture-exit reasons and retention thresholds.
+The standalone fan suite adds 27 tests for curve
 steps, fixed/override modes, API validation, sysfs PWM, tach
 startup/recovery, fail-safe status, official Pi fan telemetry and fantop
 focus/curve editing UI. The routing tools suite adds 11 tests for tile
 sync/rollback, health audit/coverage/retention, bearer scoping and remote
-telemetry; routetop adds 15 formatting/UI tests including route detail and
-logs focus.
+telemetry; routetop adds 16 formatting/UI tests including route detail, logs
+focus, stale tiles and probe-error surfacing.
 
 ### Watch map tile sync tests
 
@@ -62,10 +63,11 @@ Watch-tiles health uses `pi/watch_audit.py` and the same unit install
 Master TUI: `cd infra/mastertop && ./run --help && .venv/bin/python -m unittest discover -s tests -v` covers grouped/shared CLI options (`--tz-offset`, `--ssh-host`/`--ssh-key`, `--fan-url`, `--watch-root`, `--watch-refresh`), rejection of removed duplicate flags, tab switching/cycling, plain numeric tab prefixes, focus defaults and preservation, Enter incident/route/fan/preview opening, dialog focus restore, modal guards, symbol badges only (no telemetry detail), responsive widths, lazy active-pane lifecycle, empty states, and aggregate `--once` output; the four standalone TUI suites still run through their original wrappers.
 
 `infra/watch-tiles/tools/watchtop/tests/test_watchtop.py` covers status
-badges, tile counts, stale/error states, token-file reading, enriched latest
-pull/manifest/bundle/check metadata, host/Pi resources fields, shared fan
-attachment for master Watch resources, real verify pass/fail, local tile
-reads, batched SSH tile reads, viewport geometry, half-block viewport
+badges, tile counts, stale/error states, heartbeat versus update age, failed
+check warnings, health-audit latest/history fields, token-file reading,
+enriched latest pull/manifest/bundle/check metadata, host/Pi resources fields,
+shared fan attachment for master Watch resources, real verify pass/fail, local
+tile reads, batched SSH tile reads, viewport geometry, half-block viewport
 rendering, async status/sync/verify/logs, and full-viewport preview
 pan/zoom/theme/missing tiles. UI tests require Textual, Rich, and Pillow and
 are skipped by a bare system Python that lacks them; the `./run --help` step

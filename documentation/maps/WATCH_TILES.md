@@ -218,10 +218,15 @@ It shows a **PI RESOURCES** card (CPU/load, RAM, disk, temperature, 12V fan,
 Pi fan, throttle, uptime/model) plus a structured status view with last pull,
 latest GCS manifest, bundle name/size/SHA-256, expected versus on-disk tile
 counts, zoom/themes and bounds, retained versions, disk free, gateway
-HTTP/latency, timer schedule, and last sync/verify actions. Host metrics are
-collected on the Pi in the same SSH status snapshot (and included under `host`
-in `--once`). Status auto-refreshes while active; status collection, sync,
-verify, and logs run in background workers with busy state.
+HTTP/latency, sync heartbeat/check state, health-audit result/checks/problems
+and 24-hour failures, both sync and health timer schedules, and last
+sync/verify actions. It reads `runtime/watch-tiles/health/latest.json` and
+`health.jsonl` alongside `state.json`; fresh no-op checks keep the badge
+healthy, failed checks/audits show `WARN`, and missing/expired state shows
+`STALE`/`ERROR`. Host metrics are collected on the Pi in the same SSH status
+snapshot (and included under `host` in `--once`). Status auto-refreshes while
+active; status collection, sync, verify, and logs run in background workers
+with busy state.
 
 Keys: `r` refresh, `p`/`Enter` preview tiles, `s` run sync (confirm), `v` real
 verify of state/current/tiles/manifest/bytes/SHA-256/counts/gateway, `l`

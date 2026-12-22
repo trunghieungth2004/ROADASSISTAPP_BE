@@ -174,6 +174,57 @@ class RoutetopAppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.3)
                 self.assertEqual(app.screen.focused.id, "routes-table")
 
+    async def test_tiles_stale_and_probe_error_are_surfaced(self):
+        status = {
+            "statusCode": 200,
+            "latencyMs": 12,
+            "body": {
+                "version": "3.9.3",
+                "tileset_last_modified": 1790000000,
+            },
+            "error": None,
+        }
+        remote = {
+            "data": {
+                "containers": {},
+                "tiles": {"version": "v1", "manifestPresent": True, "versions": []},
+                "health": {
+                    "probes24h": 4,
+                    "ok24h": 3,
+                    "latest": {
+                        "ok": False,
+                        "tilesStale": True,
+                        "error": "routing tiles stale for 10.2d (limit 9d)",
+                    },
+                },
+            },
+            "error": None,
+        }
+        with (
+            patch.object(routing_common, "status", return_value=status),
+            patch.object(routing_common, "host_health", return_value={"statusCode": 200, "body": {}}),
+            patch.object(routing_common, "recent_routes", return_value={"routes": []}),
+            patch.object(routing_common, "remote_probe", return_value=remote),
+            patch.object(routing_common, "container_logs", return_value={"text": ""}),
+        ):
+            app = RoutetopApp(
+                url="https://valhalla.example",
+                refresh_seconds=999,
+                ssh_host="pi@example",
+                api_url="https://api.example",
+                api_secret="secret",
+            )
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.pause(0.6)
+                overview = str(app.query_one("#overview").render())
+                resources = str(app.query_one("#route-resources").render())
+                self.assertIn("tiles stale", overview.lower())
+                self.assertIn("routing tiles stale", resources)
+                self.assertIn("STALE", resources)
+                self.assertIn("FAILED", resources)
+                self.assertIn("last error", resources)
+                self.assertEqual(app.pane._pane_badge, "WARN")
+
     async def test_resource_layout_stacks_on_narrow_terminal(self):
         with patch.object(routing_common, "status", return_value={}):
             app = RoutetopApp(

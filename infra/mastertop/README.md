@@ -88,8 +88,12 @@ The active tab keeps its standalone keys. For example:
   status badges: `1 Radio ●`, `2 Routing …`, `3 Fan ▲`, `4 Watch tiles ✕`.
   There is no duplicate telemetry header; every tab already shows its own
   resource/status data. Badge colour carries the status, so tabs stay compact.
-  Hidden tabs keep their last badge. A one-line hint bar shows global
-  shortcuts plus the active tab's most useful keys.
+  Radio reports `WARN` on capture exits/stalls or consecutive worker-music
+  errors and `ERR` when a live source stops/errors or gazetteer/resolver
+  fails; Routing reports `WARN` on stale tiles or failed health probes; Watch
+  tiles reports `WARN`/`ERR` for failed checks/audit or stale heartbeat. Hidden
+  tabs keep their last badge. A one-line hint bar shows global shortcuts plus
+  the active tab's most useful keys.
 - Only the active tab polls; switching away pauses its timers, and switching
   back resumes and refreshes it. One unavailable service shows an error in
   its own tab without breaking the others.
@@ -100,8 +104,10 @@ The active tab keeps its standalone keys. For example:
   sync, verify, and log collection in background workers with visible busy
   state. Its structured view reports the last pull, latest GCS manifest,
   bundle size/SHA-256, expected versus on-disk counts, coverage/bounds,
-  versions, disk free, gateway HTTP/latency, timer schedule, and last
-  sync/verify actions. `v` performs real checks instead of only refreshing.
+  versions, disk free, gateway HTTP/latency, sync heartbeat/check state,
+  health-audit result/checks/problems and 24-hour failures, both sync and
+  health timer schedules, and last sync/verify actions. `v` performs real
+  checks instead of only refreshing.
 - Routing's cloud/logs actions and Watch tiles share `--ssh-host`/`--ssh-key`
   and one `--tz-offset`; `--fan-url` feeds the Fan tab plus the Radio,
   Routing, and Watch Pi resources cards. Watch tiles collects its state and

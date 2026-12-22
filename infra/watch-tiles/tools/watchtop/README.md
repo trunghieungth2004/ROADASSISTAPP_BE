@@ -37,7 +37,15 @@ Sections:
 
 The separate `watch-tiles-health.timer` writes automated audit snapshots to
 `runtime/watch-tiles/health/latest.json` and `health.jsonl`; `watchtop` reads
-the same state including `lastCheckAt`/`lastCheckStatus` heartbeats.
+both files and the sync state heartbeat (`lastCheckAt`, `lastCheckStatus`,
+`lastCheckedVersion`, `lastError`). The header shows both sync age and
+heartbeat age, the `HEALTH AUDIT` section shows result/checks/problems,
+24-hour failure count and latest failure time, and the service section shows
+both `watch-tiles-sync.timer` and `watch-tiles-health.timer` states with
+next/last times. Fresh no-op checks keep the badge healthy even when the
+active tile version is old; failed checks or failed audits report `WARN`,
+and missing/expired state reports `STALE`/`ERROR`. `v` verification includes
+last-check status, heartbeat age and health-audit status.
 
 `v` runs real verification: state/current consistency, non-zero tiles,
 manifest fetch/version match, bundle bytes and SHA-256, expected tile counts and

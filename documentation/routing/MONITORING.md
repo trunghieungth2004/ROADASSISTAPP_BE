@@ -28,8 +28,9 @@ table, scrollable dialogs, help screen and key conventions.
 The TUI shows:
 
 ```text
-Valhalla status, version and tiles age
+Valhalla status, version and tiles age (red/STALE when the health probe reports stale tiles)
 last smoke status, latency, distance, duration and age
+latest health-probe result, error text and probe age
 recent live POST /routes requests, newest first: origin/destination, distance,
   duration, source, hazards/warnings/stops flags, cache state and options
   (enter opens a fully scrollable detail view with stop coordinates)
@@ -37,10 +38,14 @@ Pi CPU, load, RAM, disk, temperature, custom 12V fan duty/RPM/mode, official
   Pi fan PWM/RPM, throttle and model (hardware only; no radio service fields)
 Valhalla/Pi gateway Caddy container status, health, memory/limit, CPU and restarts
 tile version, sync age, current symlink, manifest presence and retained sizes
-24-hour probe availability, smoke p95, latest probe age and max gap
+24-hour probe availability, smoke p95, latest probe age/result and max gap,
+  plus `tiles STALE` / `latest FAILED` and the last probe error
 Valhalla or Pi gateway Caddy logs from the Pi, with warn/error filtering and auto-refresh
 legacy Cloud Run revision when --cloud is used
 ```
+
+The tab badge reports `OK`, `WARN` (stale tiles or failed/latest probe error)
+or `ERR` (Valhalla status unreachable).
 
 The Routes tab reads `/internal/routing/routes` with
 `X-Routing-TUI-Secret`; the secret comes from the git-crypt protected

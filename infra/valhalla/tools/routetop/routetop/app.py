@@ -221,6 +221,11 @@ def overview_text(data: dict) -> Text:
     smoke_body = smoke.get("body") if isinstance(smoke.get("body"), dict) else {}
     trip = smoke_body.get("trip") if isinstance(smoke_body, dict) else {}
     summary = trip.get("summary") if isinstance(trip, dict) else {}
+    remote = data.get("remote") if isinstance(data.get("remote"), dict) else {}
+    remote_data = remote.get("data") if isinstance(remote.get("data"), dict) else {}
+    remote_health = remote_data.get("health") if isinstance(remote_data.get("health"), dict) else {}
+    latest = remote_health.get("latest") if isinstance(remote_health.get("latest"), dict) else {}
+    tiles_stale = latest.get("tilesStale") is True
     ok = status.get("statusCode") == 200
     text = Text.assemble(
         (" ROUTING", "bold reverse"),
@@ -234,8 +239,16 @@ def overview_text(data: dict) -> Text:
         ("  version ", "dim"),
         (str(body.get("version") or "-"), ""),
         ("  tiles ", "dim"),
-        (tiles_age(body.get("tileset_last_modified")), ""),
+        (
+            tiles_age(body.get("tileset_last_modified")),
+            "bold red" if tiles_stale else "",
+        ),
     )
+    if tiles_stale:
+        text.append("  STALE", "bold red")
+    latest_error = latest.get("error") if isinstance(latest, dict) else None
+    if latest.get("ok") is False and latest_error:
+        text.append(f"\n health   {str(latest_error)[:100]}", "bold yellow")
     parts: list[tuple[str, str]] = []
     if cloud.get("available"):
         parts.extend([
@@ -414,6 +427,18 @@ def routing_resources_text(data: dict) -> Text:
         ):
             text.append("  gap ", "dim")
             text.append(f"{int(health['maxGapSeconds'])}s", "bold yellow")
+        if isinstance(latest, dict) and latest:
+            if latest.get("tilesStale") is True:
+                text.append("  tiles ", "dim")
+                text.append("STALE", "bold red")
+            if latest.get("ok") is False:
+                text.append("  latest ", "dim")
+                text.append("FAILED", "bold red")
+            latest_error = latest.get("error")
+            if latest_error:
+                append_continuation(text)
+                text.append("last error ", "dim")
+                text.append(str(latest_error)[:100], "bold red")
     if error:
         append_label(text, "error")
         text.append(str(error), "bold red")
@@ -665,9 +690,32 @@ class RoutetopPane(ServicePane):
         self._last_updated_at = time.monotonic()
         self.update_view()
         code = self.status.get("statusCode")
+        remote_data = (
+            self.remote_info.get("data")
+            if isinstance(self.remote_info, dict)
+            and isinstance(self.remote_info.get("data"), dict)
+            else {}
+        )
+        remote_health = (
+            remote_data.get("health")
+            if isinstance(remote_data.get("health"), dict)
+            else {}
+        )
+        latest = (
+            remote_health.get("latest")
+            if isinstance(remote_health.get("latest"), dict)
+            else {}
+        )
+        probe_warn = (
+            latest.get("tilesStale") is True
+            or latest.get("ok") is False
+            or bool(remote_health.get("error"))
+        )
         if self.status_error or (code is not None and code != 200):
             badge = "ERR" if code != 200 else "WARN"
         elif self.routes_error:
+            badge = "WARN"
+        elif code == 200 and probe_warn:
             badge = "WARN"
         elif code == 200:
             badge = "OK"
@@ -687,6 +735,7 @@ class RoutetopPane(ServicePane):
             "status": self.status,
             "cloud": self.cloud_info,
             "smoke": self.smoke,
+            "remote": self.remote_info,
             "error": self.status_error,
         })
         if self.smoke_loading:

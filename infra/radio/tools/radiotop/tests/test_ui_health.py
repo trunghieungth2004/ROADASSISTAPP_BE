@@ -195,11 +195,48 @@ class HealthUiTests(unittest.IsolatedAsyncioTestCase):
         }))
         self.assertIn("audio", text)
         self.assertIn("512.0 MB / 2.0 GB", text)
+        self.assertIn("25%", text)
         self.assertIn("3 files", text)
         disabled = str(radio_service_text({
             "retention": {"bytes": 0, "limitBytes": 0, "count": 0},
         }))
         self.assertIn("0.0 B / off", disabled)
+        warning = str(radio_service_text({
+            "retention": {
+                "bytes": 900 * 1024 ** 2,
+                "limitBytes": 1024 ** 3,
+                "count": 2,
+            },
+        }))
+        self.assertIn("88%", warning)
+
+    def test_radio_service_text_shows_worker_music_window_errors(self):
+        from tui_common import radio_service_text
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        text = str(radio_service_text({
+            "workerMusic": {
+                "enabled": True,
+                "checked": 10,
+                "skipped": 2,
+                "errors": 5,
+                "errorsLastHour": 2,
+                "consecutiveErrors": 1,
+                "lastSuccessAt": (now - timedelta(seconds=30)).isoformat(),
+                "lastError": "HTTP 502",
+                "lastErrorAt": (now - timedelta(seconds=10)).isoformat(),
+            },
+        }))
+        self.assertIn("wmusic", text)
+        self.assertIn("2/h", text)
+        self.assertIn("consec 1", text)
+        self.assertIn("ok 30s", text)
+        self.assertIn("err 10s ago", text)
+        off = str(radio_service_text({
+            "workerMusic": {"enabled": False, "errorsLastHour": 0, "consecutiveErrors": 0},
+        }))
+        self.assertIn("wmusic", off)
+        self.assertIn("off", off)
 
     async def test_pi_resources_show_fan_speed_and_mode(self):
         from tui_common import pi_resources_text

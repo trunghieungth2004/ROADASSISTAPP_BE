@@ -73,7 +73,11 @@ The Pi Resources card shows hardware only plus both fans: custom 12V fan
 duty/RPM/mode and the official Pi fan PWM/RPM read-only; radio process RSS is
 not included. The second card shows Valhalla and
 Pi gateway Caddy container status, memory/CPU/restart counts, tile version and sync age,
-manifest presence and 24-hour health-probe availability and smoke latency.
+manifest presence, 24-hour health-probe availability and smoke latency, plus
+the latest probe result/error and an explicit `tiles STALE` marker when
+`routing_health.py` reports stale tiles. The overview colors a stale tile age
+and shows the latest probe error; the tab badge becomes `WARN` on stale tiles
+or a failed/missing health probe.
 Custom fan data comes from `--fan-url` (tunneled through `18093` by
 `pi-tui.sh`) and falls back independently if unavailable; official Pi fan data
 comes from the radio host health payload. Resource cards stack vertically on

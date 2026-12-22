@@ -225,6 +225,9 @@ class HeaderBar(Static):
                 alerts.append(f"{label} err")
                 down = True
                 continue
+            exits = int(source.get("capture_exits_last_hour") or 0)
+            if exits > 0:
+                alerts.append(f"{label} exit x{exits}")
             if cadence.get("alert") == "gap":
                 alerts.append(f"{label} gap {cadence.get('lastGapSeconds'):.0f}s")
             elif cadence.get("alert") == "empty":
@@ -562,6 +565,13 @@ class PipelineScreen(DialogScreen):
                 and count
                 else "-"
             )
+            percent = (
+                f"  {used / limit * 100:.0f}%"
+                if isinstance(used, (int, float))
+                and isinstance(limit, (int, float))
+                and limit > 0
+                else ""
+            )
             retention_lines = [
                 "",
                 "RETENTION",
@@ -570,11 +580,76 @@ class PipelineScreen(DialogScreen):
                     f"{human_bytes(used) if isinstance(used, (int, float)) else '-'}"
                     " / "
                     f"{human_bytes(limit) if isinstance(limit, (int, float)) and limit > 0 else 'off'}"
+                    f"{percent}"
                     f"  ({int(count) if isinstance(count, (int, float)) else 0} files)"
                 ),
                 f"  oldest/newest {age}",
                 f"  directory    {retention.get('path') or '-'}",
             ]
+        worker_music = self.health.get("workerMusic") or {}
+        worker_lines: list[str] = []
+        if isinstance(worker_music, dict) and worker_music:
+            worker_lines = [
+                "",
+                "WORKER MUSIC",
+                f"  enabled      {'yes' if worker_music.get('enabled') else 'no'}",
+                (
+                    "  checked      "
+                    f"{worker_music.get('checked', 0)}  "
+                    f"skipped {worker_music.get('skipped', 0)}"
+                ),
+                (
+                    "  errors       "
+                    f"total {worker_music.get('errors', 0)}  "
+                    f"last hour {worker_music.get('errorsLastHour', 0)}  "
+                    f"consecutive {worker_music.get('consecutiveErrors', 0)}"
+                ),
+                (
+                    "  last success "
+                    f"{format_timestamp(worker_music.get('lastSuccessAt'), self.tz_offset) or '-'}"
+                ),
+                f"  last error   {worker_music.get('lastError') or '-'}",
+                (
+                    "  error at     "
+                    f"{format_timestamp(worker_music.get('lastErrorAt'), self.tz_offset) or '-'}"
+                ),
+            ]
+        sources = self.health.get("sources") or []
+        ingest_lines: list[str] = []
+        if sources:
+            ingest_lines = ["", "INGEST"]
+            for source in sources:
+                if not isinstance(source, dict):
+                    continue
+                source_label = str(source.get("id") or "?")
+                capture = "capturing" if source.get("capture_running") else "stopped"
+                segment_age = age_seconds(source.get("last_segment_at"))
+                segment_text = (
+                    f"{duration_text(segment_age)} ago"
+                    if segment_age is not None else "-"
+                )
+                cadence = source.get("cadence") or {}
+                ingest_lines.extend([
+                    f"  [{source_label}] {capture}  last segment {segment_text}",
+                    (
+                        "    exits/h        "
+                        f"{int(source.get('capture_exits_last_hour') or 0)}  "
+                        f"stalls/h {int(source.get('capture_stalls_last_hour') or 0)}  "
+                        f"capture failures {source.get('capture_failures', 0)}"
+                    ),
+                    (
+                        "    last exit      "
+                        f"{format_timestamp(source.get('last_capture_exit_at'), self.tz_offset) or '-'}"
+                    ),
+                    f"    exit reason    {source.get('last_capture_exit_reason') or '-'}",
+                    (
+                        "    cadence        "
+                        f"alert {cadence.get('alert') or '-'}  "
+                        f"gap {cadence.get('lastGapSeconds', '-')}s  "
+                        f"empty {cadence.get('emptyStreak', 0)}  "
+                        f"gaps/h {cadence.get('gapsLastHour', 0)}"
+                    ),
+                ])
         lines = [
             "PIPELINE / GAZETTEER",
             "",
@@ -612,6 +687,8 @@ class PipelineScreen(DialogScreen):
             ),
             f"  last success {format_timestamp(resolver.get('lastSuccessAt'), self.tz_offset)}",
             f"  last error   {resolver.get('lastError') or '-'}",
+            *worker_lines,
+            *ingest_lines,
             *retention_lines,
             "",
             "Esc / q close",
@@ -864,6 +941,9 @@ class SourcePanel(Static):
         off_air = str(source.get("offAirState") or "live")
         alert = cadence.get("alert")
         empty_streak = int(cadence.get("emptyStreak") or 0)
+        exits_hour = int(source.get("capture_exits_last_hour") or 0)
+        exit_reason = source.get("last_capture_exit_reason")
+        exit_at = source.get("last_capture_exit_at")
         if not enabled:
             color = "gray"
             state = "DISABLED"
@@ -955,6 +1035,15 @@ class SourcePanel(Static):
             ("  ", ""),
             (sparkline(list(self.history)), color),
         ])
+        if exits_hour or exit_reason:
+            parts.extend([
+                ("\nexits ", "dim"),
+                (f"{exits_hour}/h", "yellow" if exits_hour else "bold"),
+            ])
+            if exit_at:
+                parts.append((f"  {segment_age(exit_at)} ago", "dim"))
+            if exit_reason:
+                parts.append((f"  {str(exit_reason)[:48]}", "yellow"))
         if error:
             parts.append((f"\n{str(error)[:80]}", "red"))
         self.border_title = name
@@ -1504,9 +1593,44 @@ class RadiotopPane(ServicePane):
         self.rebuild_incident_table()
         gaz_label, _ = gazetteer_status(health)
         res_label, _ = resolver_status(health)
-        if gaz_label in {"ERROR", "LEGACY-CONFIG"} or res_label == "ERROR":
+        source_error = False
+        source_warn = False
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            window_state = str(source.get("windowState") or "live")
+            off_air = str(source.get("offAirState") or "live")
+            if (
+                source.get("enabled")
+                and not source.get("capture_running")
+                and window_state == "live"
+                and off_air == "live"
+            ):
+                source_error = True
+            if source.get("last_error"):
+                source_error = True
+            if (
+                int(source.get("capture_exits_last_hour") or 0) > 0
+                or int(source.get("capture_stalls_last_hour") or 0) > 0
+            ):
+                source_warn = True
+        worker_music = health.get("workerMusic") or {}
+        worker_errors = (
+            int(worker_music.get("consecutiveErrors") or 0)
+            if isinstance(worker_music, dict) else 0
+        )
+        if (
+            gaz_label in {"ERROR", "LEGACY-CONFIG"}
+            or res_label == "ERROR"
+            or source_error
+        ):
             badge = "ERR"
-        elif gaz_label != "SPATIALITE" or res_label != "SPATIALITE":
+        elif (
+            gaz_label != "SPATIALITE"
+            or res_label != "SPATIALITE"
+            or source_warn
+            or worker_errors > 0
+        ):
             badge = "WARN"
         else:
             badge = "OK"
@@ -1935,7 +2059,7 @@ class RadiotopPane(ServicePane):
             "p                    pause or resume publishing\n"
             "R                    restart selected source capture\n"
             "P                    provider status and today totals\n"
-            "I                    pipeline, gazetteer and resolver status\n"
+            "I                    pipeline, ingest, worker, gazetteer and resolver status\n"
             "S                    audio retention settings\n"
             "H                    hotspot report\n"
             "i                    focus incidents\n"

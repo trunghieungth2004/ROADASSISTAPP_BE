@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -70,6 +71,102 @@ class WatchTopStatusTests(unittest.TestCase):
         }))
         payload = collect_status(root=self.root, stale_seconds=3600)
         self.assertEqual(payload["badge"], "STALE")
+
+    def test_fresh_heartbeat_keeps_old_update_healthy(self):
+        now = datetime.now(timezone.utc).isoformat()
+        (self.state_root / "state.json").write_text(json.dumps({
+            "status": "updated",
+            "version": "v2",
+            "at": "2020-01-01T00:00:00+00:00",
+            "lastCheckAt": now,
+            "lastCheckStatus": "up_to_date",
+            "lastCheckedVersion": "v2",
+        }))
+        payload = collect_status(root=self.root, stale_seconds=3600)
+        self.assertEqual(payload["badge"], "OK")
+        self.assertGreater(payload["ageSeconds"], 100000)
+        self.assertIsNotNone(payload["heartbeatAgeSeconds"])
+        self.assertLess(payload["heartbeatAgeSeconds"], 60)
+        self.assertEqual(payload["lastCheckStatus"], "up_to_date")
+        self.assertEqual(payload["lastCheckedVersion"], "v2")
+
+    def test_failed_last_check_is_warn_with_error(self):
+        now = datetime.now(timezone.utc).isoformat()
+        (self.state_root / "state.json").write_text(json.dumps({
+            "status": "updated",
+            "version": "v2",
+            "at": now,
+            "lastCheckAt": now,
+            "lastCheckStatus": "failed",
+            "lastError": "checksum mismatch",
+        }))
+        payload = collect_status(root=self.root, stale_seconds=3600)
+        self.assertEqual(payload["badge"], "WARN")
+        self.assertEqual(payload["lastCheckStatus"], "failed")
+        self.assertEqual(payload["lastError"], "checksum mismatch")
+
+    def test_health_audit_file_and_history_are_exposed(self):
+        now = datetime.now(timezone.utc)
+        health_dir = self.state_root / "health"
+        health_dir.mkdir(parents=True, exist_ok=True)
+        (health_dir / "latest.json").write_text(json.dumps({
+            "ts": now.isoformat(),
+            "ok": False,
+            "problems": ["gateway_tile: HTTP 404"],
+            "error": "gateway_tile: HTTP 404",
+            "checks": {
+                "gateway_tile": {"ok": False, "detail": "HTTP 404"},
+                "state": {"ok": True, "detail": "updated"},
+            },
+            "heartbeatAgeSeconds": 30.0,
+            "totalTiles": 2,
+        }))
+        (health_dir / "health.jsonl").write_text(
+            json.dumps({"ts": now.isoformat(), "ok": False}) + "\n"
+            + json.dumps({"ts": "2026-01-01T00:00:00+00:00", "ok": False}) + "\n"
+        )
+        state = json.loads((self.state_root / "state.json").read_text())
+        state.update({
+            "lastCheckAt": now.isoformat(),
+            "lastCheckStatus": "up_to_date",
+        })
+        (self.state_root / "state.json").write_text(json.dumps(state))
+        payload = collect_status(root=self.root, stale_seconds=3600)
+        self.assertEqual(payload["badge"], "WARN")
+        audit = payload["audit"]
+        self.assertTrue(audit["available"])
+        self.assertFalse(audit["ok"])
+        self.assertEqual(audit["problems"], ["gateway_tile: HTTP 404"])
+        self.assertEqual(audit["failures24h"], 1)
+        self.assertEqual(audit["heartbeatAgeSeconds"], 30.0)
+
+    def test_verify_reports_failed_check_heartbeat_and_audit(self):
+        payload = {
+            "state": {
+                "status": "updated",
+                "version": "v2",
+                "at": "2026-12-18T10:00:00+00:00",
+                "lastCheckStatus": "failed",
+                "lastError": "checksum mismatch",
+            },
+            "current": "v2",
+            "version": "v2",
+            "totalTiles": 2,
+            "lastCheckStatus": "failed",
+            "lastError": "checksum mismatch",
+            "heartbeatAgeSeconds": 999.0,
+            "staleSeconds": 60.0,
+            "audit": {
+                "available": True,
+                "ok": False,
+                "problems": ["gateway_tile: HTTP 404"],
+            },
+        }
+        report = verify_payload(payload)
+        self.assertFalse(report["ok"])
+        self.assertIn("last check", report["failed"])
+        self.assertIn("heartbeat", report["failed"])
+        self.assertIn("health audit", report["failed"])
 
     def test_token_file_reads_only_auth_key(self):
         path = self.root / ".env"
@@ -494,6 +591,42 @@ def _sample_payload(ok=True):
         "version": "20261218T145059Z",
         "current": "20261218T145059Z",
         "ageSeconds": 5040.0,
+        "updatedAgeSeconds": 5040.0,
+        "lastCheckAt": "2026-12-18T15:24:00+00:00",
+        "lastCheckStatus": "up_to_date",
+        "lastCheckedVersion": "20261218T145059Z",
+        "lastError": None,
+        "heartbeatAt": "2026-12-18T15:24:00+00:00",
+        "heartbeatAgeSeconds": 120.0,
+        "staleSeconds": 192 * 3600,
+        "audit": {
+            "available": True,
+            "ok": ok,
+            "ts": "2026-12-18T15:25:00+00:00",
+            "ageSeconds": 60.0,
+            "problems": [] if ok else ["gateway_tile: HTTP 404"],
+            "error": None if ok else "gateway_tile: HTTP 404",
+            "checks": {
+                "state": {"ok": True, "detail": "status updated"},
+                "gateway_tile": {
+                    "ok": ok,
+                    "detail": "HTTP 200" if ok else "HTTP 404",
+                },
+            },
+            "heartbeatAgeSeconds": 120.0,
+            "totalTiles": 207236,
+            "manifestVersion": "20261218T145059Z",
+            "freeBytes": 40 * 1024 ** 3,
+            "failures24h": 0 if ok else 1,
+            "lastFailureAt": None if ok else "2026-12-18T15:25:00+00:00",
+            "path": "/home/archlinux/roadassist-watch-tiles/runtime/watch-tiles/health/latest.json",
+        },
+        "healthTimer": "active",
+        "healthTimerInfo": {
+            "state": "active",
+            "next": "Sun 2026-12-20 15:40:00 +07",
+            "last": "Sun 2026-12-20 15:35:00 +07",
+        },
         "stateStatus": "updated",
         "state": {
             "status": "updated",
@@ -616,11 +749,16 @@ class WatchTopUiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(app.pane.busy, "")
                     text = str(app.query_one("#watch-status").render())
                     self.assertIn("LAST PULL", text)
+                    self.assertIn("HEALTH AUDIT", text)
                     self.assertIn("LATEST MANIFEST / BUNDLE", text)
                     self.assertIn("TILES", text)
                     self.assertIn("SERVICE", text)
                     self.assertIn("255.7 MiB", text)
                     self.assertIn("manifest", text)
+                    self.assertIn("last check", text)
+                    self.assertIn("health timer", text)
+                    self.assertIn("checked", text)
+                    self.assertIn("up_to_date", text)
                     resources = str(app.query_one("#watch-resources").render())
                     self.assertIn("PI RESOURCES", resources)
                     self.assertIn("42.0C", resources)
@@ -687,6 +825,7 @@ class WatchTopUiTests(unittest.IsolatedAsyncioTestCase):
                 text = str(app.query_one("#watch-status").render())
                 self.assertIn("last verify", text)
                 self.assertIn("failed", text)
+                self.assertEqual(app.pane._pane_badge, "WARN")
 
     async def test_preview_renders_actual_tiles_and_missing_state(self):
         from PIL import Image

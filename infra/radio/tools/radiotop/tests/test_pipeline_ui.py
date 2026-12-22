@@ -120,6 +120,63 @@ class PipelineStatusTests(unittest.TestCase):
             ("ERROR", "bold red"),
         )
 
+    def test_pipeline_screen_shows_ingest_worker_and_retention(self):
+        health = {
+            "gazetteer": {
+                "pipeline": "spatialite",
+                "format": "spatialite",
+            },
+            "extractor": {
+                "resolver": {"engine": "spatialite", "lastError": None},
+            },
+            "workerMusic": {
+                "enabled": True,
+                "checked": 12,
+                "skipped": 3,
+                "errors": 4,
+                "errorsLastHour": 1,
+                "consecutiveErrors": 0,
+                "lastSuccessAt": "2026-12-22T15:00:00+00:00",
+                "lastError": "HTTP 502",
+                "lastErrorAt": "2026-12-22T14:00:00+00:00",
+            },
+            "sources": [{
+                "id": "voh3",
+                "capture_running": True,
+                "capture_failures": 2,
+                "capture_exits_last_hour": 1,
+                "capture_stalls_last_hour": 0,
+                "last_capture_exit_at": "2026-12-22T14:30:00+00:00",
+                "last_capture_exit_reason": "capture exited with code 1: HTTP 502",
+                "last_segment_at": "2026-12-22T15:00:00+00:00",
+                "cadence": {
+                    "alert": None,
+                    "lastGapSeconds": 60,
+                    "emptyStreak": 0,
+                    "gapsLastHour": 0,
+                },
+            }],
+            "retention": {
+                "bytes": 512 * 1024 ** 2,
+                "limitBytes": 2 * 1024 ** 3,
+                "count": 4,
+                "oldestAgeSeconds": 3600,
+                "newestAgeSeconds": 600,
+                "path": "/data/retained-audio",
+            },
+        }
+        body = PipelineScreen(health, tz_offset=7)._body()
+        self.assertIn("WORKER MUSIC", body)
+        self.assertIn("last hour 1", body)
+        self.assertIn("consecutive 0", body)
+        self.assertIn("HTTP 502", body)
+        self.assertIn("INGEST", body)
+        self.assertIn("[voh3] capturing", body)
+        self.assertIn("exits/h        1", body)
+        self.assertIn("capture exited with code 1: HTTP 502", body)
+        self.assertIn("512.0 MB / 2.0 GB  25%", body)
+        self.assertIn("4 files", body)
+
     def test_missing_health_fields_do_not_crash(self):
         self.assertEqual(
             gazetteer_status({}),

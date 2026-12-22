@@ -327,13 +327,13 @@ def tile_stats(current_dir):
     return counts, total_bytes
 
 
-def _timer_properties(scope_args):
+def _timer_properties(scope_args, timer_name="watch-tiles-sync.timer"):
     output = run_command(
         [
             "systemctl",
             *scope_args,
             "show",
-            "watch-tiles-sync.timer",
+            timer_name,
             "--property=NextElapseUSecRealtime",
             "--property=LastTriggerUSec",
             "--no-pager",
@@ -351,20 +351,20 @@ def _timer_properties(scope_args):
     return values.get("NextElapseUSecRealtime"), values.get("LastTriggerUSec")
 
 
-def collect_timer_info():
+def collect_timer_info(timer_name="watch-tiles-sync.timer"):
     info = {"state": "unknown", "next": None, "last": None, "scope": None}
     if not shutil.which("systemctl"):
         return info
     for scope_args, scope_name in (([], "system"), (["--user"], "user")):
         state = run_command(
-            ["systemctl", *scope_args, "is-active", "watch-tiles-sync.timer"],
+            ["systemctl", *scope_args, "is-active", timer_name],
             timeout=3,
         )
         if not state:
             continue
         info["state"] = state
         info["scope"] = scope_name
-        next_at, last_at = _timer_properties(scope_args)
+        next_at, last_at = _timer_properties(scope_args, timer_name)
         info["next"] = next_at
         info["last"] = last_at
         if state == "active":
@@ -374,6 +374,62 @@ def collect_timer_info():
 
 def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _read_health_audit(state_root, now=None):
+    health_dir = state_root / "health"
+    latest_path = health_dir / "latest.json"
+    latest = read_state(latest_path)
+    latest = latest if isinstance(latest, dict) else {}
+    current = now or datetime.now(timezone.utc)
+    failures_24h = 0
+    last_failure_at = None
+    history_path = health_dir / "health.jsonl"
+    if history_path.exists():
+        try:
+            lines = history_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict) or row.get("ok") is not False:
+                continue
+            moment = parse_iso(row.get("ts"))
+            if moment is None:
+                continue
+            if (current - moment).total_seconds() <= 86400:
+                failures_24h += 1
+                if last_failure_at is None or str(row.get("ts")) > str(last_failure_at):
+                    last_failure_at = row.get("ts")
+    ts = latest.get("ts")
+    checked = parse_iso(ts)
+    age_seconds = (
+        max(0.0, (current - checked).total_seconds())
+        if checked is not None
+        else None
+    )
+    problems = latest.get("problems")
+    checks = latest.get("checks")
+    available = bool(latest) or failures_24h > 0
+    return {
+        "available": available,
+        "ok": latest.get("ok") if isinstance(latest.get("ok"), bool) else None,
+        "ts": ts,
+        "ageSeconds": age_seconds,
+        "problems": [str(item) for item in problems] if isinstance(problems, list) else [],
+        "error": latest.get("error"),
+        "checks": checks if isinstance(checks, dict) else {},
+        "heartbeatAgeSeconds": _number(latest.get("heartbeatAgeSeconds")),
+        "totalTiles": _number(latest.get("totalTiles")),
+        "manifestVersion": latest.get("manifestVersion"),
+        "freeBytes": _number(latest.get("freeBytes")),
+        "failures24h": failures_24h,
+        "lastFailureAt": last_failure_at,
+        "path": str(latest_path),
+    }
 
 
 def _manifest_checks(manifest, state, counts, total_tiles):
@@ -435,6 +491,7 @@ def collect_status(
     current = state_root / "current"
     versions_dir = state_root / "versions"
     state = read_state(state_path) or {}
+    audit = _read_health_audit(state_root)
     current_version = None
     if current.is_symlink():
         try:
@@ -453,6 +510,17 @@ def collect_status(
     age_seconds = None
     if state_at is not None:
         age_seconds = max(0.0, (datetime.now(timezone.utc) - state_at).total_seconds())
+    heartbeat_at = state.get("lastCheckAt") or state.get("at")
+    heartbeat_moment = parse_iso(heartbeat_at)
+    heartbeat_age_seconds = None
+    if heartbeat_moment is not None:
+        heartbeat_age_seconds = max(
+            0.0,
+            (datetime.now(timezone.utc) - heartbeat_moment).total_seconds(),
+        )
+    last_check_status = state.get("lastCheckStatus")
+    last_checked_version = state.get("lastCheckedVersion")
+    last_check_error = state.get("lastError")
     disk_free = None
     try:
         disk_usage = shutil.disk_usage(state_root if state_root.exists() else root_path)
@@ -462,10 +530,14 @@ def collect_status(
     total_tiles = sum(counts.values())
     if not state or not current_version or total_tiles == 0:
         badge = "ERROR"
-    elif age_seconds is not None and age_seconds > stale_seconds:
+    elif heartbeat_age_seconds is not None and heartbeat_age_seconds > stale_seconds:
         badge = "STALE"
+    elif last_check_status == "failed":
+        badge = "WARN"
     else:
         badge = "OK"
+    if badge == "OK" and audit.get("available") and audit.get("ok") is False:
+        badge = "WARN"
     token = gateway_token or read_token_file(token_file)
     if not manifest_url:
         manifest_url = str(state.get("manifestUrl") or "")
@@ -542,6 +614,7 @@ def collect_status(
                 "error": gateway_error,
             }
     timer_info = collect_timer_info()
+    health_timer_info = collect_timer_info("watch-tiles-health.timer")
     state_url = str(state.get("url") or "")
     bundle_url = state_url or str(manifest_data.get("url") or "")
     bundle_name = Path(bundle_url.split("?", 1)[0]).name if bundle_url else ""
@@ -583,6 +656,15 @@ def collect_status(
         "pulledAt": state.get("at"),
         "lastPull": last_pull,
         "ageSeconds": age_seconds,
+        "updatedAgeSeconds": age_seconds,
+        "lastCheckAt": state.get("lastCheckAt"),
+        "lastCheckStatus": last_check_status,
+        "lastCheckedVersion": last_checked_version,
+        "lastError": last_check_error,
+        "heartbeatAt": heartbeat_at,
+        "heartbeatAgeSeconds": heartbeat_age_seconds,
+        "staleSeconds": stale_seconds,
+        "audit": audit,
         "tileCounts": counts,
         "tileCountsExpected": manifest_tile_counts,
         "expectedTotalTiles": manifest_data.get("totalTiles"),
@@ -603,6 +685,8 @@ def collect_status(
         "gatewayError": gateway_error,
         "timer": timer_info.get("state"),
         "timerInfo": timer_info,
+        "healthTimer": health_timer_info.get("state"),
+        "healthTimerInfo": health_timer_info,
         "host": host,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
     }
@@ -637,6 +721,31 @@ def verify_payload(payload):
         isinstance(total_tiles, (int, float)) and total_tiles > 0,
         f"total {total_tiles or 0} light {counts.get('light', 0)} dark {counts.get('dark', 0)}",
     )
+    last_check_status = payload.get("lastCheckStatus") or state.get("lastCheckStatus")
+    if last_check_status:
+        last_error = payload.get("lastError") or state.get("lastError")
+        add(
+            "last check",
+            last_check_status != "failed",
+            f"status {last_check_status}" + (f": {last_error}" if last_error else ""),
+        )
+    heartbeat_age = _number(payload.get("heartbeatAgeSeconds"))
+    stale_seconds = _number(payload.get("staleSeconds"))
+    if heartbeat_age is not None and stale_seconds is not None:
+        add(
+            "heartbeat",
+            heartbeat_age <= stale_seconds,
+            f"age {heartbeat_age:.0f}s limit {stale_seconds:.0f}s",
+        )
+    audit = payload.get("audit") if isinstance(payload.get("audit"), dict) else {}
+    if audit.get("available"):
+        problems = audit.get("problems") or []
+        detail = "; ".join(str(item) for item in problems[:3]) or str(audit.get("error") or "audit failed")
+        add(
+            "health audit",
+            audit.get("ok") is True,
+            f"ok {audit.get('ok')} {detail}".strip(),
+        )
     manifest_configured = bool(manifest.get("url"))
     if manifest_configured:
         fetched = bool(manifest.get("fetched")) and not manifest.get("error")

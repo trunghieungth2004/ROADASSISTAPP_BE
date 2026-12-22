@@ -263,18 +263,54 @@ def radio_service_text(health: dict) -> Text:
         if music_error:
             append_label(text, "error")
             text.append(str(music_error)[:72], "bold red")
+    worker_music = health.get("workerMusic") or {}
+    if isinstance(worker_music, dict) and worker_music:
+        append_label(text, "wmusic")
+        if not worker_music.get("enabled"):
+            text.append("off", "dim")
+        else:
+            errors_hour = int(worker_music.get("errorsLastHour") or 0)
+            consecutive = int(worker_music.get("consecutiveErrors") or 0)
+            consecutive_style = "bold red" if consecutive > 0 else "bold"
+            hour_style = (
+                "bold red" if consecutive > 0
+                else "bold yellow" if errors_hour > 0
+                else "bold"
+            )
+            text.append(f"{errors_hour}/h", hour_style)
+            text.append("  consec ", "dim")
+            text.append(str(consecutive), consecutive_style)
+            last_success = age_seconds(worker_music.get("lastSuccessAt"))
+            text.append("  ok ", "dim")
+            if last_success is not None:
+                text.append(duration_text(last_success), "bold")
+            else:
+                text.append("-", "dim")
+            if consecutive > 0:
+                error_age = age_seconds(worker_music.get("lastErrorAt"))
+                text.append("  err ", "dim")
+                if error_age is not None:
+                    text.append(f"{duration_text(error_age)} ago", "bold red")
+                else:
+                    text.append("active", "bold red")
     retention = health.get("retention") or {}
     if isinstance(retention, dict) and retention:
         used = retention.get("bytes")
         limit = retention.get("limitBytes")
         count = retention.get("count")
-        append_label(text, "audio")
-        style = (
-            "bold red"
+        ratio = (
+            used / limit
             if isinstance(used, (int, float))
             and isinstance(limit, (int, float))
             and limit > 0
-            and used > limit
+            else None
+        )
+        append_label(text, "audio")
+        style = (
+            "bold red"
+            if ratio is not None and ratio > 1
+            else "bold yellow"
+            if ratio is not None and ratio >= 0.8
             else "bold"
         )
         text.append(
@@ -286,6 +322,17 @@ def radio_service_text(health: dict) -> Text:
             text.append(human_bytes(limit), "bold")
         else:
             text.append("off", "dim")
+        if ratio is not None:
+            text.append(
+                f" {ratio * 100:.0f}%",
+                (
+                    "bold red"
+                    if ratio > 1
+                    else "bold yellow"
+                    if ratio >= 0.8
+                    else "dim"
+                ),
+            )
         if isinstance(count, (int, float)):
             text.append(f"  {int(count)} files", "dim")
     return text

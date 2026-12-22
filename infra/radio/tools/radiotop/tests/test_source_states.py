@@ -85,6 +85,19 @@ class EventIncidentClient(FakeClient):
         return {"seq": 2, "incidents": records, "summary": {}}
 
 
+class ExitReasonClient(FakeClient):
+    def health(self):
+        payload = super().health()
+        payload["sources"][0].update({
+            "capture_exits_last_hour": 1,
+            "capture_stalls_last_hour": 0,
+            "last_capture_exit_at": "2026-12-22T14:30:00+00:00",
+            "last_capture_exit_reason": "capture exited with code 1: HTTP 502",
+        })
+        self.window_state = "live"
+        return payload
+
+
 class SourceStateTest(unittest.IsolatedAsyncioTestCase):
     async def test_off_hours_state(self):
         app = RadiotopApp(
@@ -107,6 +120,21 @@ class SourceStateTest(unittest.IsolatedAsyncioTestCase):
             text = str(panel.render())
             self.assertIn("DEGRADED", text)
             self.assertIn("empty", text)
+
+    async def test_source_card_and_header_show_capture_exit_reason(self):
+        app = RadiotopApp(
+            ExitReasonClient("live"),
+            refresh_seconds=999,
+        )
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause(0.5)
+            panel = app.query_one(SourcePanel)
+            text = str(panel.render())
+            self.assertIn("exits 1/h", text)
+            self.assertIn("HTTP 502", text)
+            header = str(app.query_one("#header").render())
+            self.assertIn("voh3 exit x1", header)
+            self.assertEqual(app.pane._pane_badge, "WARN")
 
     async def test_grouped_view_collapses_event_siblings(self):
         app = RadiotopApp(
