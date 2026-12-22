@@ -454,10 +454,37 @@ const attachRouteHotspots = async (
   return next;
 };
 
+const refreshTilesMetadata = async (): Promise<void> => {
+  const tiles = await tilesLastModified();
+  if (tiles === null) {
+    logWarn("routing", "tiles-metadata-unavailable", {});
+    return;
+  }
+  try {
+    await routingCacheRepository.saveTilesMetadata({
+      tilesetLastModified: tiles,
+      checkedAt: new Date().toISOString(),
+      error: null,
+    });
+  } catch (error) {
+    logWarn("routing", "tiles-metadata-save-failed", {
+      error: error instanceof Error ?
+        error.message.slice(0, 200) :
+        String(error).slice(0, 200),
+    });
+  }
+};
+
 const findCacheEntry = async (key: string) => {
   const existing = await routingCacheRepository.findExisting(key);
   if (!existing) return null;
-  const tilesModified = await tilesLastModified();
+  let tilesModified: number | null = null;
+  try {
+    const metadata = await routingCacheRepository.findTilesMetadata();
+    tilesModified = metadata?.tilesetLastModified ?? null;
+  } catch {
+    tilesModified = null;
+  }
   if (routingCacheRepository.isTilesStale(existing, tilesModified)) {
     return null;
   }
@@ -766,6 +793,7 @@ export {
   getRoute,
   quoteTolls,
   sweepActiveRoutes,
+  refreshTilesMetadata,
   widthToBucket,
   MAX_EXTRA_DISTANCE_METERS,
   MAX_ROUTE_OPTIONS,

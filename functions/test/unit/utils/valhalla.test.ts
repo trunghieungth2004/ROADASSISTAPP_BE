@@ -1,7 +1,6 @@
 import {haversineMeters} from "../../../utils/geo";
 import {
   circleToRing,
-  clearTilesStatusCache,
   costingForMode,
   costingForVehicle,
   decodePolyline6,
@@ -589,12 +588,10 @@ describe("route steps", () => {
 
 describe("tilesLastModified", () => {
   beforeEach(() => {
-    clearTilesStatusCache();
     jest.restoreAllMocks();
   });
 
   afterEach(() => {
-    clearTilesStatusCache();
     jest.restoreAllMocks();
   });
 
@@ -608,31 +605,17 @@ describe("tilesLastModified", () => {
     expect(init.method).toBeUndefined();
   });
 
-  it("caches the status value within the ttl", async () => {
-    const fetchSpy = jest.spyOn(global, "fetch").mockResolvedValue(
-      okResponse({tileset_last_modified: 1797712320}),
-    );
-    expect(await tilesLastModified()).toBe(1797712320);
-    expect(await tilesLastModified()).toBe(1797712320);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    clearTilesStatusCache();
-    await tilesLastModified();
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-  });
-
   it("returns null for missing or invalid status fields", async () => {
     jest.spyOn(global, "fetch").mockResolvedValue(
       okResponse({tileset_last_modified: "soon"}),
     );
     expect(await tilesLastModified()).toBeNull();
-    clearTilesStatusCache();
     jest.spyOn(global, "fetch").mockResolvedValue({
       ok: false,
       status: 502,
       json: async () => ({}),
     } as unknown as Response);
     expect(await tilesLastModified()).toBeNull();
-    clearTilesStatusCache();
     jest.spyOn(global, "fetch").mockRejectedValue(new Error("down"));
     expect(await tilesLastModified()).toBeNull();
   });

@@ -316,6 +316,10 @@ export const sweepData = functions.scheduler.onSchedule(
       () => routingService.sweepActiveRoutes(),
     );
     await runSweep(
+      "refreshRoutingTiles",
+      () => routingService.refreshTilesMetadata(),
+    );
+    await runSweep(
       "deleteExpiredRoutes",
       () => routingCacheRepository.deleteExpired(),
     );

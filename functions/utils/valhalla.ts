@@ -139,38 +139,22 @@ const valhallaHeaders = (): Record<string, string> => {
   return headers;
 };
 const VALHALLA_TIMEOUT_MS = 15000;
-const TILES_STATUS_TTL_MS = 60000;
-const TILES_STATUS_TIMEOUT_MS = 1000;
-let tilesStatusCache: {value: number | null; at: number} | null = null;
-const clearTilesStatusCache = (): void => {
-  tilesStatusCache = null;
-};
+const TILES_STATUS_TIMEOUT_MS = 5000;
 const tilesLastModified = async (): Promise<number | null> => {
-  const now = Date.now();
-  if (tilesStatusCache && now - tilesStatusCache.at < TILES_STATUS_TTL_MS) {
-    return tilesStatusCache.value;
-  }
   try {
     const response = await fetch(`${valhallaUrl()}/status`, {
       headers: valhallaHeaders(),
       signal: AbortSignal.timeout(TILES_STATUS_TIMEOUT_MS),
     });
-    if (!response.ok) {
-      tilesStatusCache = {value: null, at: now};
-      return null;
-    }
+    if (!response.ok) return null;
     const body = (await response.json()) as {
       tileset_last_modified?: unknown;
     };
     const raw = body?.tileset_last_modified;
-    const value =
-      typeof raw === "number" && Number.isFinite(raw) && raw > 0 ?
-        raw :
-        null;
-    tilesStatusCache = {value, at: now};
-    return value;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ?
+      raw :
+      null;
   } catch {
-    tilesStatusCache = {value: null, at: now};
     return null;
   }
 };
@@ -481,7 +465,6 @@ export {
   valhallaAuthToken,
   valhallaHeaders,
   tilesLastModified,
-  clearTilesStatusCache,
   VALHALLA_COSTING,
   COSTING_SCOOTER,
   COSTING_AUTO,

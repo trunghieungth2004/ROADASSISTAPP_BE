@@ -10,7 +10,7 @@ import {
   BASE_LNG,
 } from "../utils/seed";
 import {valhallaRoute} from "../utils/valhalla";
-import {clearTilesStatusCache} from "../../utils/valhalla";
+import {saveTilesMetadata} from "../../repository/routingCacheRepository";
 
 const app = buildIntegrationApp();
 const bearer = (uid: string) => `Bearer ${uid}`;
@@ -82,18 +82,9 @@ describe("routing endpoints", () => {
   });
 
   it("POST /routes invalidates cached routes after a tile update", async () => {
-    clearTilesStatusCache();
     const cachedBody = {...body, destLat: 10.781};
     let routeCalls = 0;
-    let tileTimestamp = Math.floor(Date.now() / 1000) - 60;
-    jest.mocked(global.fetch).mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/status")) {
-        return {
-          ok: true,
-          json: async () => ({tileset_last_modified: tileTimestamp}),
-        } as unknown as Response;
-      }
+    jest.mocked(global.fetch).mockImplementation(async () => {
       routeCalls++;
       return {
         ok: true,
@@ -106,24 +97,28 @@ describe("routing endpoints", () => {
       .send(cachedBody);
     expect(first.body.data).toMatchObject({cached: false});
     expect(routeCalls).toBe(1);
-    const beforeEachTileUpdate = Math.floor((Date.now() + 60000) / 1000);
-    tileTimestamp = beforeEachTileUpdate;
-    clearTilesStatusCache();
+    await saveTilesMetadata({
+      tilesetLastModified: Math.floor((Date.now() + 60000) / 1000),
+      checkedAt: new Date().toISOString(),
+      error: null,
+    });
     const stale = await request(app)
       .post("/routes")
       .set("Authorization", bearer(USER))
       .send(cachedBody);
     expect(stale.body.data).toMatchObject({cached: false});
     expect(routeCalls).toBe(2);
-    tileTimestamp = Math.floor(Date.now() / 1000) - 1;
-    clearTilesStatusCache();
+    await saveTilesMetadata({
+      tilesetLastModified: Math.floor(Date.now() / 1000) - 60,
+      checkedAt: new Date().toISOString(),
+      error: null,
+    });
     const hit = await request(app)
       .post("/routes")
       .set("Authorization", bearer(USER))
       .send(cachedBody);
     expect(hit.body.data).toMatchObject({cached: true});
     expect(routeCalls).toBe(2);
-    clearTilesStatusCache();
   });
 
   it("POST /routes returns the flooded cached route with hazards", async () => {

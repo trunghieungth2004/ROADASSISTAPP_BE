@@ -14,6 +14,12 @@ interface CachedRoute {
   durationSeconds?: number;
 }
 
+interface TilesMetadata {
+  tilesetLastModified: number | null;
+  checkedAt: string;
+  error?: string | null;
+}
+
 interface RouteCacheEntry {
   id: string;
   originLat: number;
@@ -57,6 +63,33 @@ const isTilesStale = (
   const cachedAt = Date.parse(String(entry.cachedAt ?? ""));
   if (Number.isNaN(cachedAt)) return false;
   return tilesLastModified * 1000 > cachedAt + TILES_CLOCK_TOLERANCE_MS;
+};
+
+const findTilesMetadata = async (): Promise<TilesMetadata | null> => {
+  const doc = await db.collection("routing_meta").doc("tiles").get();
+  if (!doc.exists) return null;
+  const data = doc.data() as Partial<TilesMetadata> | undefined;
+  if (!data) return null;
+  return {
+    tilesetLastModified:
+      typeof data.tilesetLastModified === "number" &&
+      Number.isFinite(data.tilesetLastModified) &&
+      data.tilesetLastModified > 0 ?
+        data.tilesetLastModified :
+        null,
+    checkedAt: typeof data.checkedAt === "string" ? data.checkedAt : "",
+    error: typeof data.error === "string" ? data.error : null,
+  };
+};
+
+const saveTilesMetadata = async (
+  metadata: TilesMetadata,
+): Promise<void> => {
+  await db.collection("routing_meta").doc("tiles").set({
+    tilesetLastModified: metadata.tilesetLastModified,
+    checkedAt: metadata.checkedAt,
+    error: metadata.error ?? null,
+  });
 };
 
 const findExisting = async (key: string): Promise<RouteCacheEntry | null> => {
@@ -127,6 +160,8 @@ const deleteExpired = async (): Promise<number> => {
 
 export {
   findExisting,
+  findTilesMetadata,
+  saveTilesMetadata,
   isTilesStale,
   save,
   clearAll,
@@ -135,4 +170,5 @@ export {
   ttlSeconds,
   DEFAULT_TTL_SECONDS,
   CachedRoute,
+  TilesMetadata,
 };

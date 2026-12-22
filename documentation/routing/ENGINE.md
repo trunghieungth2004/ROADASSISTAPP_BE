@@ -172,9 +172,11 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
   attempts with 250 ms then 500 ms backoff on fetch failure. Engine `400`
   responses other than no-path become a client `400` carrying the engine
   message; no-path remains `404`.
-- Cache hits compare `tileset_last_modified` from `GET {VALHALLA_URL}/status`
-  (60 s in-process cache, 1 s timeout) with the entry's `cachedAt`; routes
-  cached before the active tile set changed are re-solved automatically.
+- Cache hits compare the entry's `cachedAt` with `routing_meta/tiles`
+  `tilesetLastModified`; `sweepData` (every 30 min) refreshes that document
+  from `GET {VALHALLA_URL}/status` with a 5 s timeout, preserving the previous
+  value on failure. Routes cached before the active tile set changed are
+  re-solved automatically without adding a Valhalla call to cache hits.
 - `alternates: want - 1` (capped at `MAX_ALTERNATES = 4`), stop-less
   requests only; extras arrive as top-level `alternates[].trip`
   (shape-less entries skipped, identical geometries dropped by

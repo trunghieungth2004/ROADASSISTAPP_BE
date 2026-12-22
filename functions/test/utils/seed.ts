@@ -25,6 +25,7 @@ const ALL_COLLECTIONS = [
   "ratings",
   "fcm_tokens",
   "routing_cache",
+  "routing_meta",
   "saved_routes",
   "saved_places",
 ];
