@@ -35,6 +35,10 @@ Sections:
   state/next/last run
 - **ACTION** — current busy state and last sync/verify result/error
 
+The separate `watch-tiles-health.timer` writes automated audit snapshots to
+`runtime/watch-tiles/health/latest.json` and `health.jsonl`; `watchtop` reads
+the same state including `lastCheckAt`/`lastCheckStatus` heartbeats.
+
 `v` runs real verification: state/current consistency, non-zero tiles,
 manifest fetch/version match, bundle bytes and SHA-256, expected tile counts and
 total, and gateway version when configured. `s` runs sync after confirmation

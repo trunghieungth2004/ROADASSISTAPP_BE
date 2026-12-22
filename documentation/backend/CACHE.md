@@ -62,6 +62,7 @@ Notable behaviors:
 - Geometry is stored JSON-stringified: GeoJSON coordinates are nested arrays, which Firestore flattens — the service reparses on read.
 - Degenerate entries are ignored on read: a stored route whose geometry has fewer than two coordinates (a same-point trip written before this guard existed) never serves a hit, so the miss path re-solves and overwrites the doc — a poisoned key self-heals instead of replaying a one-point `LineString`.
 - TTL: `expiresAt = cachedAt + ROUTING_CACHE_TTL_SECONDS` (default 30 days, env-overridable). `findExisting` treats expired entries as misses; the miss path overwrites the same doc, so growth is bounded by the key space with no sweeper. Docs written before `expiresAt` existed (legacy) are treated as valid; corrupt `expiresAt` values are treated as expired so they self-heal on next read.
+- Tile-version invalidation: on a cache lookup, the service reads `tileset_last_modified` from Valhalla `/status` (memoized 60 s, 1 s timeout, auth headers attached). An entry whose `cachedAt` predates the active tile timestamp (5 s clock tolerance) is treated as a miss and overwritten after re-solving. A status failure fails open to the cached route; legacy entries without a valid `cachedAt` also remain valid.
 
 ### Hazard feedback loop
 
@@ -71,7 +72,7 @@ Because the check runs live on every request, **no cache invalidation is needed*
 
 ### Engine economics: cost-per-request posture
 
-The routing engine (self-hosted Valhalla) runs **scale-to-zero** — no `min-instances`, billed per request (~$0.5–1.5/mo at trial scale, Artifact Registry storage included). The cache is what makes this viable: the engine is only touched on `routing_cache` misses, and OD pairs saturate quickly at low user counts, so cold boots are rare. Two knobs support the posture: `ROUTING_CACHE_TTL_SECONDS` (default 30 d; prod recommendation 90 d to stretch warmth) and the single retry on Valhalla fetch (15 s timeout), which absorbs the cold-boot race so a waking engine reads as one slow request instead of a 500. Detour re-solves also hit the engine but stay uncached by design — negligible at this volume; natively-grown detours replaced the old multi-call via-probing loop, so per-incident engine calls dropped from ~10–20 to ≤3.
+The routing engine (self-hosted Valhalla) runs **scale-to-zero** — no `min-instances`, billed per request (~$0.5–1.5/mo at trial scale, Artifact Registry storage included). The cache is what makes this viable: the engine is only touched on `routing_cache` misses, and OD pairs saturate quickly at low user counts, so cold boots are rare. Two knobs support the posture: `ROUTING_CACHE_TTL_SECONDS` (default 30 d; prod recommendation 90 d to stretch warmth) and the three-attempt Valhalla fetch retry (15 s timeout, 250/500 ms backoff), which absorbs short restarts and connection resets; engine `400` limit errors map to client `400`, no-path to `404`. Detour re-solves also hit the engine but stay uncached by design — negligible at this volume; natively-grown detours replaced the old multi-call via-probing loop, so per-incident engine calls dropped from ~10–20 to ≤3.
 
 ### Decision record: why Firestore, not Redis (option A)
 

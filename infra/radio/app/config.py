@@ -1,6 +1,13 @@
 import json
+import math
 import os
+import tempfile
+import threading
 from dataclasses import dataclass
+from typing import Any
+
+GIB_BYTES = 1024 ** 3
+MAX_AUDIO_RETENTION_GB = 1024.0
 
 
 def _json_config(path: str) -> dict:
@@ -31,6 +38,100 @@ def _float(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
+
+
+def validate_audio_retention_gb(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("audioRetentionGb must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("audioRetentionGb must be finite")
+    if number < 0:
+        raise ValueError("audioRetentionGb must be non-negative")
+    if number > MAX_AUDIO_RETENTION_GB:
+        raise ValueError(
+            f"audioRetentionGb must not exceed {MAX_AUDIO_RETENTION_GB:g}"
+        )
+    return round(number, 4)
+
+
+def audio_retention_bytes(gb: float) -> int:
+    return int(round(max(0.0, float(gb)) * GIB_BYTES))
+
+
+class RuntimeSettings:
+    def __init__(
+        self,
+        data_dir: str,
+        default_audio_retention_gb: float = 0.0,
+    ) -> None:
+        self.data_dir = str(data_dir)
+        self.path = os.path.join(self.data_dir, "radio-settings.json")
+        self._lock = threading.RLock()
+        try:
+            default_gb = validate_audio_retention_gb(
+                default_audio_retention_gb
+            )
+        except ValueError:
+            default_gb = 0.0
+        self._values: dict[str, Any] = {
+            "audioRetentionGb": default_gb,
+        }
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict) or "audioRetentionGb" not in raw:
+            return
+        try:
+            value = validate_audio_retention_gb(raw["audioRetentionGb"])
+        except ValueError:
+            return
+        self._values["audioRetentionGb"] = value
+
+    def _write(self, values: dict[str, Any]) -> None:
+        os.makedirs(self.data_dir, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(
+            dir=self.data_dir,
+            prefix=".radio-settings-",
+            text=True,
+        )
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as output:
+                json.dump(
+                    values,
+                    output,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                output.write("\n")
+            os.replace(temporary, self.path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._values)
+
+    def audio_retention_gb(self) -> float:
+        with self._lock:
+            return float(self._values["audioRetentionGb"])
+
+    def set_audio_retention_gb(self, value: Any) -> dict[str, Any]:
+        validated = validate_audio_retention_gb(value)
+        with self._lock:
+            candidate = dict(self._values)
+            candidate["audioRetentionGb"] = validated
+            self._write(candidate)
+            self._values = candidate
+            return dict(self._values)
 
 
 @dataclass(frozen=True)
@@ -75,6 +176,8 @@ class Settings:
     outbox_dir: str
     uploads_dir: str
     keep_audio: bool
+    audio_retention_gb: float
+    retained_audio_dir: str
     asr_backend: str
     asr_model: str
     asr_device: str
@@ -115,6 +218,16 @@ def load_settings() -> Settings:
         "/config/radio.json",
     ).strip()
     radio_config = _json_config(radio_config_file)
+    try:
+        audio_retention_gb = validate_audio_retention_gb(
+            _float("RADIO_AUDIO_RETENTION_GB", 0.0)
+        )
+    except ValueError:
+        audio_retention_gb = 0.0
+    retained_audio_dir = (
+        os.getenv("RADIO_RETAINED_AUDIO_DIR", "").strip()
+        or os.path.join(data_dir, "retained-audio")
+    )
     return Settings(
         mode=os.getenv("RADIO_MODE", "api").strip().lower(),
         worker_enabled=_bool("RADIO_WORKER_ENABLED", False),
@@ -210,6 +323,8 @@ def load_settings() -> Settings:
             os.path.join(data_dir, "uploads"),
         ),
         keep_audio=_bool("RADIO_KEEP_AUDIO", False),
+        audio_retention_gb=audio_retention_gb,
+        retained_audio_dir=retained_audio_dir,
         asr_backend=os.getenv("ASR_BACKEND", "transformers").strip().lower(),
         asr_model=os.getenv("ASR_MODEL", "vinai/PhoWhisper-small").strip(),
         asr_device=os.getenv("ASR_DEVICE", "cpu").strip().lower(),

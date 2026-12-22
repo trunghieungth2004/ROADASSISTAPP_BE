@@ -76,8 +76,12 @@ SHA-256, counts, and SpatiaLite/schema versions. `GET /health` reports the
 resolver pipeline (`pipeline: "spatialite"`, format, path, schema, counts) and
 the last resolver engine/status. `radiotop` shows `geo:SPATIALITE` and
 `res:SPATIALITE`; `P` shows provider latency/error/fallback detail, `I` shows
-full pipeline/gazetteer details including schema/POI/intersection counts and
-resolver latency. Incident detail shows match provenance, extraction/resolver
+full pipeline/gazetteer details including schema/POI/intersection counts,
+resolver latency and compact retained-audio usage, and `S` edits the bounded
+audio retention cap live. The `RADIO SERVICE` card shows retained usage/cap.
+`GET /settings` and `PATCH /settings` require `X-Radio-Control`; `/health`
+exposes `settings.audioRetentionGb` and archive `retention` counts and ages.
+Incident detail shows match provenance, extraction/resolver
 latency and backfill state, and the incidents audit strip shows override
 failures, quarantined records, cross-scope outliers and missing metadata. A
 JSON path or missing DB is flagged (`LEGACY-CONFIG`/`ERROR`). There
@@ -199,7 +203,11 @@ model:
 - `GET /health` exposes provider `timeouts`, `rateLimited`, `httpErrors`,
   `networkErrors`, `errorsByType`, `lastLatencyMs`, `latencyMsP50` and
   `latencyMsP95`, resolver latency percentiles and today's extraction/resolver
-  latency percentiles.
+  latency percentiles;
+- `GET /health` and `/health/summary` include `settings.audioRetentionGb` and
+  `retention` archive stats (`bytes`, `count`, `oldestAgeSeconds`,
+  `newestAgeSeconds`, `limitBytes`, `enabled`, `path`); `PATCH /settings`
+  emits a `control`/`settings` event.
 
 The daily audit's `geo` section flags records marked out of scope inside the
 merged-HCMC polygon, confirmed points outside the polygon, confirmed MapTiler
@@ -226,7 +234,13 @@ lists failed sources. `music`, `publishDrops`, `fallback`, `resources` and
 `RADIO_FALLBACK_RATE_MAX`, `RADIO_DISK_WRITE_BYTES_PER_SECOND_MAX`,
 `RADIO_PROCESS_RSS_MAX_BYTES`, `RADIO_MUSIC_STALE_SECONDS`,
 `RADIO_PUBLISH_PENDING_MAX_AGE_SECONDS`, `RADIO_WORKER_LAG_SECONDS`,
-`RADIO_CAPTURE_EXITS_ALERT_PER_HOUR`. `coverage.py` and `audit_daily.py`
+`RADIO_CAPTURE_EXITS_ALERT_PER_HOUR`, `RADIO_CAPTURE_GAP_ALERT_SECONDS`.
+Music worker status exposes cumulative `errors`, `errorsLastHour`,
+`consecutiveErrors`, `lastError`, `lastErrorAt` and `lastSuccessAt`; only
+non-zero consecutive errors degrade health. Extraction retries raise on
+429/5xx/network failures instead of skipping candidates; only permanent 4xx
+errors end the job immediately. Capture exits now retain an upstream HTTP or
+playlist failure reason for diagnosis. `coverage.py` and `audit_daily.py`
 print a text summary unless `--json` is used.
 
 ## Pi/local incident audit
@@ -313,10 +327,12 @@ by scheduled minutes. They are descriptive, not a service-level objective.
 ## Backups and restore
 
 `tools/backup_radio.py` snapshots SQLite `radio.db`/`queue.db` with SQLite's
-online backup API plus location overrides, source state, gate config, redacted
-source metadata and gazetteer state into a timestamped archive under
+online backup API plus location overrides, source state, runtime settings
+(`radio-settings.json`), gate config, redacted source metadata and gazetteer
+state into a timestamped archive under
 `runtime/backups/` (mode 0700, archive mode 0600, retained 14 by default).
-`.env`, `config/radio.json` and stream URLs are never included. Set
+`.env`, `config/radio.json` and stream URLs are never included, and retained
+audio under `runtime/retained-audio/` is excluded. Set
 `RADIO_BACKUP_EXTERNAL_DIR` to copy a sanitized archive to an external target
 (USB/NFS/mounted disk); never point this at an unencrypted path expecting
 secrets to be included.

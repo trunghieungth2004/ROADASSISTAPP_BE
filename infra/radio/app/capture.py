@@ -114,6 +114,31 @@ def _capture_command(
     ]
 
 
+def _capture_log_reason(log_path: str, offset: int, code: int | None) -> str:
+    detail = ""
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(offset, size - 8192)
+            handle.seek(start)
+            chunk = handle.read(8192).decode("utf-8", "ignore")
+    except OSError:
+        chunk = ""
+    match = re.search(r"HTTP error (\d{3})", chunk)
+    if match:
+        detail = f": HTTP {match.group(1)}"
+    else:
+        match = re.search(r"Server returned (\d{3})", chunk)
+        if match:
+            detail = f": HTTP {match.group(1)}"
+        elif "Failed to reload playlist" in chunk:
+            detail = ": playlist load failed"
+        elif "Connection reset" in chunk:
+            detail = ": connection reset"
+    return f"capture exited with code {code}{detail}"
+
+
 class Segmenter:
     def __init__(self, settings: Settings, source: SourceConfig):
         self.settings = settings
@@ -208,6 +233,10 @@ class Segmenter:
             except OSError:
                 pass
             try:
+                log_offset = os.path.getsize(log_path)
+            except OSError:
+                log_offset = 0
+            try:
                 with open(log_path, "ab", buffering=0) as capture_log:
                     self._process = subprocess.Popen(
                         command,
@@ -215,7 +244,6 @@ class Segmenter:
                         stderr=capture_log,
                     )
                 self._last_error = None
-                self._last_exit_reason = None
                 last_progress = time.time()
                 last_size = self._segment_bytes()
                 while not self._stop.is_set() and self._process.poll() is None:
@@ -242,6 +270,7 @@ class Segmenter:
                         break
             except OSError as error:
                 self._last_error = str(error)
+                self._last_exit_reason = f"capture failed: {error}"[:300]
                 LOGGER.exception(
                     "stream capture failed source=%s",
                     self.source.id,
@@ -256,8 +285,10 @@ class Segmenter:
                 if self._process is not None and not stalled:
                     code = self._process.poll()
                     if not self._stop.is_set():
-                        self._last_exit_reason = (
-                            f"capture exited with code {code}"
+                        self._last_exit_reason = _capture_log_reason(
+                            log_path,
+                            log_offset,
+                            code,
                         )
                 self._process = None
             if not self._stop.is_set():
@@ -271,8 +302,8 @@ class Segmenter:
                     if not self._last_exit_reason:
                         self._last_exit_reason = "capture exited"
                 base_delay = min(
-                    60,
-                    5 * (2 ** min(self._failures - 1, 4)),
+                    15,
+                    2 * (2 ** min(self._failures - 1, 3)),
                 )
                 jitter = random.uniform(0.0, min(2.0, base_delay * 0.2))
                 delay = round(base_delay + jitter, 1)

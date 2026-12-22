@@ -332,5 +332,68 @@ class ResolverTests(unittest.TestCase):
         )
 
 
+class MultiScopeAnchorTests(unittest.TestCase):
+    def test_multi_scope_anchor_uses_all_components_instead_of_one_duplicate_intersection(self):
+        from app.geodb import GazetteerEntry
+        from app.resolver import _resolve_anchor
+
+        anchor = GazetteerEntry(
+            name="Hàm Nghi",
+            aliases=("ham nghi",),
+            lat=10.77,
+            lng=106.70,
+            kind="road",
+            points=((10.77, 106.70), (10.78, 106.70)),
+            components=(
+                ((10.77, 106.70), (10.78, 106.70)),
+                ((10.85, 106.77), (10.85, 106.78)),
+            ),
+            component_ids=("road:a:c0", "road:a:c1"),
+            component_scopes=(
+                ("VNM.032.043",),
+                ("VNM.032.022",),
+            ),
+        )
+        target = GazetteerEntry(
+            name="Lê Lợi",
+            aliases=(),
+            lat=10.77,
+            lng=106.70,
+            kind="road",
+            points=((10.77, 106.70), (10.78, 106.70)),
+            components=(
+                ((10.77, 106.70), (10.78, 106.70)),
+                ((10.85, 106.77), (10.86, 106.77)),
+            ),
+            component_ids=("road:t:c0", "road:t:c1"),
+            component_scopes=(
+                ("VNM.032.043",),
+                ("VNM.032.022",),
+            ),
+        )
+        class FakeDB:
+            def lookup_normalized(self, key):
+                return anchor if key == "ham nghi" else None
+            def intersection_rows(self, left, right):
+                return [{
+                    "id": 99,
+                    "lat": 10.8505,
+                    "lng": 106.7701,
+                    "primary_code": "VNM.032.022",
+                    "historical_code": "HIST.VNM.SG",
+                }]
+        result = _resolve_anchor(
+            FakeDB(),
+            "Hàm Nghi",
+            target,
+            set(),
+            prefer_road=False,
+        )
+        self.assertIsNotNone(result)
+        self.assertFalse(result.intersection)
+        self.assertIsNone(result.intersection_id)
+        self.assertGreater(len(result.points), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

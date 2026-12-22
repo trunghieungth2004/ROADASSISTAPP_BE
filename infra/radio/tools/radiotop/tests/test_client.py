@@ -53,6 +53,21 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.calls[0].method, "PATCH")
         self.assertEqual(json.loads(self.calls[0].content), {"enabled": True})
 
+    def test_update_settings_uses_patch_and_control_secret(self):
+        self.client.update_settings({"audioRetentionGb": 2.5})
+        self.assertEqual(self.calls[0].method, "PATCH")
+        self.assertEqual(self.calls[0].url.path, "/settings")
+        self.assertEqual(self.calls[0].headers["X-Radio-Control"], "secret")
+        self.assertEqual(
+            json.loads(self.calls[0].content),
+            {"audioRetentionGb": 2.5},
+        )
+
+    def test_settings_uses_control_secret(self):
+        self.client.settings()
+        self.assertEqual(self.calls[0].url.path, "/settings")
+        self.assertEqual(self.calls[0].headers["X-Radio-Control"], "secret")
+
     def test_load_secret_from_env_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"

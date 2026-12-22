@@ -507,6 +507,15 @@ def _sample_line_points(line, limit: int = 24) -> list[tuple[float, float]]:
     return [line[round(index * step)] for index in range(limit)]
 
 
+def _multi_scope_entry(entry: GazetteerEntry) -> bool:
+    scopes = {
+        tuple(str(code) for code in scope)
+        for scope in getattr(entry, "component_scopes", ())
+        if scope
+    }
+    return entry.component_count() > 1 and len(scopes) > 1
+
+
 def _entry_points(entry: GazetteerEntry) -> list[tuple[float, float]]:
     points: list[tuple[float, float]] = []
     for component in entry.components:
@@ -877,6 +886,19 @@ def _resolve_anchor(
                     raw_text=text,
                     intersection_ids=ids,
                     ambiguous=True,
+                )
+            if not locality_codes and _multi_scope_entry(entry):
+                return AnchorMatch(
+                    entry=entry,
+                    label=entry.name,
+                    normalized=entry_norm,
+                    kind=entry.kind,
+                    points=tuple(_entry_points(entry)),
+                    is_road=True,
+                    intersection=False,
+                    intersection_id=None,
+                    raw_text=text,
+                    intersection_ids=ids,
                 )
             best_row = rows[0]
             best_point = points[0]
@@ -1414,23 +1436,28 @@ def resolve_location(
             locality_codes,
             prefer_road=False,
         )
-    if near_anchor is None and landmark_text:
-        near_anchor = _resolve_anchor(
+    landmark_anchor = None
+    if landmark_text:
+        landmark_anchor = _resolve_anchor(
             db,
             landmark_text,
             target,
             locality_codes,
             prefer_road=True,
         )
-    if near_anchor is None and landmark_text and from_anchor is None and to_anchor is None:
-        near_anchor = _resolve_anchor(
-            db,
-            landmark_text,
-            target,
-            locality_codes,
-            prefer_road=False,
-        )
-    for anchor in (from_anchor, to_anchor, near_anchor):
+        if (
+            landmark_anchor is None
+            and from_anchor is None
+            and to_anchor is None
+        ):
+            landmark_anchor = _resolve_anchor(
+                db,
+                landmark_text,
+                target,
+                locality_codes,
+                prefer_road=False,
+            )
+    for anchor in (from_anchor, to_anchor, near_anchor, landmark_anchor):
         if anchor is not None and anchor.ambiguous:
             return _result_payload(
                 accepted=False,
@@ -1444,18 +1471,28 @@ def resolve_location(
                 },
                 admin_areas=admin_areas,
             )
-    for anchor in (from_anchor, to_anchor, near_anchor):
+    for anchor in (from_anchor, to_anchor, near_anchor, landmark_anchor):
         if anchor is not None and anchor.label not in anchors_used:
             anchors_used.append(anchor.label)
     range_anchors = [anchor for anchor in (from_anchor, to_anchor) if anchor]
-    single_anchor = near_anchor if near_anchor is not None else (
-        range_anchors[0] if range_anchors else None
-    )
+    single_anchors = []
+    for anchor in (near_anchor, landmark_anchor):
+        if anchor is None:
+            continue
+        if any(
+            existing.label == anchor.label
+            and existing.points == anchor.points
+            for existing in single_anchors
+        ):
+            continue
+        single_anchors.append(anchor)
+    if not single_anchors and range_anchors:
+        single_anchors = [range_anchors[0]]
     if (
         not locality_codes
         and from_anchor is None
         and to_anchor is None
-        and near_anchor is None
+        and not single_anchors
     ):
         scopes = {
             scope
@@ -1540,16 +1577,30 @@ def resolve_location(
                     for position, (_, projection) in enumerate(projections)
                 },
             ))
-    elif single_anchor is not None:
+    elif single_anchors:
         for index in allowed_indices:
             component = target.components[index]
-            projection = _project_anchor(single_anchor, component)
-            if projection is None or projection.distance > NEAR_ANCHOR_MAX_METERS:
+            projections = []
+            valid = True
+            for anchor in single_anchors:
+                projection = _project_anchor(anchor, component)
+                if (
+                    projection is None
+                    or projection.distance > NEAR_ANCHOR_MAX_METERS
+                ):
+                    valid = False
+                    break
+                projections.append((anchor, projection))
+            if not valid:
                 continue
-            point = projection.point
-            if (
-                single_anchor.intersection
+            score = sum(
+                projection.distance for _, projection in projections
+            )
+            point = projections[0][1].point
+            if all(
+                anchor.intersection
                 and projection.distance <= INTERSECTION_SNAP_METERS
+                for anchor, projection in projections
             ):
                 precision = "intersection"
             else:
@@ -1558,10 +1609,13 @@ def resolve_location(
                 component_index=index,
                 component=component,
                 codes=target.admin_codes_for(index),
-                score=projection.distance,
+                score=score,
                 point=point,
                 precision=precision,
-                projection={"0": projection},
+                projection={
+                    str(position): projection
+                    for position, (_, projection) in enumerate(projections)
+                },
             ))
     else:
         if direction_point is not None and len(allowed_indices) > 1:
@@ -1684,7 +1738,7 @@ def resolve_location(
             clues=clues,
             admin_areas=admin_areas,
         )
-    if not candidates and single_anchor is not None:
+    if not candidates and single_anchors:
         return _result_payload(
             accepted=False,
             resolved=None,
@@ -1747,7 +1801,7 @@ def resolve_location(
         direction_text
         and best.precision == "direction"
         and not range_anchors
-        and single_anchor is None
+        and not single_anchors
     )
     resolved = _resolved_record(
         target,

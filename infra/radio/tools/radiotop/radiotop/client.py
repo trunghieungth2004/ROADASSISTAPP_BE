@@ -168,3 +168,9 @@ class RadioClient:
 
     def resume_publish(self) -> dict:
         return self._request("POST", "/publish/resume")
+
+    def settings(self) -> dict:
+        return self._request("GET", "/settings")
+
+    def update_settings(self, payload: dict) -> dict:
+        return self._request("PATCH", "/settings", body=payload)

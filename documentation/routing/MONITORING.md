@@ -94,8 +94,15 @@ runtime/routing-health/latest.json
 ```
 
 A status-only failure is `routing health failed`. A reachable engine with a
-failed smoke route is `routing health degraded`. Recovery is sent after a
-failed state. Set `ROUTING_ALERT_WEBHOOK` for transition alerts.
+failed smoke route is `routing health degraded`. Tiles older than
+`ROUTING_TILES_STALE_DAYS` (default 9 days) also mark the probe failed with a
+`routing tiles stale` error and `tilesStale: true` in history. Recovery is
+sent after a failed state. Set `ROUTING_ALERT_WEBHOOK` for transition alerts.
+Cached Firestore routes are checked against Valhalla `/status`
+`tileset_last_modified` (memoized 60 s, 1 s timeout, failures fail open): when
+the tile set is newer than the entry's `cachedAt`, the route is re-solved and
+the same `routing_cache` document is overwritten. Admin can still force a full
+clear with `POST /admin/engines/routing/cache/clear`.
 
 ### Audit and coverage
 

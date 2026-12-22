@@ -4,11 +4,14 @@ import unittest
 
 from app.jobs import JobQueue
 from app.retention import (
+    archive_audio,
     directory_stats,
     prune_failed,
     prune_outbox,
     prune_recent,
+    prune_retained_audio,
     prune_segments,
+    retained_audio_stats,
 )
 
 NOW = 1_700_000_000.0
@@ -226,6 +229,69 @@ class RetentionTests(unittest.TestCase):
             sorted(os.listdir(self.directory.name)),
             ["new2.json", "new3.json"],
         )
+
+
+    def test_archives_audio_into_source_directory(self):
+        source = write_file(self.directory.name, "segment-20261221-010000.mp3", 128, 30)
+        retained_dir = os.path.join(self.directory.name, "retained-audio")
+        target = archive_audio(source, retained_dir, "voh3")
+        self.assertIsNotNone(target)
+        self.assertEqual(
+            target,
+            os.path.join(retained_dir, "voh3", "segment-20261221-010000.mp3"),
+        )
+        self.assertEqual(os.path.getsize(target), 128)
+        self.assertEqual(
+            os.path.getmtime(target),
+            os.path.getmtime(source),
+        )
+        again = archive_audio(source, retained_dir, "voh3")
+        self.assertEqual(again, target)
+        stats = retained_audio_stats(retained_dir, now=NOW)
+        self.assertEqual(stats["count"], 1)
+        self.assertEqual(stats["bytes"], 128)
+        self.assertEqual(stats["oldestAgeSeconds"], 30)
+
+    def test_prunes_retained_audio_oldest_to_byte_cap_and_zero_clears(self):
+        retained_dir = os.path.join(self.directory.name, "retained-audio")
+        first = os.path.join(retained_dir, "voh3", "first.mp3")
+        second = os.path.join(retained_dir, "vov91", "second.mp3")
+        third = os.path.join(retained_dir, "vov91", "third.mp3")
+        for path, age in ((first, 300), (second, 200), (third, 100)):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(b"x" * 100)
+            mtime = NOW - age
+            os.utime(path, (mtime, mtime))
+        result = prune_retained_audio(retained_dir, max_bytes=200)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(result["freedBytes"], 100)
+        self.assertFalse(os.path.exists(first))
+        self.assertTrue(os.path.exists(second))
+        self.assertTrue(os.path.exists(third))
+        stats = retained_audio_stats(retained_dir, now=NOW)
+        self.assertEqual(stats["count"], 2)
+        self.assertEqual(stats["bytes"], 200)
+        self.assertEqual(stats["newestAgeSeconds"], 100)
+        result = prune_retained_audio(retained_dir, max_bytes=0)
+        self.assertEqual(result["deleted"], 2)
+        self.assertEqual(retained_audio_stats(retained_dir)["count"], 0)
+        self.assertFalse(os.path.exists(os.path.join(retained_dir, "voh3")))
+        self.assertFalse(os.path.exists(os.path.join(retained_dir, "vov91")))
+
+    def test_retained_prune_protects_kept_paths(self):
+        retained_dir = os.path.join(self.directory.name, "retained-audio")
+        path = os.path.join(retained_dir, "voh3", "keep.mp3")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(b"audio")
+        result = prune_retained_audio(
+            retained_dir,
+            max_bytes=0,
+            keep_paths={path},
+        )
+        self.assertEqual(result["deleted"], 0)
+        self.assertTrue(os.path.exists(path))
 
 
 if __name__ == "__main__":

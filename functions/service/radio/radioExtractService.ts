@@ -862,6 +862,27 @@ const incompleteFallbackEnabled = (): boolean => {
   return ["cloudflare", "on", "1", "true", "yes"].includes(value);
 };
 
+const providerFallbackError = (
+  original: unknown,
+  fallbackError: unknown,
+): AppError => {
+  const originalMessage = original instanceof Error ?
+    original.message : String(original);
+  const fallbackMessage = fallbackError instanceof Error ?
+    fallbackError.message : String(fallbackError);
+  const originalStatus = original instanceof AppError ?
+    original.statusCode : 502;
+  return new AppError(
+    `${originalMessage}; Cloudflare fallback failed: ${fallbackMessage}`
+      .slice(0, 500),
+    originalStatus,
+    {
+      fallbackProvider: "cloudflare",
+      fallbackMessage: fallbackMessage.slice(0, 300),
+    },
+  );
+};
+
 const extractRadio = async ({
   source,
   transcript,
@@ -1068,17 +1089,17 @@ const extractRadio = async ({
           fallbackReason: "provider_error",
         };
       } catch (fallbackError) {
+        const fallbackMessage = fallbackError instanceof Error ?
+          fallbackError.message : String(fallbackError);
         console.warn(JSON.stringify({
           event: "radio_extract_error",
           provider: "cloudflare",
           cause: "fallback_failed",
           reason: "provider_error",
-          message: fallbackError instanceof Error ?
-            fallbackError.message.slice(0, 300) :
-            String(fallbackError).slice(0, 300),
+          message: fallbackMessage.slice(0, 300),
           latencyMs: Date.now() - started,
         }));
-        throw error;
+        throw providerFallbackError(error, fallbackError);
       }
     }
     throw error;

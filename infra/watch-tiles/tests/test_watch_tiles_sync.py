@@ -81,14 +81,19 @@ class WatchTilesSyncTest(unittest.TestCase):
         self.assertEqual(state["version"], "20261218T000000Z")
         self.assertEqual(state["tiles"], 2)
 
-    def test_unchanged_version_is_noop(self):
+    def test_unchanged_version_records_heartbeat_without_swapping(self):
         url = self.write_manifest("v1")
         self.run_sync(url)
         state_root = self.root / "runtime" / "watch-tiles"
         before = (state_root / "state.json").stat().st_mtime_ns
         self.assertEqual(self.run_sync(url), 0)
         self.assertEqual((state_root / "current").resolve().name, "v1")
-        self.assertEqual((state_root / "state.json").stat().st_mtime_ns, before)
+        self.assertGreater((state_root / "state.json").stat().st_mtime_ns, before)
+        state = json.loads((state_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["version"], "v1")
+        self.assertEqual(state["lastCheckStatus"], "up_to_date")
+        self.assertEqual(state["lastCheckedVersion"], "v1")
+        self.assertTrue(state["lastCheckAt"])
 
     def test_checksum_failure_keeps_previous(self):
         self.run_sync(self.write_manifest("v1"))

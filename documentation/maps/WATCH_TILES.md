@@ -123,7 +123,8 @@ bash infra/watch-tiles/setup.sh pi-remove  # remove units; keeps tile data unles
 
 `setup.sh pi-install` copies `infra/watch-tiles/pi/` and
 `infra/watch-tiles/tools/` to the Pi, creates `runtime/watch-tiles/versions`,
-installs `watch-tiles-sync.service` and `watch-tiles-sync.timer`, and runs the
+installs `watch-tiles-sync.service`, `watch-tiles-sync.timer`,
+`watch-tiles-health.service` and `watch-tiles-health.timer`, and runs the
 first sync. With `WATCH_TILES_SYSTEMD_SCOPE=user` it installs user units under
 `~/.config/systemd/user` without sudo; the default installs system units.
 `WATCH_TILES_DRY_RUN=1` prints cloud commands without executing them.
@@ -141,23 +142,37 @@ first sync. With `WATCH_TILES_SYSTEMD_SCOPE=user` it installs user units under
 - swaps the `current` symlink atomically only after validation; keeps the
   previous version when anything fails;
 - prunes versions to two (current plus one previous) and writes `state.json`;
-- exits without changes when the current version is already active.
+- records `lastCheckAt`, `lastCheckStatus`, `lastCheckedVersion` and
+  `lastError` on every check, including up-to-date and failed runs;
+- exits without swapping when the current version is already active.
 
-`watch-tiles-sync.timer` runs Sunday 05:15 and 07:15 Asia/Ho_Chi_Minh (after
-the weekly build), with `Persistent=true`. The sync needs no service restart;
-Caddy serves the swapped `current` symlink directly.
+`watch-tiles-sync.timer` runs Sunday 05:15, 07:15, 09:15, 11:15, 13:15 and
+15:15 plus Monday 05:15 Asia/Ho_Chi_Minh, with `Persistent=true`. The extra
+weekday catch-up polls are cheap no-ops when the manifest is unchanged, but
+pick up builds that finish late or failed syncs. The sync needs no service
+restart; Caddy serves the swapped `current` symlink directly.
 
-Disk notes: the Pi currently has an SD card with about 39 GB free; two
-versions of merged-TP.HCM light + dark tiles should fit, but measure the first
-bundle before scheduling frequent refreshes. Old Docker images on the Pi are
-reclaimable separately if space becomes tight.
+`watch-tiles-health.timer` runs `pi/watch_audit.py` every 15 minutes. It
+checks state/current/manifest consistency, heartbeat age, remote manifest
+freshness and sync lag, sample light/dark tiles on disk, authenticated
+gateway manifest and tile responses, and free disk space (2 GiB minimum).
+Results are written under `runtime/watch-tiles/health/` (`latest.json`,
+`health.jsonl`, retained 30 days). Failures send a transition webhook
+(`WATCH_TILES_ALERT_WEBHOOK`, falling back to routing/radio alert webhook)
+and exit non-zero.
+
+Disk notes: the Pi currently has a 59 GB SD card with about 33 GB free; two
+versions of merged-TP.HCM light + dark tiles use about 1.78 GB (207,236
+files). Monitor disk/inode use and move the runtime to NVMe/USB if a longer
+retention or larger coverage is needed; old Docker images are reclaimable
+separately.
 
 Cleanup:
 
 - `setup.sh remove` deletes the scheduler and Cloud Run job; the bucket is kept
   unless `WATCH_TILES_PURGE=on`.
-- `setup.sh pi-remove` disables and removes the sync units; tile data stays
-  unless `--purge` is passed. Pass `WATCH_TILES_SYSTEMD_SCOPE=user` for user
+- `setup.sh pi-remove` disables and removes the sync and health units; tile
+  data stays unless `--purge` is passed. Pass `WATCH_TILES_SYSTEMD_SCOPE=user` for user
   units.
 - The Pi gateway owns the `/watch-tiles/*` route and mount; an empty tile
   directory returns `404` for tile paths. Radio, Valhalla, and their units are

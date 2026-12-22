@@ -60,6 +60,17 @@ class RoutingToolsTests(unittest.TestCase):
         self.assertEqual(report["summary"]["smokeOk"], 1)
         self.assertEqual(len(report["hours"]), 1)
 
+    def test_tiles_stale_reason_checks_age(self):
+        now = datetime.now(timezone.utc)
+        fresh = (now - __import__("datetime").timedelta(days=2)).isoformat()
+        stale = (now - __import__("datetime").timedelta(days=10)).isoformat()
+        self.assertIsNone(
+            routing_health.tiles_stale_reason(fresh, 9, now=now)
+        )
+        reason = routing_health.tiles_stale_reason(stale, 9, now=now)
+        self.assertIsNotNone(reason)
+        self.assertIn("stale", reason)
+
     def test_trim_history_removes_old_rows(self):
         path = os.path.join(self.root, "runtime", "routing-health", "history.jsonl")
         old = {

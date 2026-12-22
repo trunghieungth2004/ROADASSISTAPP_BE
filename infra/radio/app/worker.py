@@ -12,17 +12,25 @@ from datetime import datetime, timezone
 
 from .asr import AsrEngine
 from .capture import Segmenter, segment_start, segment_timing
-from .config import Settings
+from .config import (
+    RuntimeSettings,
+    Settings,
+    audio_retention_bytes,
+    validate_audio_retention_gb,
+)
 from .events import EventBus
 from .incidents import IncidentStore
 from .jobs import JobQueue
 from .publish import Publisher
 from .retention import (
+    archive_audio,
     directory_stats,
     prune_failed,
     prune_outbox,
     prune_recent,
+    prune_retained_audio,
     prune_segments,
+    retained_audio_stats,
 )
 from .schedule import active_now, off_air_state, window_state
 from .sources import SourceConfig, save_source_state
@@ -68,6 +76,10 @@ class RadioWorker:
         incidents: IncidentStore,
     ):
         self.settings = settings
+        self.runtime_settings = RuntimeSettings(
+            settings.data_dir,
+            getattr(settings, "audio_retention_gb", 0.0),
+        )
         self.asr = asr
         self.extractors = extractors
         self.publisher = publisher
@@ -89,6 +101,11 @@ class RadioWorker:
             os.getenv("RADIO_MUSIC_TIMEOUT_SECONDS", "8") or 8
         )
         self._music_errors = 0
+        self._music_error_times: deque[float] = deque(maxlen=128)
+        self._music_consecutive_errors = 0
+        self._music_last_error: str | None = None
+        self._music_last_error_at: str | None = None
+        self._music_last_success_at: str | None = None
         self._music_checked = 0
         self._music_skips = 0
         self._metrics: dict[str, dict[str, object]] = {
@@ -129,6 +146,7 @@ class RadioWorker:
             settings.uploads_dir,
             settings.transcript_dir,
             settings.recent_audio_dir,
+            self._retained_audio_dir(),
         ]
         for source in sources:
             directories.extend([
@@ -304,6 +322,79 @@ class RadioWorker:
     def queue_stats(self, source_id: str | None = None) -> dict:
         return self.queue.stats(source_id)
 
+    def _retained_audio_dir(self) -> str:
+        configured = str(
+            getattr(self.settings, "retained_audio_dir", "") or ""
+        ).strip()
+        if configured:
+            return configured
+        data_dir = str(getattr(self.settings, "data_dir", "") or ".").strip()
+        return os.path.join(data_dir or ".", "retained-audio")
+
+    def audio_retention_gb(self) -> float:
+        runtime = getattr(self, "runtime_settings", None)
+        if runtime is not None:
+            return runtime.audio_retention_gb()
+        try:
+            value = float(
+                getattr(self.settings, "audio_retention_gb", 0.0) or 0.0
+            )
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, value)
+
+    def _retention_limit_bytes(self) -> int:
+        return audio_retention_bytes(self.audio_retention_gb())
+
+    def settings_snapshot(self) -> dict[str, object]:
+        runtime = getattr(self, "runtime_settings", None)
+        if runtime is not None:
+            return runtime.snapshot()
+        return {"audioRetentionGb": round(self.audio_retention_gb(), 4)}
+
+    def retention_stats(self) -> dict[str, object]:
+        stats = retained_audio_stats(self._retained_audio_dir())
+        gb = self.audio_retention_gb()
+        limit = audio_retention_bytes(gb)
+        return {
+            **stats,
+            "audioRetentionGb": round(gb, 4),
+            "limitBytes": limit,
+            "enabled": gb > 0,
+            "path": self._retained_audio_dir(),
+        }
+
+    def _archive_audio(self, path: str, source_id: str) -> str | None:
+        if self.audio_retention_gb() <= 0:
+            return None
+        target = archive_audio(path, self._retained_audio_dir(), source_id)
+        if target is not None:
+            self._prune_retained_audio()
+        return target
+
+    def _prune_retained_audio(self) -> dict[str, int]:
+        return prune_retained_audio(
+            self._retained_audio_dir(),
+            max_bytes=self._retention_limit_bytes(),
+        )
+
+    def set_audio_retention_gb(self, value: float) -> dict[str, object]:
+        validated = validate_audio_retention_gb(value)
+        runtime = getattr(self, "runtime_settings", None)
+        if runtime is None:
+            data_dir = str(
+                getattr(self.settings, "data_dir", ".") or "."
+            )
+            runtime = RuntimeSettings(data_dir, validated)
+            self.runtime_settings = runtime
+        runtime.set_audio_retention_gb(validated)
+        pruned = self._prune_retained_audio()
+        return {
+            "audioRetentionGb": runtime.audio_retention_gb(),
+            "pruned": pruned,
+            "retention": self.retention_stats(),
+        }
+
     def storage_stats(self) -> dict[str, dict[str, int]]:
         segments = {
             "count": 0,
@@ -350,14 +441,53 @@ class RadioWorker:
         return ""
 
     def music_health(self) -> dict:
+        now = time.time()
+        error_times = getattr(self, "_music_error_times", ())
+        recent = sum(
+            1 for moment in error_times if now - moment <= 3600
+        )
         return {
-            "enabled": bool(self._music_url),
-            "url": self._music_url,
-            "timeoutSeconds": self._music_timeout,
-            "checked": self._music_checked,
-            "skipped": self._music_skips,
-            "errors": self._music_errors,
+            "enabled": bool(getattr(self, "_music_url", "")),
+            "url": getattr(self, "_music_url", ""),
+            "timeoutSeconds": getattr(self, "_music_timeout", 8.0),
+            "checked": getattr(self, "_music_checked", 0),
+            "skipped": getattr(self, "_music_skips", 0),
+            "errors": getattr(self, "_music_errors", 0),
+            "errorsLastHour": recent,
+            "consecutiveErrors": getattr(
+                self,
+                "_music_consecutive_errors",
+                0,
+            ),
+            "lastError": getattr(self, "_music_last_error", None),
+            "lastErrorAt": getattr(self, "_music_last_error_at", None),
+            "lastSuccessAt": getattr(
+                self,
+                "_music_last_success_at",
+                None,
+            ),
         }
+
+    def _record_music_error(self, message: str) -> None:
+        now = time.time()
+        self._music_errors = int(getattr(self, "_music_errors", 0)) + 1
+        self._music_consecutive_errors = int(
+            getattr(self, "_music_consecutive_errors", 0)
+        ) + 1
+        error_times = getattr(self, "_music_error_times", None)
+        if error_times is None:
+            error_times = deque(maxlen=128)
+            self._music_error_times = error_times
+        error_times.append(now)
+        self._music_last_error = message[:300]
+        self._music_last_error_at = datetime.fromtimestamp(
+            now,
+            timezone.utc,
+        ).isoformat()
+
+    def _record_music_success(self) -> None:
+        self._music_consecutive_errors = 0
+        self._music_last_success_at = datetime.now(timezone.utc).isoformat()
 
     def _skip_music(self, path: str, source_id: str, job_id: int) -> bool:
         if not self._music_url:
@@ -373,7 +503,7 @@ class RadioWorker:
                 timeout=self._music_timeout,
             )
         except httpx.HTTPError as error:
-            self._music_errors += 1
+            self._record_music_error(str(error))
             LOGGER.warning(
                 "music gate unavailable source=%s error=%s",
                 source_id,
@@ -381,7 +511,7 @@ class RadioWorker:
             )
             return False
         if response.status_code >= 400:
-            self._music_errors += 1
+            self._record_music_error(f"HTTP {response.status_code}")
             LOGGER.warning(
                 "music gate rejected source=%s status=%s",
                 source_id,
@@ -391,11 +521,13 @@ class RadioWorker:
         try:
             payload = response.json()
         except ValueError:
-            self._music_errors += 1
+            self._record_music_error("invalid JSON")
             LOGGER.warning("music gate returned invalid JSON source=%s", source_id)
             return False
         if not isinstance(payload, dict):
+            self._record_music_error("invalid payload")
             return False
+        self._record_music_success()
         if payload.get("musicOnly") is not True or payload.get("mode") != "skip":
             return False
         timing = segment_timing(path, self.settings.segment_seconds)
@@ -479,7 +611,13 @@ class RadioWorker:
                         "segment processing failed source=%s",
                         source_id,
                     )
-                    if self.queue.fail(int(job["id"]), str(error)):
+                    retryable = bool(getattr(error, "retryable", True))
+                    max_attempts = 3 if retryable else 1
+                    if self.queue.fail(
+                        int(job["id"]),
+                        str(error),
+                        max_attempts=max_attempts,
+                    ):
                         self._move_failed(path, source_id)
                     self._stop.wait(2)
             except Exception:
@@ -597,6 +735,16 @@ class RadioWorker:
                     "retention sweep failed source=%s",
                     source_id,
                 )
+        try:
+            retained = self._prune_retained_audio()
+            if retained["deleted"]:
+                LOGGER.info(
+                    "retention pruned retained_audio=%d freed=%d bytes",
+                    retained["deleted"],
+                    retained["freedBytes"],
+                )
+        except Exception:
+            LOGGER.exception("retained audio retention sweep failed")
 
     def _scan_segments(self, source_id: str) -> None:
         source = self.sources[source_id]
@@ -831,6 +979,7 @@ class RadioWorker:
         if source is None:
             return
         os.makedirs(source.failed_dir, exist_ok=True)
+        self._archive_audio(path, source_id)
         target = os.path.join(source.failed_dir, os.path.basename(path))
         try:
             shutil.move(path, target)
@@ -1074,6 +1223,7 @@ class RadioWorker:
                 extraction.get("decision"),
                 len(extraction.get("incidents") or []),
             )
+            self._archive_audio(path, source_id)
             self._finish(path, self.settings.keep_audio or keep)
             return result
         except Exception as error:

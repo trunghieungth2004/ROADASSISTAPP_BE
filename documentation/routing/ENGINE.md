@@ -108,11 +108,11 @@ path.
 |---|---|---|
 | Stops per request | 10 (app validation) | engine allows 50 locations; app stays the binding constraint |
 | Route options | up to 5 (`MAX_ROUTE_OPTIONS`), stop-less requests only | `alternates: 4` in the one Valhalla call (needs image `max_alternates: 6`); identical engine alternates are dropped (`dedupeRoutes`, also applied to cached arrays); blocked options return soft-blocked with `hazards` instead of `409` |
-| Route distance | 500 km (engine `max_distance`, `motor_scooter`) | **new**: OSRM had no cap — intercity routes (e.g. HCMC → Hanoi) are refused by the engine and surface as `500`, not `404`/`409` |
-| Avoidance budget | 100 km total `exclude_polygons` circumference (raised from the 10 km default in our image) | ~79 simultaneous 200 m flood circles; past it the engine 400s and the API returns `500` |
+| Route distance | 500 km (engine `max_distance`, `motor_scooter`) | intercity routes are refused by the engine; other engine 400s are mapped to an explicit API `400` with the engine message rather than `500` |
+| Avoidance budget | 100 km total `exclude_polygons` circumference (raised from the 10 km default in our image) | ~79 simultaneous 200 m flood circles; exceeding the engine budget returns `400` with the engine limit message |
 | Detour attempts | up to 4 chained attempts (`DETOUR_ATTEMPTS`), each re-solving with every zone discovered so far at true reported radii (no growth), then soft-blocked return; on a cascade (2+ new zones at attempt 0, two-point requests only) up to 3 anchored corridor solves are tried first and the shortest clean one wins | was up to 3 via-probing passes + `409`. Observed live: a concave wall of exclusion circles leaves near-tied engine corridors, and the unpinned solve can descend a side street and loop back (U-turn-shaped double-pass) while staying time-optimal — steering picks the cleaner-looking thread at equal cost, never a genuinely shorter one; outsized detours in dev almost always trace to the caller's own `"1"` flags (data, not code) |
 | Detour extra distance | +15 km over base, then soft-blocked return (width-only blocks → `409`) | unchanged |
-| Engine timeout | 15 s + 1 retry | unchanged (cold-boot tolerance) |
+| Engine timeout | 15 s, 3 attempts with 250/500 ms backoff | absorbs short connection resets; longer restart windows still need client retry |
 | Width gate radius | 20 m around incompatible segments | unchanged |
 | Hazard radii / types / statuses | `FLOOD` 200 m, `OBSTRUCTION`/`ACCIDENT` 100 m; `"2"`/`"3"` (+ own `"1"`) | unchanged |
 | Cache TTL | 30 d default, 90 d recommended prod | unchanged; detours stay uncached |
@@ -168,8 +168,13 @@ Sources: `infra/valhalla/Dockerfile`, `infra/valhalla/setup.sh`,
   ops guard: when set, `auto` requests beyond that straight-line OD
   distance are rejected with `400` before touching the engine (unset by
   default).
-- `POST {VALHALLA_URL}/route`, `VALHALLA_TIMEOUT_MS = 15000` with one
-  fetch retry (cold-boot tolerance for a scale-to-zero engine).
+- `POST {VALHALLA_URL}/route`, `VALHALLA_TIMEOUT_MS = 15000`, three
+  attempts with 250 ms then 500 ms backoff on fetch failure. Engine `400`
+  responses other than no-path become a client `400` carrying the engine
+  message; no-path remains `404`.
+- Cache hits compare `tileset_last_modified` from `GET {VALHALLA_URL}/status`
+  (60 s in-process cache, 1 s timeout) with the entry's `cachedAt`; routes
+  cached before the active tile set changed are re-solved automatically.
 - `alternates: want - 1` (capped at `MAX_ALTERNATES = 4`), stop-less
   requests only; extras arrive as top-level `alternates[].trip`
   (shape-less entries skipped, identical geometries dropped by

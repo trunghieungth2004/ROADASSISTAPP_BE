@@ -1,5 +1,6 @@
 import logging
 import os
+import shutil
 import time
 from dataclasses import dataclass
 
@@ -68,6 +69,157 @@ def _unlink(path: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def _retained_files(directory: str) -> list[FileInfo]:
+    files: list[FileInfo] = []
+    if not directory or not os.path.isdir(directory):
+        return files
+    for root, _directories, names in os.walk(directory):
+        for name in names:
+            if not name.lower().endswith(AUDIO_SUFFIXES):
+                continue
+            path = os.path.abspath(os.path.join(root, name))
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            files.append(
+                FileInfo(
+                    path=path,
+                    size=int(stat.st_size),
+                    mtime=float(stat.st_mtime),
+                )
+            )
+    return files
+
+
+def retained_audio_stats(
+    directory: str,
+    now: float | None = None,
+) -> dict[str, int]:
+    current = time.time() if now is None else now
+    files = _retained_files(directory)
+    if not files:
+        return {
+            "count": 0,
+            "bytes": 0,
+            "oldestAgeSeconds": 0,
+            "newestAgeSeconds": 0,
+        }
+    oldest = max(0, int(current - min(item.mtime for item in files)))
+    newest = max(0, int(current - max(item.mtime for item in files)))
+    return {
+        "count": len(files),
+        "bytes": sum(item.size for item in files),
+        "oldestAgeSeconds": oldest,
+        "newestAgeSeconds": newest,
+    }
+
+
+def archive_audio(
+    path: str,
+    directory: str,
+    source_id: str,
+) -> str | None:
+    if not directory or not path or not os.path.isfile(path):
+        return None
+    source_dir = os.path.join(
+        directory,
+        os.path.basename(str(source_id or "unknown")) or "unknown",
+    )
+    os.makedirs(source_dir, exist_ok=True)
+    name = os.path.basename(path)
+    target = os.path.join(source_dir, name)
+    if os.path.exists(target):
+        try:
+            if os.path.samefile(path, target):
+                return target
+        except OSError:
+            pass
+        stem, suffix = os.path.splitext(name)
+        try:
+            mtime_ns = os.stat(path).st_mtime_ns
+        except OSError:
+            mtime_ns = time.time_ns()
+        target = os.path.join(source_dir, f"{stem}-{mtime_ns}{suffix}")
+        if os.path.exists(target):
+            try:
+                if os.path.samefile(path, target):
+                    return target
+            except OSError:
+                pass
+    temporary = f"{target}.tmp-{os.getpid()}-{time.time_ns()}"
+    try:
+        os.link(path, temporary)
+        os.replace(temporary, target)
+        return target
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+    try:
+        shutil.copy2(path, temporary)
+        os.replace(temporary, target)
+        return target
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        LOGGER.exception(
+            "audio archive failed source=%s path=%s",
+            source_id,
+            path,
+        )
+        return None
+
+
+def prune_retained_audio(
+    directory: str,
+    *,
+    max_bytes: int = 0,
+    keep_paths: set[str] | None = None,
+) -> dict[str, int]:
+    files = _retained_files(directory)
+    if not files:
+        return {"deleted": 0, "freedBytes": 0}
+    protected = {os.path.abspath(path) for path in (keep_paths or set())}
+    deleted = 0
+    freed = 0
+    remaining: list[FileInfo] = []
+    if max_bytes <= 0:
+        for item in files:
+            if item.path in protected:
+                remaining.append(item)
+                continue
+            if _unlink(item.path):
+                deleted += 1
+                freed += item.size
+            else:
+                remaining.append(item)
+    else:
+        remaining = list(files)
+        total = sum(item.size for item in remaining)
+        remaining.sort(key=lambda item: (item.mtime, item.path))
+        for item in remaining:
+            if total <= max_bytes:
+                break
+            if item.path in protected:
+                continue
+            if _unlink(item.path):
+                deleted += 1
+                freed += item.size
+                total -= item.size
+    for root, _directories, _names in os.walk(directory, topdown=False):
+        if os.path.abspath(root) == os.path.abspath(directory):
+            continue
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+    return {"deleted": deleted, "freedBytes": freed}
 
 
 def prune_segments(

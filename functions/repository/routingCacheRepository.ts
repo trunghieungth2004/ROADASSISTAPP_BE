@@ -41,6 +41,24 @@ const isExpired = (
   return ts <= now;
 };
 
+const TILES_CLOCK_TOLERANCE_MS = 5000;
+
+const isTilesStale = (
+  entry: {cachedAt?: unknown},
+  tilesLastModified: number | null,
+): boolean => {
+  if (
+    typeof tilesLastModified !== "number" ||
+    !Number.isFinite(tilesLastModified) ||
+    tilesLastModified <= 0
+  ) {
+    return false;
+  }
+  const cachedAt = Date.parse(String(entry.cachedAt ?? ""));
+  if (Number.isNaN(cachedAt)) return false;
+  return tilesLastModified * 1000 > cachedAt + TILES_CLOCK_TOLERANCE_MS;
+};
+
 const findExisting = async (key: string): Promise<RouteCacheEntry | null> => {
   const doc = await db.collection("routing_cache").doc(key).get();
   if (!doc.exists) return null;
@@ -109,6 +127,7 @@ const deleteExpired = async (): Promise<number> => {
 
 export {
   findExisting,
+  isTilesStale,
   save,
   clearAll,
   deleteExpired,

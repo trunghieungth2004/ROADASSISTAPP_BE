@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from app.capture import (
     _capture_command,
+    _capture_log_reason,
     _is_hls,
     _reconnect_flags,
     segment_start,
@@ -73,6 +74,18 @@ class CaptureFlagsTests(unittest.TestCase):
         )
         self.assertIn("https://backup.example/live.m3u8", command)
         self.assertNotIn("https://stream.example/live.m3u8", command)
+
+    def test_capture_log_reason_reports_http_status(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "capture.log")
+            with open(path, "wb") as handle:
+                handle.write(b"old\n")
+            offset = os.path.getsize(path)
+            with open(path, "ab") as handle:
+                handle.write(b"[https @ 0x1] HTTP error 502 Bad Gateway\n")
+            reason = _capture_log_reason(path, offset, 1)
+            self.assertEqual(reason, "capture exited with code 1: HTTP 502")
 
     def test_segmenter_refreshes_urls_from_config(self):
         import json

@@ -1,0 +1,13 @@
+[Unit]
+Description=RoadAssist watch map tiles health audit every 15 minutes
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/infra/watch-tiles/README.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=30s
+Persistent=true
+Unit=watch-tiles-health.service
+
+[Install]
+WantedBy=timers.target

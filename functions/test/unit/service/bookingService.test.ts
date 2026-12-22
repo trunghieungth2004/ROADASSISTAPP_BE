@@ -78,6 +78,7 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.useRealTimers();
+  jest.restoreAllMocks();
 });
 
 describe("bookingService", () => {
@@ -192,10 +193,11 @@ describe("bookingService", () => {
   });
 
   it("stores the arrival plan and reminder", async () => {
+    jest.spyOn(global, "fetch").mockRejectedValue(new Error("offline"));
     jest.mocked(bookingRepository.create).mockImplementation(
       async (data: Record<string, unknown>) => ({id: "b1", ...data}) as never,
     );
-    const result = await createBooking({
+    const pending = createBooking({
       userId: "u1",
       providerId: "p1",
       scheduledAt: "2026-11-03T03:00:00.000Z",
@@ -203,6 +205,8 @@ describe("bookingService", () => {
       origin: {lat: 10.1, lng: 106.1, label: "Home"},
       bufferMinutes: 15,
     });
+    await jest.advanceTimersByTimeAsync(1000);
+    const result = await pending;
     expect(result.arrivalMode).toBe("TOW");
     expect(result.origin).toMatchObject({lat: 10.1, lng: 106.1});
     expect(bookingRepository.update).toHaveBeenCalledWith(

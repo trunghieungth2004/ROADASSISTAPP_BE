@@ -101,6 +101,29 @@ def atomic_json(path, payload):
     os.replace(temporary, path)
 
 
+def read_state(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def record_check_state(path, status, version=None, error=None):
+    state = read_state(path)
+    state["lastCheckAt"] = now()
+    state["lastCheckStatus"] = status
+    if version is not None:
+        state["lastCheckedVersion"] = version
+    if error:
+        state["lastError"] = str(error)[:300]
+    else:
+        state.pop("lastError", None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, state)
+
+
 def extract_bundle(bundle, target):
     with tarfile.open(bundle, "r:gz") as archive:
         members = archive.getmembers()
@@ -177,6 +200,7 @@ def sync(args):
             and current_dir.is_dir()
             and (current_dir / "manifest.json").exists()
         ):
+            record_check_state(state_path, "up_to_date", version)
             print(f"[watch-tiles-sync] up to date: {version}", flush=True)
             return 0
         timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -208,11 +232,15 @@ def sync(args):
                 shutil.rmtree(final_dir)
             os.replace(temp_dir, final_dir)
             atomic_symlink(current, version)
+            checked_at = now()
             state = {
                 "status": "updated",
                 "version": version,
                 "previous": current_version,
-                "at": now(),
+                "at": checked_at,
+                "lastCheckAt": checked_at,
+                "lastCheckStatus": "updated",
+                "lastCheckedVersion": version,
                 "manifestUrl": args.manifest_url,
                 "url": url,
                 "sha256": digest,
@@ -252,6 +280,11 @@ def main(argv=None):
     try:
         return sync(args)
     except Exception as error:
+        try:
+            state_path = Path(args.root).resolve() / "runtime" / "watch-tiles" / "state.json"
+            record_check_state(state_path, "failed", error=str(error))
+        except Exception:
+            pass
         print(f"[watch-tiles-sync] failed: {error}", file=sys.stderr)
         return 1
 

@@ -1,5 +1,6 @@
 import {
   isExpired,
+  isTilesStale,
   ttlSeconds,
   DEFAULT_TTL_SECONDS,
 } from "../../../repository/routingCacheRepository";
@@ -55,5 +56,36 @@ describe("routingCacheRepository.ttlSeconds", () => {
       process.env.ROUTING_CACHE_TTL_SECONDS = bad;
       expect(ttlSeconds()).toBe(DEFAULT_TTL_SECONDS);
     }
+  });
+});
+
+
+describe("routingCacheRepository.isTilesStale", () => {
+  const cachedAt = "2026-12-19T20:40:00.000Z";
+  const cachedMs = Date.parse(cachedAt);
+
+  it("accepts entries when the tiles timestamp is unknown", () => {
+    expect(isTilesStale({cachedAt}, null)).toBe(false);
+    expect(isTilesStale({cachedAt}, 0)).toBe(false);
+    expect(isTilesStale({cachedAt}, NaN)).toBe(false);
+  });
+
+  it("keeps entries cached after the tiles timestamp", () => {
+    const olderTiles = Math.floor((cachedMs - 60000) / 1000);
+    expect(isTilesStale({cachedAt}, olderTiles)).toBe(false);
+    const nearTiles = Math.floor(cachedMs / 1000);
+    expect(isTilesStale({cachedAt}, nearTiles)).toBe(false);
+  });
+
+  it("invalidates entries when tiles changed after caching", () => {
+    const newerTiles = Math.floor((cachedMs + 60000) / 1000);
+    expect(isTilesStale({cachedAt}, newerTiles)).toBe(true);
+  });
+
+  it("keeps legacy entries without a valid cachedAt", () => {
+    expect(isTilesStale({}, Math.floor(cachedMs / 1000) + 60)).toBe(false);
+    expect(
+      isTilesStale({cachedAt: "bad"}, Math.floor(cachedMs / 1000) + 60),
+    ).toBe(false);
   });
 });

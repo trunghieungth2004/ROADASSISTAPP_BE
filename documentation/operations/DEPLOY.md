@@ -191,7 +191,8 @@ on MapTiler.
 
 The watch-tiles job runs 8 vCPU / 16 GiB with a 2h task timeout; Chromium
 renders under Xvfb using Mesa llvmpipe software GL. The first full HCMC
-z14-17 render runs about 20-25 minutes.
+z14-17 render runs about 20-25 minutes and currently produces 207,236 tiles
+(268 MB bundle, about 890 MB extracted per version; two versions retained).
 
 Cloud job and scheduler:
 
@@ -216,9 +217,13 @@ cd infra/watch-tiles/tools/watchtop && ./pi-tui.sh
 ```
 
 `pi-install` uses `/home/archlinux/roadassist-watch-tiles`, installs
-`watch-tiles-sync.service` and `.timer` (Sunday 05:15 and 07:15
-Asia/Ho_Chi_Minh), keeps two versions, and verifies SHA-256 before atomically
-swapping `runtime/watch-tiles/current`. Use `WATCH_TILES_SYSTEMD_SCOPE=user`
+`watch-tiles-sync.service/.timer` (Sunday 05:15, 07:15, 09:15, 11:15, 13:15,
+15:15 and Monday 05:15 Asia/Ho_Chi_Minh) and
+`watch-tiles-health.service/.timer` (every 15 minutes), keeps two versions,
+and verifies SHA-256 before atomically swapping
+`runtime/watch-tiles/current`. The health watchdog records heartbeats on
+no-op checks, probes authenticated gateway manifest/tile responses and disk
+headroom, and alerts via `WATCH_TILES_ALERT_WEBHOOK`. Use `WATCH_TILES_SYSTEMD_SCOPE=user`
 for user units when sudo is unavailable and linger is enabled. The Pi gateway
 reads `ROUTING_AUTH_TOKEN` and `WATCH_TILES_AUTH_TOKEN` from
 `/home/archlinux/roadassist-pi-gateway/.env` (mode 600) and joins the existing
@@ -256,7 +261,10 @@ RADIO_DEPLOY_MODE=cc      # Cloud Build, cloud VM
 ```
 
 `--only radio` uses `RADIO_DEPLOY_MODE`; the deploy script still uses the same
-gcloud auth gate as every other step. The interactive deploy menu asks for the
+gcloud auth gate as every other step. Recommended production radio audio
+retention is `RADIO_AUDIO_RETENTION_GB=4` with
+`RADIO_AUDIO_RETENTION_RESERVE_MB=2048` (runtime setting persists in
+`runtime/radio-settings.json`; backup includes it). The interactive deploy menu asks for the
 radio mode when step 6 is selected. `LL` asks for the device (`here` or `pi`).
 For `here`, it builds and starts the local node with the 68M Zipformer. For
 `pi`, it installs Docker, Compose and `acl`, configures Docker log rotation,

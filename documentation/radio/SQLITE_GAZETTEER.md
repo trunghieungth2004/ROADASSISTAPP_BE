@@ -126,6 +126,17 @@ high match score plus evidence grounding. Responses carry `matchMethod`,
 `clueDecisions`; Gemini and Cloudflare share the same path and output
 contract. The alias cache/index is lazy, so resolver warm-up stays bounded.
 
+Duplicate-name streets are represented as one entity with per-component
+admin scopes. When an anchor road itself has components spanning multiple
+scopes and no locality clue is present, intersection anchoring uses all
+anchor components rather than one disconnected duplicate intersection. When
+both a near clue and a landmark clue are supplied, every candidate component
+must satisfy both within the near-anchor radius; otherwise the resolver
+abstains or rejects the mismatch instead of silently accepting one
+duplicate location. This prevents a result such as central `Lê Lợi` being
+snapped to a same-name intersection in another ward; backfill and overrides
+remain the repair path for historical records.
+
 ## Build and validate
 
 ```bash

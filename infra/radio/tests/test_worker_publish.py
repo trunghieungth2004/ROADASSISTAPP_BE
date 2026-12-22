@@ -104,6 +104,73 @@ class WorkerPublishFilterTests(unittest.TestCase):
         self.worker._previous_start = lambda source_id, start: None
         self.worker.events = FakeEvents()
 
+    def test_process_file_archives_audio_when_retention_enabled(self):
+        from app.config import RuntimeSettings
+
+        self.worker.runtime_settings = RuntimeSettings(
+            self.directory.name,
+            1.0,
+        )
+        path = os.path.join(
+            self.directory.name,
+            "segment-20261221-120000.mp3",
+        )
+        with open(path, "wb") as handle:
+            handle.write(b"audio-bytes")
+        extraction = {
+            "text": "tin giao thong",
+            "engine": "gemini",
+            "incidents": [],
+            "decision": {"isTrafficIncident": False, "reason": "none"},
+            "gate": "keyword_candidate",
+            "shadow": False,
+            "repeat": False,
+        }
+        self.worker.asr = FakeAsr()
+        self.worker.extractors = {"voh3": FakeExtractor(extraction)}
+        self.worker.incidents = FakeIncidents()
+        self.worker.publisher = FakePublisher()
+        self.worker.process_file(path, "voh3", keep=True)
+        target = os.path.join(
+            self.directory.name,
+            "retained-audio",
+            "voh3",
+            "segment-20261221-120000.mp3",
+        )
+        self.assertTrue(os.path.exists(target))
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"audio-bytes")
+
+    def test_move_failed_archives_audio_when_retention_enabled(self):
+        from app.config import RuntimeSettings
+
+        self.worker.runtime_settings = RuntimeSettings(
+            self.directory.name,
+            1.0,
+        )
+        failed_dir = os.path.join(self.directory.name, "failed")
+        self.worker.sources["voh3"].failed_dir = failed_dir
+        path = os.path.join(
+            self.directory.name,
+            "segment-20261221-120100.mp3",
+        )
+        with open(path, "wb") as handle:
+            handle.write(b"failed-audio")
+        self.worker._move_failed(path, "voh3")
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(
+            os.path.exists(os.path.join(failed_dir, os.path.basename(path)))
+        )
+        archived = os.path.join(
+            self.directory.name,
+            "retained-audio",
+            "voh3",
+            os.path.basename(path),
+        )
+        self.assertTrue(os.path.exists(archived))
+        with open(archived, "rb") as handle:
+            self.assertEqual(handle.read(), b"failed-audio")
+
     def test_publishable_record_filters_all_nonpublishable_states(self):
         allowed = [
             {"publishable": True},

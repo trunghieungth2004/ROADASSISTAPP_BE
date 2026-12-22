@@ -141,6 +141,17 @@ def source_failures(raw_sources: object) -> list[dict]:
             continue
         if source.get("capture_running") is not True:
             failures.append({"id": label, "reason": "capture stopped"})
+            continue
+        segment_age = age_seconds(source.get("last_segment_at"))
+        gap_limit = max(
+            1.0,
+            env_float("RADIO_CAPTURE_GAP_ALERT_SECONDS", 180.0),
+        )
+        if segment_age is not None and segment_age > gap_limit:
+            failures.append({
+                "id": label,
+                "reason": f"no new segment for {segment_age:.0f}s",
+            })
     return failures
 
 
@@ -296,14 +307,25 @@ def music_failure(
             "status": "stale_queue",
             "error": f"music queue pending for {pending_age:.0f}s",
         }
-    if isinstance(worker, dict) and int(worker.get("errors") or 0) > 0:
-        return {
-            "status": "worker_error",
-            "error": (
-                "worker could not reach music gate "
-                f"{int(worker.get('errors') or 0)} times"
-            ),
-        }
+    if isinstance(worker, dict):
+        if "consecutiveErrors" in worker:
+            consecutive = int(worker.get("consecutiveErrors") or 0)
+            if consecutive > 0:
+                return {
+                    "status": "worker_error",
+                    "error": (
+                        "worker could not reach music gate "
+                        f"{consecutive} consecutive times"
+                    ),
+                }
+        elif int(worker.get("errors") or 0) > 0:
+            return {
+                "status": "worker_error",
+                "error": (
+                    "worker could not reach music gate "
+                    f"{int(worker.get('errors') or 0)} times"
+                ),
+            }
     return None
 
 

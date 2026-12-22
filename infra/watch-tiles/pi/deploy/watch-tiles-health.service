@@ -1,0 +1,14 @@
+[Unit]
+Description=RoadAssist watch map tiles health audit
+Documentation=file:/home/archlinux/ROADASSISTAPP_BE/infra/watch-tiles/README.md
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=archlinux
+WorkingDirectory=/home/archlinux/roadassist-watch-tiles
+Environment=WATCH_TILES_ALERT_WEBHOOK=__WEBHOOK__
+ExecStart=/usr/bin/python3 /home/archlinux/roadassist-watch-tiles/pi/watch_audit.py --root /home/archlinux/roadassist-watch-tiles --manifest-url __MANIFEST_URL__ --gateway-url http://127.0.0.1:8080/watch-tiles/current --token-file /home/archlinux/roadassist-pi-gateway/.env --stale-hours 192 --retain-days 30
+TimeoutStartSec=45
+Nice=10

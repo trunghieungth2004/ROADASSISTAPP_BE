@@ -133,6 +133,16 @@ class TodayHealthTest(unittest.TestCase):
             summary["sources"][0]["metrics"]["processingLagSeconds"],
             1.2,
         )
+        summary = _summary_from_health({
+            "status": "ok",
+            "settings": {"audioRetentionGb": 2.5},
+            "retention": {"bytes": 1024, "limitBytes": 2048},
+        })
+        self.assertEqual(summary["settings"], {"audioRetentionGb": 2.5})
+        self.assertEqual(
+            summary["retention"],
+            {"bytes": 1024, "limitBytes": 2048},
+        )
 
     def test_legacy_coral_alias_uses_coral_backed_music_payload(self) -> None:
         music = {

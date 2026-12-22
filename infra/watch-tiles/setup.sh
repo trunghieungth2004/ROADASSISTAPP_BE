@@ -250,11 +250,12 @@ pi_install() {
     echo "[watch-tiles] ssh $PI_TARGET install units for $url"
     return 0
   fi
+  local webhook="${WATCH_TILES_ALERT_WEBHOOK:-}"
   if [ "$PI_SCOPE" = "user" ]; then
-    ssh_pi "bash '$PI_ROOT/pi/install_pi.sh' --root '$PI_ROOT' --user '${WATCH_TILES_SERVICE_USER:-archlinux}' --manifest-url '$url' --scope user"
+    ssh_pi "bash '$PI_ROOT/pi/install_pi.sh' --root '$PI_ROOT' --user '${WATCH_TILES_SERVICE_USER:-archlinux}' --manifest-url '$url' --webhook '$webhook' --scope user"
   else
     ssh -tt -i "$PI_KEY" -o BatchMode=yes "$PI_TARGET" \
-      "sudo bash '$PI_ROOT/pi/install_pi.sh' --root '$PI_ROOT' --user '${WATCH_TILES_SERVICE_USER:-archlinux}' --manifest-url '$url' --scope system"
+      "sudo bash '$PI_ROOT/pi/install_pi.sh' --root '$PI_ROOT' --user '${WATCH_TILES_SERVICE_USER:-archlinux}' --manifest-url '$url' --webhook '$webhook' --scope system"
   fi
   ssh_pi "python3 '$PI_ROOT/pi/watch_tiles_sync.py' --root '$PI_ROOT' --manifest-url '$url' --keep 2"
 }

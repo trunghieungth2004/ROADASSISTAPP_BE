@@ -35,6 +35,7 @@ p                    pause or resume publishing
 R                    restart source capture
 P                    provider status and today totals
 I                    pipeline, gazetteer and resolver status
+S                    audio retention settings
 H                    hotspot report
 i                    focus confirmed incidents
 e / l                focus event log
@@ -56,8 +57,13 @@ a missing database fails closed at startup. An unreachable health endpoint
 shows an error in the header.
 Press `I` for the pipeline dialog with path, schema/SpatiaLite versions, build
 and admin metadata, entry/road/component/intersection/POI/anchor/alias counts,
-resolver status and latency percentiles; `--once` prints the same fields as
-JSON. The provider strip shows Gemini/Cloudflare/Rules status, p95 latency,
+resolver status, latency percentiles and compact retained-audio usage; `--once`
+prints the same fields as JSON. Press `S` for the audio retention dialog
+showing the current cap in GB, retained archive bytes/count/oldest/newest,
+free data disk and directory. Enter a cap and press Enter or Save; `0` disables
+retention and clears the archive. Local input errors stay in the dialog, while
+API or disk rejections appear as control notifications. Changes apply live
+without restarting the worker. The provider strip shows Gemini/Cloudflare/Rules status, p95 latency,
 error counts and today's incident/fallback totals. Press `P` for full provider
 detail including p50/p95/last latency, timeout/rate-limit/HTTP/network error
 counts, error types, fallback history and today's extraction/resolver latency.
@@ -71,7 +77,9 @@ scope conflicts from the current audit report.
 The dashboard reads `/health` (with ETag revalidation), `/events`,
 `/incidents`, `/audit`, `/analytics/hotspots`, `/sources` and the optional fan
 API, and writes through `PATCH /sources/{id}`, `/sources/{id}/restart`,
-`/publish/pause` and `/publish/resume`. Resource cards are split into **PI
-RESOURCES** (grouped hardware rows, 12V fan, official Pi fan and throttle),
-**RADIO SERVICE** (RSS, threads, queues and music gate) and **CORAL TPU**
+`/publish/pause`, `/publish/resume` and `PATCH /settings`; the control client
+also exposes `GET /settings`. `/health` includes `settings` and retained-audio
+`retention` stats. Resource cards are split into **PI RESOURCES** (grouped
+hardware rows, 12V fan, official Pi fan and throttle), **RADIO SERVICE** (RSS,
+threads, queues, retained-audio usage/cap and music gate) and **CORAL TPU**
 (hardware telemetry only). Cards stack vertically on narrow terminals.

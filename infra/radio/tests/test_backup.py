@@ -40,6 +40,10 @@ class BackupTests(unittest.TestCase):
             json.dumps({"sources": {"voh3": {"enabled": True}}}),
             encoding="utf-8",
         )
+        (runtime / "radio-settings.json").write_text(
+            json.dumps({"audioRetentionGb": 2.5}),
+            encoding="utf-8",
+        )
         (config / "gate.json").write_text(
             json.dumps({"hazard_keywords": ["tai nan"]}),
             encoding="utf-8",
@@ -83,6 +87,7 @@ class BackupTests(unittest.TestCase):
         self.assertIn("radio.db", local_members)
         self.assertIn("queue.db", local_members)
         self.assertIn("location-overrides.json", local_members)
+        self.assertIn("radio-settings.json", local_members)
         self.assertNotIn(".env", local_members)
         self.assertNotIn("config/radio.json", local_members)
         self.assertTrue(verify_archive(result["archive"])["ok"])
@@ -107,6 +112,10 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(
             json.loads((target / "location-overrides.json").read_text()),
             {"1": {"action": "keep"}},
+        )
+        self.assertEqual(
+            json.loads((target / "radio-settings.json").read_text()),
+            {"audioRetentionGb": 2.5},
         )
 
     def test_backup_if_due_skips_recent_archive(self):

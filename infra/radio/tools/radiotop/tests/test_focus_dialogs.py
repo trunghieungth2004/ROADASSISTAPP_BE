@@ -6,7 +6,9 @@ from radiotop.app import (
     ProviderScreen,
     RadiotopApp,
     HelpScreen,
+    SettingsScreen,
     audit_strip,
+    parse_retention_gb,
 )
 
 
@@ -28,6 +30,15 @@ class FocusClient:
             "gazetteer": {
                 "pipeline": "spatialite",
                 "format": "spatialite",
+            },
+            "settings": {"audioRetentionGb": 2.5},
+            "retention": {
+                "bytes": 512 * 1024 ** 2,
+                "limitBytes": int(2.5 * 1024 ** 3),
+                "count": 4,
+                "oldestAgeSeconds": 3600,
+                "newestAgeSeconds": 600,
+                "path": "/data/retained-audio",
             },
         }
 
@@ -104,9 +115,85 @@ class RadioFocusDialogTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("I")
             await pilot.pause(0.3)
             self.assertIsInstance(app.screen, PipelineScreen)
+            body = app.screen._body()
+            self.assertIn("512.0 MB / 2.5 GB", body)
+            self.assertIn("4 files", body)
+            self.assertIn("1h / 10m", body)
+            self.assertIn("/data/retained-audio", body)
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            await pilot.press("S")
+            await pilot.pause(0.3)
+            self.assertIsInstance(app.screen, SettingsScreen)
             await pilot.press("escape")
             await pilot.pause(0.2)
             self.assertEqual(app.screen.focused.id, "incidents-table")
+
+    async def test_settings_dialog_body_and_parse(self):
+        screen = SettingsScreen({
+            "settings": {"audioRetentionGb": 2.5},
+            "retention": {
+                "bytes": 512 * 1024 ** 2,
+                "limitBytes": int(2.5 * 1024 ** 3),
+                "count": 4,
+                "oldestAgeSeconds": 3600,
+                "newestAgeSeconds": 600,
+                "path": "/data/retained-audio",
+            },
+            "host": {
+                "resources": {
+                    "dataDisk": {"freeBytes": 10 * 1024 ** 3},
+                },
+            },
+        })
+        body = screen._body()
+        self.assertIn("current cap  2.50 GB", body)
+        self.assertIn("enabled      yes", body)
+        self.assertIn("512.0 MB", body)
+        self.assertIn("4 files", body)
+        self.assertIn("2.5 GB", body)
+        self.assertIn("1h", body)
+        self.assertIn("10m", body)
+        self.assertIn("10.0 GB", body)
+        self.assertIn("/data/retained-audio", body)
+        self.assertEqual(parse_retention_gb("2.5"), 2.5)
+        self.assertEqual(parse_retention_gb("1,5"), 1.5)
+        self.assertEqual(parse_retention_gb("0"), 0.0)
+        for bad in ("", "abc", "-1", "nan", "inf", "1025"):
+            with self.assertRaises(ValueError):
+                parse_retention_gb(bad)
+
+    async def test_settings_dialog_saves_retention_value(self):
+        class SettingsClient(FocusClient):
+            def __init__(self):
+                super().__init__([])
+                self.updates = []
+
+            def update_settings(self, payload):
+                self.updates.append(payload)
+                return {"ok": True}
+
+        client = SettingsClient()
+        app = RadiotopApp(client, refresh_seconds=999)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause(0.5)
+            await pilot.press("S")
+            await pilot.pause(0.3)
+            self.assertIsInstance(app.screen, SettingsScreen)
+            field = app.screen.query_one("#retention-input")
+            field.value = "0.25"
+            field.value = "bad"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            self.assertIsInstance(app.screen, SettingsScreen)
+            self.assertIn(
+                "retention must be a number",
+                str(app.screen.query_one("#settings-error").render()),
+            )
+            field.value = "0.25"
+            await pilot.press("enter")
+            await pilot.pause(0.8)
+            self.assertEqual(client.updates, [{"audioRetentionGb": 0.25}])
 
     async def test_empty_incident_state_has_guidance(self):
         app = RadiotopApp(FocusClient([]), refresh_seconds=999)

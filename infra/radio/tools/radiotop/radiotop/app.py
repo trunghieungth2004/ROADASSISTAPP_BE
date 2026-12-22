@@ -1,3 +1,4 @@
+import math
 import sys
 import threading
 import time
@@ -12,8 +13,10 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.widgets import (
+    Button,
     DataTable,
     Footer,
+    Input,
     RichLog,
     Static,
     TabbedContent,
@@ -542,6 +545,36 @@ class PipelineScreen(DialogScreen):
         counts = gazetteer.get("counts") or {}
         pipeline_label, _ = gazetteer_status(self.health)
         resolver_label, _ = resolver_status(self.health)
+        retention = self.health.get("retention") or {}
+        retention_lines: list[str] = []
+        if isinstance(retention, dict) and retention:
+            used = retention.get("bytes")
+            limit = retention.get("limitBytes")
+            count = retention.get("count")
+            oldest = retention.get("oldestAgeSeconds")
+            newest = retention.get("newestAgeSeconds")
+            age = (
+                f"{duration_text(int(oldest))} / {duration_text(int(newest))}"
+                if isinstance(oldest, (int, float))
+                and isinstance(newest, (int, float))
+                and oldest >= 0
+                and newest >= 0
+                and count
+                else "-"
+            )
+            retention_lines = [
+                "",
+                "RETENTION",
+                (
+                    "  audio        "
+                    f"{human_bytes(used) if isinstance(used, (int, float)) else '-'}"
+                    " / "
+                    f"{human_bytes(limit) if isinstance(limit, (int, float)) and limit > 0 else 'off'}"
+                    f"  ({int(count) if isinstance(count, (int, float)) else 0} files)"
+                ),
+                f"  oldest/newest {age}",
+                f"  directory    {retention.get('path') or '-'}",
+            ]
         lines = [
             "PIPELINE / GAZETTEER",
             "",
@@ -579,6 +612,7 @@ class PipelineScreen(DialogScreen):
             ),
             f"  last success {format_timestamp(resolver.get('lastSuccessAt'), self.tz_offset)}",
             f"  last error   {resolver.get('lastError') or '-'}",
+            *retention_lines,
             "",
             "Esc / q close",
         ]
@@ -593,6 +627,129 @@ class PipelineScreen(DialogScreen):
 
     def compose_body(self) -> ComposeResult:
         yield Static(self._body(), classes="dialog-content")
+
+
+def parse_retention_gb(value: str) -> float:
+    text = str(value or "").strip().replace(",", ".")
+    if not text:
+        raise ValueError("enter a retention cap in GB")
+    try:
+        number = float(text)
+    except ValueError as error:
+        raise ValueError("retention must be a number in GB") from error
+    if not math.isfinite(number):
+        raise ValueError("retention must be finite")
+    if number < 0:
+        raise ValueError("retention must be zero or greater")
+    if number > 1024:
+        raise ValueError("retention must not exceed 1024 GB")
+    return round(number, 4)
+
+
+class SettingsScreen(DialogScreen):
+    def __init__(self, health: dict, tz_offset: float = 0):
+        super().__init__(hint="Enter save    Esc / q cancel")
+        self.health = health
+        self.tz_offset = tz_offset
+        settings = health.get("settings") or {}
+        retention = health.get("retention") or {}
+        raw_gb = settings.get("audioRetentionGb", retention.get("audioRetentionGb"))
+        try:
+            self.current_gb = max(0.0, float(raw_gb))
+        except (TypeError, ValueError):
+            self.current_gb = 0.0
+
+    def _body(self) -> str:
+        retention = self.health.get("retention") or {}
+        host = self.health.get("host") or {}
+        resources = host.get("resources") or {}
+        disk = resources.get("dataDisk") or {}
+        used = retention.get("bytes")
+        limit = retention.get("limitBytes")
+        count = retention.get("count")
+        oldest = retention.get("oldestAgeSeconds")
+        newest = retention.get("newestAgeSeconds")
+        free = disk.get("freeBytes")
+        lines = [
+            "AUDIO RETENTION",
+            "",
+            f"  current cap  {self.current_gb:.2f} GB",
+            f"  enabled      {'yes' if limit and int(limit) > 0 else 'no'}",
+            (
+                "  retained     "
+                f"{human_bytes(used) if isinstance(used, (int, float)) else '-'}"
+                f"  ({int(count) if isinstance(count, (int, float)) else 0} files)"
+            ),
+            (
+                "  limit        "
+                f"{human_bytes(limit) if isinstance(limit, (int, float)) and limit > 0 else 'off'}"
+            ),
+            (
+                "  oldest       "
+                f"{duration_text(int(oldest)) if isinstance(oldest, (int, float)) and oldest >= 0 and count else '-'}"
+            ),
+            (
+                "  newest       "
+                f"{duration_text(int(newest)) if isinstance(newest, (int, float)) and newest >= 0 and count else '-'}"
+            ),
+            (
+                "  free disk    "
+                f"{human_bytes(free) if isinstance(free, (int, float)) else '-'}"
+            ),
+            f"  directory    {retention.get('path') or '-'}",
+            "",
+            "Enter a cap in GB; 0 disables retention and prunes the archive.",
+        ]
+        return "\n".join(lines)
+
+    def render_header(self):
+        return Text.assemble(
+            (" SETTINGS ", "bold reverse"),
+            ("  ", ""),
+            ("Audio retention", "dim"),
+        )
+
+    def compose_body(self) -> ComposeResult:
+        yield Static(self._body(), classes="dialog-content")
+        yield Input(
+            value=f"{self.current_gb:g}",
+            placeholder="GB (0 disables)",
+            id="retention-input",
+        )
+        yield Horizontal(
+            Button("Save", variant="primary", id="settings-save"),
+            Button("Cancel", variant="default", id="settings-cancel"),
+            classes="confirm-buttons",
+        )
+        yield Static("", id="settings-error", classes="dialog-content")
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.call_after_refresh(
+            self.query_one("#retention-input", Input).focus
+        )
+
+    def _save(self) -> None:
+        try:
+            value = parse_retention_gb(
+                self.query_one("#retention-input", Input).value
+            )
+        except ValueError as error:
+            self.query_one("#settings-error", Static).update(str(error))
+            return
+        self.dismiss({"audioRetentionGb": value})
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._save()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "settings-save":
+            event.stop()
+            self._save()
+        elif event.button.id == "settings-cancel":
+            event.stop()
+            self.dismiss(None)
 
 
 class HotspotScreen(DialogScreen):
@@ -1083,6 +1240,7 @@ class RadiotopPane(ServicePane):
         Binding("R", "restart_source", "Restart", show=False),
         Binding("P", "provider_details", "Providers", show=False),
         Binding("I", "pipeline_details", "Pipeline", show=False),
+        Binding("S", "settings", "Settings", show=False),
         Binding("H", "hotspot_details", "Hotspots", show=False),
         Binding("i", "focus_incidents", "Incidents", show=False),
         Binding("e", "focus_events", "Events", show=False),
@@ -1735,6 +1893,23 @@ class RadiotopPane(ServicePane):
             self.tz_offset_hours,
         ))
 
+    def action_settings(self) -> None:
+        self.push_screen(
+            SettingsScreen(self.health, self.tz_offset_hours),
+            self._apply_settings,
+        )
+
+    def _apply_settings(self, payload: dict | None) -> None:
+        if not isinstance(payload, dict):
+            return
+        gb = payload.get("audioRetentionGb")
+        if not isinstance(gb, (int, float)):
+            return
+        self.run_control(
+            f"set audio retention {float(gb):g} GB",
+            lambda: self.client.update_settings(payload),
+        )
+
     def action_hotspot_details(self) -> None:
         self.notify("Loading hotspot report", timeout=1)
         self.load_hotspots()
@@ -1761,6 +1936,7 @@ class RadiotopPane(ServicePane):
             "R                    restart selected source capture\n"
             "P                    provider status and today totals\n"
             "I                    pipeline, gazetteer and resolver status\n"
+            "S                    audio retention settings\n"
             "H                    hotspot report\n"
             "i                    focus incidents\n"
             "e / l                focus event log\n"

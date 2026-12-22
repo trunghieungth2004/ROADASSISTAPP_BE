@@ -913,7 +913,7 @@ source.close()
 target.close()
 PY
   local file
-  for file in location-overrides.json source-state.json; do
+  for file in location-overrides.json source-state.json radio-settings.json; do
     if [ -f "$runtime/$file" ]; then
       cp -a "$runtime/$file" "$TMP_DIR/"
     fi
@@ -928,7 +928,7 @@ copy_state_pi() {
   local file
   scp_pi "$TMP_DIR/radio.db" "$SSH_TARGET:$remote_root/runtime/radio.db"
   scp_pi "$TMP_DIR/queue.db" "$SSH_TARGET:$remote_root/runtime/queue.db"
-  for file in location-overrides.json source-state.json; do
+  for file in location-overrides.json source-state.json radio-settings.json; do
     if [ -f "$TMP_DIR/$file" ]; then
       scp_pi "$TMP_DIR/$file" "$SSH_TARGET:$remote_root/runtime/$file"
     fi

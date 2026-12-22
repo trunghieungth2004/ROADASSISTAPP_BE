@@ -184,6 +184,23 @@ class HealthUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("extraction  p50 100.0ms  p95 300.0ms", body)
         self.assertIn("resolver    p50 10.0ms  p95 30.0ms", body)
 
+    def test_radio_service_text_shows_retained_audio_usage(self):
+        from tui_common import radio_service_text
+        text = str(radio_service_text({
+            "retention": {
+                "bytes": 512 * 1024 ** 2,
+                "limitBytes": 2 * 1024 ** 3,
+                "count": 3,
+            },
+        }))
+        self.assertIn("audio", text)
+        self.assertIn("512.0 MB / 2.0 GB", text)
+        self.assertIn("3 files", text)
+        disabled = str(radio_service_text({
+            "retention": {"bytes": 0, "limitBytes": 0, "count": 0},
+        }))
+        self.assertIn("0.0 B / off", disabled)
+
     async def test_pi_resources_show_fan_speed_and_mode(self):
         from tui_common import pi_resources_text
         text = str(pi_resources_text(

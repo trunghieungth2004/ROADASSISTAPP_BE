@@ -3,6 +3,7 @@ import hmac
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 import urllib.request
@@ -13,7 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, File, Header, HTTPException, Request, Response, UploadFile
+from fastapi import Body, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from .net import force_ipv4
@@ -21,7 +22,12 @@ from .net import force_ipv4
 force_ipv4()
 
 from .asr import AsrEngine
-from .config import load_settings
+from .config import (
+    GIB_BYTES,
+    audio_retention_bytes,
+    load_settings,
+    validate_audio_retention_gb,
+)
 from .events import EventBus
 from .gate import TrafficGate
 from .incidents import IncidentStore, load_overrides
@@ -62,6 +68,57 @@ def _env_float(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
+
+
+def _settings_payload(worker) -> dict[str, object]:
+    return {
+        "audioRetentionGb": worker.audio_retention_gb(),
+        "retention": worker.retention_stats(),
+    }
+
+
+def _apply_audio_retention(
+    worker,
+    payload: object,
+    data_dir: str,
+) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        raise ValueError("settings payload must be an object")
+    unknown = sorted(set(payload) - {"audioRetentionGb"})
+    if unknown:
+        raise ValueError(f"unsupported settings: {', '.join(unknown)}")
+    if "audioRetentionGb" not in payload:
+        raise ValueError("audioRetentionGb is required")
+    value = validate_audio_retention_gb(payload["audioRetentionGb"])
+    limit = audio_retention_bytes(value)
+    stats = worker.retention_stats()
+    retained = int(stats.get("bytes") or 0)
+    disk_path = str(stats.get("path") or data_dir)
+    try:
+        free = int(shutil.disk_usage(disk_path).free)
+    except OSError as error:
+        raise ValueError("cannot determine available disk space") from error
+    reserve_bytes = int(
+        max(0.0, _env_float("RADIO_AUDIO_RETENTION_RESERVE_MB", 2048.0))
+        * 1024
+        * 1024
+    )
+    if limit > 0:
+        available = retained + free - reserve_bytes
+        if limit > retained and limit > available:
+            raise ValueError(
+                f"audioRetentionGb {value:g} exceeds available space "
+                f"({max(0, available) / GIB_BYTES:.2f} GB)"
+            )
+    result = worker.set_audio_retention_gb(value)
+    return {
+        "audioRetentionGb": result.get(
+            "audioRetentionGb",
+            worker.audio_retention_gb(),
+        ),
+        "retention": result.get("retention", worker.retention_stats()),
+        "pruned": result.get("pruned", {}),
+    }
 
 
 @asynccontextmanager
@@ -472,6 +529,8 @@ def _health_payload() -> dict:
         "publishQueue": app.state.publisher.queue_stats(),
         "publish": app.state.publisher.publish_stats(),
         "storage": app.state.worker.storage_stats(),
+        "settings": app.state.worker.settings_snapshot(),
+        "retention": app.state.worker.retention_stats(),
     }
 
 
@@ -504,6 +563,11 @@ def _get_health_payload() -> tuple[dict, bytes, str, bool]:
             "etag": etag,
         })
         return payload, body, etag, True
+
+
+def _invalidate_health_cache() -> None:
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE.update({"at": 0.0, "payload": None})
 
 
 def _summary_from_health(payload: dict) -> dict:
@@ -556,6 +620,8 @@ def _summary_from_health(payload: dict) -> dict:
         "publish": payload.get("publish"),
         "gazetteer": payload.get("gazetteer"),
         "storage": payload.get("storage"),
+        "settings": payload.get("settings"),
+        "retention": payload.get("retention"),
     }
 
 
@@ -767,6 +833,39 @@ def publish_resume(
         "info",
     )
     return {"paused": False}
+
+
+@app.get("/settings")
+def settings_get(
+    x_radio_control: str | None = Header(default=None),
+):
+    _check_control(x_radio_control)
+    return {"ok": True, **_settings_payload(app.state.worker)}
+
+
+@app.patch("/settings")
+def settings_patch(
+    payload: dict = Body(...),
+    x_radio_control: str | None = Header(default=None),
+):
+    _check_control(x_radio_control)
+    try:
+        result = _apply_audio_retention(
+            app.state.worker,
+            payload,
+            app.state.settings.data_dir,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    _invalidate_health_cache()
+    app.state.events.emit(
+        "control",
+        "settings",
+        f"Audio retention set to {float(result['audioRetentionGb']):g} GB",
+        "info",
+        audioRetentionGb=result["audioRetentionGb"],
+    )
+    return {"ok": True, **result}
 
 
 @app.post("/transcribe")

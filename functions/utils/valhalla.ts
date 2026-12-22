@@ -139,6 +139,41 @@ const valhallaHeaders = (): Record<string, string> => {
   return headers;
 };
 const VALHALLA_TIMEOUT_MS = 15000;
+const TILES_STATUS_TTL_MS = 60000;
+const TILES_STATUS_TIMEOUT_MS = 1000;
+let tilesStatusCache: {value: number | null; at: number} | null = null;
+const clearTilesStatusCache = (): void => {
+  tilesStatusCache = null;
+};
+const tilesLastModified = async (): Promise<number | null> => {
+  const now = Date.now();
+  if (tilesStatusCache && now - tilesStatusCache.at < TILES_STATUS_TTL_MS) {
+    return tilesStatusCache.value;
+  }
+  try {
+    const response = await fetch(`${valhallaUrl()}/status`, {
+      headers: valhallaHeaders(),
+      signal: AbortSignal.timeout(TILES_STATUS_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      tilesStatusCache = {value: null, at: now};
+      return null;
+    }
+    const body = (await response.json()) as {
+      tileset_last_modified?: unknown;
+    };
+    const raw = body?.tileset_last_modified;
+    const value =
+      typeof raw === "number" && Number.isFinite(raw) && raw > 0 ?
+        raw :
+        null;
+    tilesStatusCache = {value, at: now};
+    return value;
+  } catch {
+    tilesStatusCache = {value: null, at: now};
+    return null;
+  }
+};
 const COSTING_SCOOTER = "motor_scooter";
 const COSTING_AUTO = "auto";
 const COSTING_PEDESTRIAN = "pedestrian";
@@ -365,7 +400,8 @@ const postRoutes = async (
   const rings = excludePolygons.filter((ring) => ring.length >= 4);
   if (rings.length > 0) body.exclude_polygons = rings;
   let response: Response | null = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const attempts = 3;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       response = await fetch(`${valhallaUrl()}/route`, {
         method: "POST",
@@ -376,9 +412,10 @@ const postRoutes = async (
       break;
     } catch {
       response = null;
-      if (attempt === 1) {
+      if (attempt + 1 >= attempts) {
         throw new ServiceError("Routing service unreachable");
       }
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
     }
   }
   if (!response) {
@@ -391,6 +428,12 @@ const postRoutes = async (
       (/no path could be found/i.test(message) || message === "442")
     ) {
       throw new ServiceError("No route found", 404);
+    }
+    if (response.status === 400) {
+      throw new ServiceError(
+        `Routing request rejected${message ? `: ${message}` : ""}`,
+        400,
+      );
     }
     throw new ServiceError(`Routing service returned ${response.status}`);
   }
@@ -437,6 +480,8 @@ export {
   valhallaUrl,
   valhallaAuthToken,
   valhallaHeaders,
+  tilesLastModified,
+  clearTilesStatusCache,
   VALHALLA_COSTING,
   COSTING_SCOOTER,
   COSTING_AUTO,

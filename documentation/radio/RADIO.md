@@ -113,9 +113,10 @@ layers: `functions/routes/radioRoutes.ts`,
 `functions/middleware/radioAuth.ts` and
 `functions/validation/schemas/radio.ts`.
 
-`runtime/` holds segments, the recent-audio buffer, `queue.db`, failures,
-transcripts, the dry-run outbox, the `radio.db` incident projection and
-`location-overrides.json`.
+`runtime/` holds segments, the recent-audio buffer, the optional retained
+audio archive, `queue.db`, failures, transcripts, the dry-run outbox, the
+`radio.db` incident projection, `location-overrides.json` and
+`radio-settings.json`.
 `models/` holds the Hugging Face cache, converted CTranslate2 models and the
 sherpa-onnx Zipformer model. Both are mounted from the host and are gitignored.
 The container runs as UID 1000, so `models/` must be writable by that user;
@@ -227,8 +228,22 @@ incomplete results; provider 429/5xx/timeout errors fall back when
 `RADIO_EXTRACT_FALLBACK=cloudflare`. The total backend deadline is
 `RADIO_EXTRACT_DEADLINE_MS` (default 25000), with
 `RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2) and
-`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Set `RADIO_EXTRACTOR=gemini` and
-`RADIO_EXTRACT_URL` in `.env` to use that path instead of local rules.
+`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). When both Gemini and Cloudflare fail,
+the backend returns the original provider status with both error messages so
+the radio worker can log and retry the real cause. Set
+`RADIO_EXTRACTOR=gemini` and `RADIO_EXTRACT_URL` in `.env` to use that path
+instead of local rules.
+
+The worker client clamps candidate arrays to the backend contract
+(`120` entity/component IDs, `120` component-scope entries, `10` codes per
+scope, `60` components with `100` sampled points each) before posting.
+Transient HTTP 429/5xx/network errors are retryable; permanent 4xx errors
+fail a job immediately instead of being retried three times. The old
+per-source 600-second `rate_limit_cooldown` skip is removed: a provider
+outage raises a retryable extraction error rather than writing a final
+no-incident decision and suppressing later traffic candidates. Existing
+`RADIO_EXTRACT_COOLDOWN_SECONDS` remains parsed for compatibility but is no
+longer used to skip calls.
 
 Build and start:
 
@@ -260,8 +275,8 @@ Pi with the 30M small Zipformer and does not start radio:
 - leaves the radio container stopped
 
 Then run `setup.sh -cutover` to stop the local radio, migrate `radio.db`,
-`queue.db`, location overrides and source state, start the Pi live, and
-install the node agent and monitoring timers.
+`queue.db`, location overrides, source state and `radio-settings.json`, start
+the Pi live, and install the node agent and monitoring timers.
 
 Non-interactive form:
 
@@ -362,7 +377,13 @@ curl -s https://voh.com.vn/radio-01240711000000003.html \
 If VOH rotates the token, rerun the command and update `RADIO_STREAM_URL`.
 HLS capture omits `-reconnect_at_eof`; with that flag ffmpeg reconnects at the
 end of each playlist window instead of refreshing the live playlist. The
-capture log is written to `runtime/capture.log`.
+capture log is written to `runtime/capture.log`. Capture exits parse the new
+log tail for an upstream HTTP status or playlist/connection failure and keep
+that reason in `last_capture_exit_reason` across restarts. Retry backoff is
+capped at 15 seconds with jitter; sources can configure independent
+`fallback_urls` and rotate across them on failure. Whitebox upstream 502
+outages still lose audio while all endpoints fail; monitor the capture-gap
+check rather than relying only on process exit counts.
 
 Capture defaults:
 
@@ -388,13 +409,48 @@ RADIO_SEGMENTS_ZERO_GRACE_SECONDS=120
 RADIO_FAILED_MAX_FILES=200
 RADIO_FAILED_MAX_AGE_DAYS=7
 RADIO_RETENTION_SWEEP_SECONDS=60
+RADIO_AUDIO_RETENTION_GB=0
+RADIO_AUDIO_RETENTION_RESERVE_MB=2048
+RADIO_RETAINED_AUDIO_DIR=/data/retained-audio
 ```
 
 Each sweep removes stale zero-byte segments and, when a cap is exceeded, the
 oldest segments that are not the newest/open file and not referenced by a
 pending or running queue job. `runtime/failed` is pruned by age first, then
 by count. Set a cap to `0` to disable it. `GET /health` reports
-`storage.segments` and `storage.failed` counts, bytes and ages.
+`storage.segments` and `storage.failed` counts, bytes and ages. Current
+production uses about 0.7 GB for radio runtime outside the shared routing
+Valhalla directory; failed audio and transcripts are the largest bounded
+radio stores at roughly 100 MB and 90 MB respectively.
+
+`audioRetentionGb` is a bounded MP3 retention cap in GiB (1024³ bytes),
+default off (`0`). The environment value seeds the default; a runtime change
+persists atomically in `runtime/radio-settings.json` and overrides the
+environment on restart. `GET /settings` and `PATCH /settings` use
+`X-Radio-Control` like other control endpoints. `PATCH` accepts only a finite
+non-negative `audioRetentionGb` up to 1024, rejects increases that would
+consume more than retained bytes plus free data disk minus
+`RADIO_AUDIO_RETENTION_RESERVE_MB`, and applies changes live without a worker
+restart.
+
+When enabled, the worker copies (hard-links when possible) each processed or
+failed segment MP3 into `runtime/retained-audio/<source>/` before normal
+cleanup or the failed move, then prunes oldest-first after each archive and
+on every retention sweep. Setting `0` disables retention and clears the
+archive. Active segments, queue segments, the recent buffer and the legacy
+`RADIO_KEEP_AUDIO` switch keep their existing behavior. `GET /health` reports
+`settings.audioRetentionGb` and `retention` (`bytes`, `count`,
+`oldestAgeSeconds`, `newestAgeSeconds`, `limitBytes`, `enabled`, `path`);
+`/health/summary` carries the same fields. The backup tool includes
+`radio-settings.json`; the archived audio itself is not backed up.
+
+Recommended production sizing is `audioRetentionGb=4` with a 2 GiB reserve.
+At the active 64 kbps MP3 rate the two sources generate roughly 1 GB/day, so
+4 GB retains about four days (roughly 1.7k files per source), using a small
+fraction of the 33 GB free space on the current 59 GB card. Warn at 80% of
+the cap and 80% disk use; if a longer labeled corpus is needed, use at most
+8 GB on the SD card or point `RADIO_RETAINED_AUDIO_DIR` at external/NVMe
+storage. The deployment default remains `0` so retention is opt-in.
 
 ## Multiple sources
 
@@ -725,7 +781,11 @@ cd infra/radio
 Use `18090`, not `8090`, so the tunnel does not collide with a local radio
 rollback stack. The tunnel is encrypted and the Pi API is not exposed beyond
 the Pi's loopback interface. Pressing `p` pauses publishing on the live Pi;
-use it deliberately.
+use it deliberately. Pressing `S` opens the audio retention dialog with the
+current cap, retained archive bytes/count/oldest/newest, free data disk and
+directory; saving a new GB cap (or `0` to disable and clear) applies live
+through `PATCH /settings`. Local input errors stay in the dialog; API or disk
+rejections appear as control notifications.
 
 The bottom pane defaults to all active states; the header shows confirmed,
 watch, supporting, cleared, rejected, out-of-scope, duplicate and stale
@@ -754,8 +814,9 @@ has separate cards:
   (`pi fan pwm 224 (88%)  8.0k rpm`), throttle and model in grouped rows;
   `radiotop` omits `uptime` because the header shows it, while `routetop`
   includes it.
-- **RADIO SERVICE**: radio process RSS/threads, worker queue, publish queue
-  and music-gate mode/scoring/skips/misses/stale state.
+- **RADIO SERVICE**: radio process RSS/threads, worker queue, publish queue,
+  retained-audio usage/cap and music-gate mode/scoring/skips/misses/stale
+  state.
 - **CORAL TPU**: Coral device status, model, latency/runs/retries/errors only.
 
 The custom 12V fan line comes from the standalone fan API
@@ -768,11 +829,12 @@ terminals. See [12V PWM Fan Control](../operations/FAN.md).
 `radiotop` polls health, incidents and events concurrently on a 5-second
 interval, keeps the last good snapshot with a stale/error badge, uses
 `If-None-Match` for `/health`, loads audit data every 60 seconds and fetches
-hotspot reports in a worker thread. Provider, hotspot, help and incident
-modals share a scrollable dialog shell; provider detail adds p50/p95/last
-latency, timeout/rate-limit/HTTP/network error counters, error types and
-fallback history; pipeline detail adds contents/POI/derived-intersection/
-alias counts and resolver latency percentiles; incident detail shows
+hotspot reports in a worker thread. Provider, hotspot, settings, help and
+incident modals share a scrollable dialog shell; provider detail adds
+p50/p95/last latency, timeout/rate-limit/HTTP/network error counters, error
+types and fallback history; pipeline detail adds contents/POI/derived-
+intersection/alias counts, resolver latency percentiles and compact retained
+audio usage; incident detail shows
 `publishable`, match provenance (`matchMethod`/`matchScore`/`matchMargin`/
 `collisionCount`), latency and backfill state; and the incidents audit strip
 reflects override failures, quarantined records, cross-scope outliers and
@@ -786,6 +848,8 @@ space                enable or disable source
 p                    pause or resume publishing
 R                    restart source capture
 P                    provider status and today totals
+I                    pipeline, gazetteer and resolver status
+S                    audio retention settings
 H                    hotspot report
 i                    focus incidents
 e / l                focus event log
@@ -802,8 +866,10 @@ q                    quit
 
 `radiotop` reads `RADIO_CONTROL_SECRET` from the environment or `.env`.
 The event stream is `GET /events`; incidents come from `GET /incidents`;
-source control is `PATCH /sources/{id}`; publishing is paused or resumed
-through `/publish/pause` and `/publish/resume`.
+source control is `PATCH /sources/{id}`; audio retention settings are read
+from `GET /health` or `GET /settings` and changed with `PATCH /settings`
+(`{"audioRetentionGb": 2}`); publishing is paused or resumed through
+`/publish/pause` and `/publish/resume`.
 
 `GET /incidents` defaults to `view=grouped`: duplicate rows and stale watch
 rows are hidden, while active low-confidence extractions remain visible as
@@ -952,17 +1018,19 @@ mtime, and `processedAt` is set after ASR. A missing segment shows up as a
 emits a `gap` event and an `empty_streak` event after three empty or too-short
 segments.
 
-Audio is still deleted unless `RADIO_KEEP_AUDIO=true`, but the worker keeps a
-rolling buffer under `runtime/recent/<source>/`:
+Audio is deleted after processing unless retained by
+`RADIO_AUDIO_RETENTION_GB` or the legacy `RADIO_KEEP_AUDIO=true`. The worker
+also keeps a rolling buffer under `runtime/recent/<source>/`:
 
 ```text
 RADIO_RECENT_AUDIO_MINUTES=30
 RADIO_RECENT_AUDIO_MAX_BYTES=268435456
 ```
 
-The buffer is pruned by age and size. It is not a replacement for
-`RADIO_KEEP_AUDIO`; it is a short replay window for empty, suspicious or gapped
-segments.
+The buffer is pruned by age and size. It is not a replacement for retained
+audio; it is a short replay window for empty, suspicious or gapped segments.
+Bounded test audio is retained under `runtime/retained-audio/<source>/` when
+`audioRetentionGb` is non-zero.
 
 `RADIO_GATE_MODE` controls the pre-Gemini gate:
 
@@ -1122,7 +1190,11 @@ every record that has an override.
 `runtime/health/boots.jsonl`. It fails on stale/unhealthy music gate, missing
 Coral device, worker fail-open errors, publish queue age/new drops, worker
 backlog/processing lag, fallback rate above threshold, resource/SD-write/RSS
-limits, and capture exits/stalls, with thresholds configurable by env. The
+limits, capture exits/stalls, and live sources with no new segment for
+`RADIO_CAPTURE_GAP_ALERT_SECONDS` (default 180), with thresholds configurable
+by env. Music worker errors are tracked cumulatively, in a rolling hour, and
+as consecutive failures; the health check fails only while consecutive errors
+are non-zero, so a transient error clears on the next successful score. The
 probe also creates the daily runtime backup when `radio-backup.timer` has not
 run recently. A state change can be POSTed to `RADIO_ALERT_WEBHOOK`; without
 a webhook the probe is local-only.
@@ -1608,8 +1680,9 @@ default curve. The config is written under `[pi5]` in
   container. Keep retention caps and run the
   daily backup (`tools/backup_radio.py`, `radio-backup.timer`, and the
   healthcheck auto-backup fallback): SQLite online snapshots plus overrides,
-  source state, gate config, redacted source metadata and gazetteer state in
-  `runtime/backups/`, with optional sanitized copies to
+  source state, `radio-settings.json`, gate config, redacted source metadata
+  and gazetteer state in `runtime/backups/` (retained audio is not backed up),
+  with optional sanitized copies to
   `RADIO_BACKUP_EXTERNAL_DIR`. Secrets (`.env`, `config/radio.json`, stream
   URLs) are never placed in external unencrypted copies; keep them separately.
 - Move Docker's data-root and the app root to an NVMe or USB SSD when one is

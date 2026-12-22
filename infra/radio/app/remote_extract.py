@@ -19,6 +19,23 @@ from .transcripts import TranscriptStore
 LOGGER = logging.getLogger("radio.extract")
 RETRY_ATTEMPTS = 1
 COMPONENT_SPAN_MAX_METERS = 500000.0
+MAX_CANDIDATE_ENTITY_IDS = 120
+MAX_CANDIDATE_COMPONENT_IDS = 120
+MAX_CANDIDATE_SCOPES = 120
+MAX_SCOPE_CODES = 10
+
+
+class ExtractionError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
 
 
 def _sample_points(points, limit: int = 100):
@@ -61,14 +78,30 @@ def _post_with_retry(settings: Settings, body: dict[str, Any]):
         except httpx.HTTPError as error:
             retryable = isinstance(
                 error,
-                (httpx.ConnectError, httpx.ConnectTimeout),
+                (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    httpx.ReadTimeout,
+                    httpx.RemoteProtocolError,
+                    httpx.NetworkError,
+                ),
             )
             if attempt + 1 >= attempts or not retryable:
                 raise
             time.sleep(0.5 * (attempt + 1))
             continue
-        if response.status_code >= 500 and attempt + 1 < attempts:
-            time.sleep(0.5 * (attempt + 1))
+        if (
+            response.status_code in {429, 500, 502, 503, 504}
+            and attempt + 1 < attempts
+        ):
+            delay = 0.5 * (attempt + 1)
+            retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+            try:
+                if retry_after is not None:
+                    delay = max(delay, min(5.0, float(retry_after)))
+            except (TypeError, ValueError):
+                pass
+            time.sleep(delay)
             continue
         return response
     raise RuntimeError("radio extract retry exhausted")
@@ -262,19 +295,29 @@ class RemoteExtractor:
             if span <= 0.0 and entry.component_count() > 1:
                 span = component_span_meters(entry.components)
             span = _bounded_span(span)
-            entity_ids = list(dict.fromkeys(
-                value for value in entry.entity_ids if value
-            ))
-            component_ids = list(dict.fromkeys(
-                value for value in entry.component_ids if value
-            ))
+            entity_ids = [
+                str(value)[:160]
+                for value in dict.fromkeys(
+                    value for value in entry.entity_ids if value
+                )
+            ][:MAX_CANDIDATE_ENTITY_IDS]
+            component_ids = [
+                str(value)[:200]
+                for value in dict.fromkeys(
+                    value for value in entry.component_ids if value
+                )
+            ][:MAX_CANDIDATE_COMPONENT_IDS]
+            component_scopes = [
+                [str(code)[:40] for code in list(scope)[:MAX_SCOPE_CODES]]
+                for scope in entry.component_scopes[:MAX_CANDIDATE_SCOPES]
+            ]
             result.append({
                 "id": entity_ids[0] if len(entity_ids) == 1 else None,
-                "name": entry.name,
-                "aliases": list(entry.aliases[:8]),
+                "name": str(entry.name)[:200],
+                "aliases": [str(value)[:200] for value in entry.aliases[:8]],
                 "lat": entry.lat,
                 "lng": entry.lng,
-                "kind": entry.kind,
+                "kind": str(entry.kind)[:40] if entry.kind else entry.kind,
                 "points": [
                     [lat, lng]
                     for lat, lng in _sample_points(entry.points, 100)
@@ -288,10 +331,7 @@ class RemoteExtractor:
                 ],
                 "entityIds": entity_ids,
                 "componentIds": component_ids,
-                "componentScopes": [
-                    list(scope)
-                    for scope in entry.component_scopes[:60]
-                ],
+                "componentScopes": component_scopes,
                 "ambiguous": entry.ambiguous,
                 "generic": entry.generic,
                 "inHcmc": entry.in_hcmc,
@@ -519,30 +559,6 @@ class RemoteExtractor:
                 False,
                 gate.score,
             )
-        if time.monotonic() < self._cooldown_until:
-            self.gate.record(False, gate.shadow)
-            cooldown_payload = {
-                **gate_payload,
-                "action": "skip",
-                "reason": "rate_limit_cooldown",
-            }
-            result = self._skipped(
-                "rate limit cooldown",
-                transcript,
-                candidates,
-                source,
-                gate.shadow,
-                gate.reason,
-            )
-            self._record(
-                source,
-                transcript,
-                candidates,
-                cooldown_payload,
-                result,
-                timing=timing,
-            )
-            return result
         body = {
             "source": source or {},
             "transcript": transcript,
@@ -586,7 +602,11 @@ class RemoteExtractor:
                 str(error),
                 timing=timing,
             )
-            return result
+            raise ExtractionError(
+                f"radio extract API unreachable: {error}",
+                retryable=True,
+                status_code=0,
+            ) from error
         latency_ms = (time.monotonic() - request_started) * 1000.0
         if response.status_code == 429:
             LOGGER.warning("radio extract API rate limited")
@@ -597,9 +617,7 @@ class RemoteExtractor:
                 latency_ms=latency_ms,
                 category="rate_limited",
             )
-            cooldown = int(self.settings.radio_extract_cooldown_seconds)
-            if cooldown > 0:
-                self._cooldown_until = time.monotonic() + cooldown
+            self._cooldown_until = 0.0
             self.gate.record(True, gate.shadow)
             result = self._skipped(
                 "Gemini rate limited",
@@ -616,9 +634,14 @@ class RemoteExtractor:
                 candidates,
                 gate_payload,
                 result,
+                "radio extract API rate limited",
                 timing=timing,
             )
-            return result
+            raise ExtractionError(
+                "radio extract API rate limited",
+                retryable=True,
+                status_code=429,
+            )
         if response.status_code >= 400:
             status_category = (
                 "http_5xx" if response.status_code >= 500 else "http_4xx"
@@ -642,9 +665,11 @@ class RemoteExtractor:
                 f"radio extract API returned {response.status_code}",
                 timing=timing,
             )
-            raise RuntimeError(
+            raise ExtractionError(
                 f"radio extract API returned {response.status_code}: "
-                f"{response.text[:300]}"
+                f"{response.text[:300]}",
+                retryable=response.status_code >= 500 or response.status_code in {408, 425},
+                status_code=response.status_code,
             )
         self._cooldown_until = 0.0
         payload = response.json()

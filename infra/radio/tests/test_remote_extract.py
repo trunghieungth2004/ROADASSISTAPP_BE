@@ -9,7 +9,7 @@ import httpx
 
 from app.config import load_settings
 from app.geocode import GazetteerEntry, GazetteerMatch
-from app.remote_extract import RemoteExtractor
+from app.remote_extract import ExtractionError, RemoteExtractor
 
 
 class FakeResponse:
@@ -102,20 +102,20 @@ class RemoteExtractorTests(unittest.TestCase):
         self.assertFalse(result["decision"]["isTrafficIncident"])
 
     @patch("app.remote_extract.httpx.post")
-    def test_rate_limit_starts_cooldown(self, post):
+    def test_rate_limit_is_retryable_and_does_not_block_later_calls(self, post):
         post.return_value = FakeResponse({}, status_code=429)
         extractor = RemoteExtractor(self.settings, EmptyGazetteer())
-        first = extractor.extract("Ngập nặng ở Cầu Sài Gòn")
+        with self.assertRaises(ExtractionError) as raised:
+            extractor.extract("Ngập nặng ở Cầu Sài Gòn")
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(raised.exception.status_code, 429)
         self.assertEqual(post.call_count, 1)
+        with self.assertRaises(ExtractionError):
+            extractor.extract("Ngập nặng ở Cầu Sài Gòn")
+        self.assertEqual(post.call_count, 2)
         self.assertEqual(
-            first["decision"]["reason"],
-            "Gemini rate limited",
-        )
-        second = extractor.extract("Ngập nặng ở Cầu Sài Gòn")
-        self.assertEqual(post.call_count, 1)
-        self.assertEqual(
-            second["decision"]["reason"],
-            "rate limit cooldown",
+            extractor.health()["providers"]["gemini"]["rateLimited"],
+            2,
         )
 
     @patch("app.remote_extract.httpx.post")
@@ -237,13 +237,64 @@ class RemoteExtractorTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
 
     @patch("app.remote_extract.httpx.post")
-    def test_network_error_skips_instead_of_failing(self, post):
+    def test_network_error_is_retryable(self, post):
         post.side_effect = httpx.ConnectError("name resolution")
         extractor = RemoteExtractor(self.settings, EmptyGazetteer())
-        result = extractor.extract("Va chạm ở Trường Chinh")
-        self.assertEqual(result["incidents"], [])
-        self.assertFalse(result["decision"]["isTrafficIncident"])
-        self.assertIn("unreachable", result["decision"]["reason"])
+        with self.assertRaises(ExtractionError) as raised:
+            extractor.extract("Va chạm ở Trường Chinh")
+        self.assertTrue(raised.exception.retryable)
+        self.assertIn("unreachable", str(raised.exception))
+
+    @patch("app.remote_extract.httpx.post")
+    def test_http_4xx_is_not_retryable_and_5xx_is_retryable(self, post):
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        post.return_value = FakeResponse({}, status_code=400)
+        with self.assertRaises(ExtractionError) as raised:
+            extractor.extract("Va chạm ở Trường Chinh")
+        self.assertFalse(raised.exception.retryable)
+        post.return_value = FakeResponse({}, status_code=502)
+        with self.assertRaises(ExtractionError) as raised:
+            extractor.extract("Va chạm ở Trường Chinh", force=True)
+        self.assertTrue(raised.exception.retryable)
+
+    @patch("app.remote_extract.httpx.post")
+    def test_candidate_component_limits_match_api_contract(self, post):
+        post.return_value = FakeResponse({
+            "data": {
+                "source": {},
+                "transcript": "Kẹt xe trên đường Lê Lợi",
+                "incidents": [],
+                "decision": {"isTrafficIncident": False, "reason": "test"},
+            }
+        })
+        entry = GazetteerEntry(
+            name="Lê Lợi",
+            aliases=("le loi",),
+            lat=10.77,
+            lng=106.70,
+            kind="road",
+            points=((10.77, 106.70), (10.78, 106.70)),
+            components=(
+                ((10.76, 106.69), (10.77, 106.70)),
+                ((10.78, 106.70), (10.79, 106.70)),
+            ),
+            component_ids=tuple(f"road:x:c{i}" for i in range(180)),
+            entity_ids=("road:x",),
+            component_scopes=(
+                ("VNM.032.001",) + tuple(f"VNM.032.{i}" for i in range(15)),
+                ("VNM.032.002",),
+            ),
+        )
+        class LargeGazetteer:
+            def match(self, text, limit=8):
+                return [GazetteerMatch(entry, "le loi", 20.0)]
+        extractor = RemoteExtractor(self.settings, LargeGazetteer())
+        extractor.extract("Kẹt xe trên đường Lê Lợi")
+        candidate = post.call_args.kwargs["json"]["candidates"][0]
+        self.assertEqual(len(candidate["componentIds"]), 120)
+        self.assertEqual(len(candidate["componentScopes"]), 2)
+        self.assertEqual(len(candidate["componentScopes"][0]), 10)
+        self.assertEqual(len(candidate["components"]), 2)
 
     @patch("app.remote_extract.httpx.post")
     def test_sends_candidate_points(self, post):
@@ -351,7 +402,8 @@ class RemoteExtractorTests(unittest.TestCase):
     def test_timeout_failure_category_is_recorded(self, post):
         post.side_effect = httpx.ReadTimeout("read operation timed out")
         extractor = RemoteExtractor(self.settings, EmptyGazetteer())
-        extractor.extract("Va chạm ở Trường Chinh")
+        with self.assertRaises(ExtractionError):
+            extractor.extract("Va chạm ở Trường Chinh")
         health = extractor.health()
         self.assertEqual(health["providers"]["gemini"]["timeouts"], 1)
         self.assertEqual(
@@ -379,9 +431,9 @@ class RemoteExtractorTests(unittest.TestCase):
     def test_timeout_is_not_retried_by_default(self, post):
         post.side_effect = httpx.ReadTimeout("read operation timed out")
         extractor = RemoteExtractor(self.settings, EmptyGazetteer())
-        result = extractor.extract("Va chạm ở Trường Chinh")
+        with self.assertRaises(ExtractionError):
+            extractor.extract("Va chạm ở Trường Chinh")
         self.assertEqual(post.call_count, 1)
-        self.assertIn("unreachable", result["decision"]["reason"])
 
     @patch("app.remote_extract.httpx.post")
     def test_provider_fallback_counters_are_accurate(self, post):
@@ -448,7 +500,8 @@ class RemoteExtractorTests(unittest.TestCase):
         os.environ["RADIO_EXTRACT_RETRY_ATTEMPTS"] = "2"
         try:
             extractor = RemoteExtractor(self.settings, EmptyGazetteer())
-            extractor.extract("Va chạm ở Trường Chinh")
+            with self.assertRaises(ExtractionError):
+                extractor.extract("Va chạm ở Trường Chinh")
         finally:
             if previous is None:
                 os.environ.pop("RADIO_EXTRACT_RETRY_ATTEMPTS", None)

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 SERVICE_USER="${SUDO_USER:-archlinux}"
 MANIFEST_URL="${WATCH_TILES_MANIFEST_URL:-}"
+WEBHOOK="${WATCH_TILES_ALERT_WEBHOOK:-}"
 ACTION=install
 SCOPE="${WATCH_TILES_SYSTEMD_SCOPE:-system}"
 
@@ -24,6 +25,10 @@ while [ "$#" -gt 0 ]; do
     --manifest-url)
       shift
       MANIFEST_URL="${1:-}"
+      ;;
+    --webhook)
+      shift
+      WEBHOOK="${1:-}"
       ;;
     --scope)
       shift
@@ -68,10 +73,10 @@ if [ -z "$ROOT" ] || [ ! -d "$ROOT/pi" ]; then
   exit 1
 fi
 
-UNITS="watch-tiles-sync.service watch-tiles-sync.timer"
+UNITS="watch-tiles-sync.service watch-tiles-sync.timer watch-tiles-health.service watch-tiles-health.timer"
 
 if [ "$ACTION" = "uninstall" ]; then
-  "${SYSTEMCTL[@]}" disable --now watch-tiles-sync.timer >/dev/null 2>&1 || true
+  "${SYSTEMCTL[@]}" disable --now watch-tiles-sync.timer watch-tiles-health.timer >/dev/null 2>&1 || true
   for unit in $UNITS; do
     rm -f "$UNIT_DIR/$unit"
   done
@@ -90,6 +95,7 @@ if [ -z "$SERVICE_USER" ]; then
 fi
 
 escaped_url="$(printf '%s' "$MANIFEST_URL" | sed 's/[&#]/\\&/g')"
+escaped_webhook="$(printf '%s' "$WEBHOOK" | sed 's/[&#]/\\&/g')"
 mkdir -p "$ROOT/runtime/watch-tiles/versions" "$UNIT_DIR"
 if [ "$SCOPE" = "system" ]; then
   chown -R "$SERVICE_USER:$SERVICE_USER" "$ROOT/runtime"
@@ -109,6 +115,7 @@ for unit in $UNITS; do
           -e "s#/home/archlinux/ROADASSISTAPP_BE/infra/watch-tiles#$ROOT#g" \
           -e "s#/home/archlinux/roadassist-watch-tiles#$ROOT#g" \
           -e "s#__MANIFEST_URL__#$escaped_url#g" \
+          -e "s#__WEBHOOK__#$escaped_webhook#g" \
           "$source_file" > "$UNIT_DIR/$unit"
       else
         sed \
@@ -116,6 +123,7 @@ for unit in $UNITS; do
           -e "s#^User=.*#User=$SERVICE_USER#" \
           -e "s#/home/archlinux/roadassist-watch-tiles#$ROOT#g" \
           -e "s#__MANIFEST_URL__#$escaped_url#g" \
+          -e "s#__WEBHOOK__#$escaped_webhook#g" \
           "$source_file" > "$UNIT_DIR/$unit"
       fi
       ;;
@@ -128,5 +136,5 @@ for unit in $UNITS; do
 done
 
 "${SYSTEMCTL[@]}" daemon-reload
-"${SYSTEMCTL[@]}" enable --now watch-tiles-sync.timer
-"${SYSTEMCTL[@]}" --no-pager status watch-tiles-sync.timer
+"${SYSTEMCTL[@]}" enable --now watch-tiles-sync.timer watch-tiles-health.timer
+"${SYSTEMCTL[@]}" --no-pager status watch-tiles-sync.timer watch-tiles-health.timer

@@ -80,7 +80,11 @@ def _stage_files(
         target = staging / name
         _sqlite_copy(source, target)
         files.append(name)
-    for name in ("location-overrides.json", "source-state.json"):
+    for name in (
+        "location-overrides.json",
+        "source-state.json",
+        "radio-settings.json",
+    ):
         source = runtime / name
         if not source.exists():
             continue

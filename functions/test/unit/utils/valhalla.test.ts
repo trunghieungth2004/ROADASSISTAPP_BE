@@ -1,6 +1,7 @@
 import {haversineMeters} from "../../../utils/geo";
 import {
   circleToRing,
+  clearTilesStatusCache,
   costingForMode,
   costingForVehicle,
   decodePolyline6,
@@ -9,6 +10,7 @@ import {
   postRoute,
   postRoutes,
   ServiceError,
+  tilesLastModified,
 } from "../../../utils/valhalla";
 import {encodePolyline} from "../../utils/valhalla";
 
@@ -173,6 +175,23 @@ describe("postRoute", () => {
     ).rejects.toMatchObject({statusCode: 404});
   });
 
+  it("maps engine 400 limits to a client error", async () => {
+    jest.spyOn(global, "fetch").mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error_code: 120,
+        error: "Exceeded max_exclude_polygons_length",
+      }),
+    } as unknown as Response);
+    const err = await postRoute([{lat: 10.7626, lng: 106.6602}]).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ServiceError);
+    expect(err).toMatchObject({statusCode: 400});
+    expect((err as Error).message).toContain("max_exclude_polygons_length");
+  });
+
   it("throws 500 with the engine status otherwise", async () => {
     jest.spyOn(global, "fetch").mockResolvedValue({
       ok: false,
@@ -250,7 +269,7 @@ describe("postRoute", () => {
       statusCode: 500,
       message: "Routing service unreachable",
     });
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -564,5 +583,57 @@ describe("route steps", () => {
       {lat: 10.7758, lng: 106.7019},
     ]);
     expect(res.steps).toEqual([]);
+  });
+});
+
+
+describe("tilesLastModified", () => {
+  beforeEach(() => {
+    clearTilesStatusCache();
+    jest.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    clearTilesStatusCache();
+    jest.restoreAllMocks();
+  });
+
+  it("reads tileset_last_modified from status", async () => {
+    const fetchSpy = jest.spyOn(global, "fetch").mockResolvedValue(
+      okResponse({version: "3.9.3", tileset_last_modified: 1797712320}),
+    );
+    expect(await tilesLastModified()).toBe(1797712320);
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/status");
+    expect(init.method).toBeUndefined();
+  });
+
+  it("caches the status value within the ttl", async () => {
+    const fetchSpy = jest.spyOn(global, "fetch").mockResolvedValue(
+      okResponse({tileset_last_modified: 1797712320}),
+    );
+    expect(await tilesLastModified()).toBe(1797712320);
+    expect(await tilesLastModified()).toBe(1797712320);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    clearTilesStatusCache();
+    await tilesLastModified();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns null for missing or invalid status fields", async () => {
+    jest.spyOn(global, "fetch").mockResolvedValue(
+      okResponse({tileset_last_modified: "soon"}),
+    );
+    expect(await tilesLastModified()).toBeNull();
+    clearTilesStatusCache();
+    jest.spyOn(global, "fetch").mockResolvedValue({
+      ok: false,
+      status: 502,
+      json: async () => ({}),
+    } as unknown as Response);
+    expect(await tilesLastModified()).toBeNull();
+    clearTilesStatusCache();
+    jest.spyOn(global, "fetch").mockRejectedValue(new Error("down"));
+    expect(await tilesLastModified()).toBeNull();
   });
 });

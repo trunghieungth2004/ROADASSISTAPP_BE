@@ -10,8 +10,13 @@ import * as hotspotService from "./hotspotService";
 import * as tollService from "./toll/tollService";
 import {TollProviderError} from "./toll/errors";
 import type {TollGeometry, TollQuote} from "./toll/types";
-import {postRoutes, dedupeRoutes, costingForMode, circleToRing} from
-  "../utils/valhalla";
+import {
+  postRoutes,
+  dedupeRoutes,
+  costingForMode,
+  circleToRing,
+  tilesLastModified,
+} from "../utils/valhalla";
 import type {LatLng, Ring} from "../utils/valhalla";
 import {
   NotFoundError,
@@ -449,6 +454,16 @@ const attachRouteHotspots = async (
   return next;
 };
 
+const findCacheEntry = async (key: string) => {
+  const existing = await routingCacheRepository.findExisting(key);
+  if (!existing) return null;
+  const tilesModified = await tilesLastModified();
+  if (routingCacheRepository.isTilesStale(existing, tilesModified)) {
+    return null;
+  }
+  return existing;
+};
+
 const getRoute = async ({
   userId,
   originLat,
@@ -502,7 +517,7 @@ const getRoute = async ({
     avoidTolls === true,
   );
 
-  const existing = await routingCacheRepository.findExisting(key);
+  const existing = await findCacheEntry(key);
   let bases: BaseRoute[] = [];
   let cached = false;
   let source = "valhalla";

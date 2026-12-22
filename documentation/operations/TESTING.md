@@ -55,6 +55,10 @@ logs focus.
 
 ### Watch map tile sync tests
 
+Watch-tiles health uses `pi/watch_audit.py` and the same unit install
+(`WATCH_TILES_SYSTEMD_SCOPE=user` on the current Pi); run it manually with
+`python3 pi/watch_audit.py --root ... --manifest-url ...`.
+
 Master TUI: `cd infra/mastertop && ./run --help && .venv/bin/python -m unittest discover -s tests -v` covers grouped/shared CLI options (`--tz-offset`, `--ssh-host`/`--ssh-key`, `--fan-url`, `--watch-root`, `--watch-refresh`), rejection of removed duplicate flags, tab switching/cycling, plain numeric tab prefixes, focus defaults and preservation, Enter incident/route/fan/preview opening, dialog focus restore, modal guards, symbol badges only (no telemetry detail), responsive widths, lazy active-pane lifecycle, empty states, and aggregate `--once` output; the four standalone TUI suites still run through their original wrappers.
 
 `infra/watch-tiles/tools/watchtop/tests/test_watchtop.py` covers status
@@ -68,9 +72,12 @@ are skipped by a bare system Python that lacks them; the `./run --help` step
 above creates the `.venv` used for the full suite.
 
 `infra/watch-tiles/tests/test_watch_tiles_sync.py` covers manifest install,
-current symlink swap, unchanged-version no-op, checksum failure preserving the
-previous version, unsafe bundle path rejection, tile-count validation, and
-keeping two versions. Run with:
+current symlink swap, unchanged-version heartbeat update without swapping,
+checksum failure preserving the previous version, unsafe bundle path
+rejection, tile-count validation, and keeping two versions. Radio tests also
+cover candidate payload caps, retryable/permanent extraction errors, removed
+cooldown suppression, capture exit reasons, windowed music errors, source
+capture-gap checks, and multi-scope duplicate-street anchors. Run with:
 
 ```bash
 python3 -m unittest discover -s infra/watch-tiles/tests -v

@@ -93,8 +93,9 @@ provisioning details are in [Deploy](../operations/DEPLOY.md) and
 
 - Image: `valhalla-vietnam`, tiles baked at build and served from `tiles.tar`
 - Cloud Run: 4 GiB / 2 vCPU, `:8002`, max 2 instances
-- Cache: `routing_cache`, 30-day TTL; production recommends 90 days
-- Valhalla timeout: 15 seconds with one retry
+- Cache: `routing_cache`, 30-day TTL; production recommends 90 days; entries
+  older than Valhalla `/status` `tileset_last_modified` are invalidated
+- Valhalla timeout: 15 seconds, 3 attempts with 250/500 ms backoff
 - Hazard detours: up to 4 attempts with `exclude_polygons`
 - Route options: up to 5 stop-less, 1 with stops
 

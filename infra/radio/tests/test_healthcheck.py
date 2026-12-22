@@ -49,6 +49,17 @@ class HealthcheckTests(unittest.TestCase):
             "capture_running": False,
         }]), [])
 
+    def test_live_source_with_stale_last_segment_is_a_failure(self) -> None:
+        failures = healthcheck.source_failures([{
+            "id": "voh3",
+            "enabled": True,
+            "windowState": "live",
+            "capture_running": True,
+            "last_segment_at": "2020-01-01T00:00:00+00:00",
+        }])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("no new segment", failures[0]["reason"])
+
     def test_disabled_source_is_not_a_failure(self) -> None:
         self.assertEqual(healthcheck.source_failures([{
             "id": "voh3",
@@ -133,10 +144,13 @@ class HealthcheckTests(unittest.TestCase):
         )
         base["music"]["device"] = {"present": True}
         base["workerMusic"]["errors"] = 2
+        base["workerMusic"]["consecutiveErrors"] = 2
         self.assertEqual(
             healthcheck.music_failure(base)["status"],
             "worker_error",
         )
+        base["workerMusic"]["consecutiveErrors"] = 0
+        self.assertIsNone(healthcheck.music_failure(base))
 
     def test_publish_failure_detects_old_queue_and_drops(self) -> None:
         old = "2020-01-01T00:00:00+00:00"

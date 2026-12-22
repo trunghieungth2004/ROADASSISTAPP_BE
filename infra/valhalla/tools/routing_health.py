@@ -54,6 +54,29 @@ def read_json(path: str, fallback: dict) -> dict:
         return fallback
 
 
+def tiles_stale_reason(
+    tiles_at: str | None,
+    max_age_days: float,
+    now: datetime | None = None,
+) -> str | None:
+    if not tiles_at or max_age_days <= 0:
+        return None
+    try:
+        moment = datetime.fromisoformat(tiles_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    age_seconds = max(0.0, (current - moment).total_seconds())
+    if age_seconds <= max_age_days * 86400:
+        return None
+    return (
+        f"routing tiles stale for {age_seconds / 86400:.1f}d "
+        f"(limit {max_age_days:g}d)"
+    )
+
+
 def notify(url: str, payload: dict) -> str | None:
     if not url:
         return None
@@ -81,6 +104,11 @@ def main() -> None:
     parser.add_argument("--min-duration-seconds", type=float, default=60.0)
     parser.add_argument("--max-duration-seconds", type=float, default=7200.0)
     parser.add_argument("--retain-days", type=float, default=30.0)
+    parser.add_argument(
+        "--max-tiles-age-days",
+        type=float,
+        default=float(os.getenv("ROUTING_TILES_STALE_DAYS", "9")),
+    )
     parser.add_argument(
         "--webhook",
         default=os.getenv(
@@ -141,6 +169,13 @@ def main() -> None:
     tiles_at = None
     if isinstance(tiles, (int, float)):
         tiles_at = datetime.fromtimestamp(tiles, tz=timezone.utc).isoformat()
+    tiles_stale = tiles_stale_reason(
+        tiles_at,
+        args.max_tiles_age_days,
+    )
+    if tiles_stale:
+        ok = False
+        error = error or tiles_stale
     row = {
         "ts": routing_common.now_iso(),
         "ok": ok,
@@ -150,6 +185,7 @@ def main() -> None:
         "version": status_body.get("version"),
         "tilesLastModified": tiles,
         "tilesAt": tiles_at,
+        "tilesStale": bool(tiles_stale),
         "smokeStatusCode": smoke.get("statusCode"),
         "smokeLatencyMs": smoke.get("latencyMs"),
         "smokeTripStatus": trip.get("status"),

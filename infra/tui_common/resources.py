@@ -263,6 +263,31 @@ def radio_service_text(health: dict) -> Text:
         if music_error:
             append_label(text, "error")
             text.append(str(music_error)[:72], "bold red")
+    retention = health.get("retention") or {}
+    if isinstance(retention, dict) and retention:
+        used = retention.get("bytes")
+        limit = retention.get("limitBytes")
+        count = retention.get("count")
+        append_label(text, "audio")
+        style = (
+            "bold red"
+            if isinstance(used, (int, float))
+            and isinstance(limit, (int, float))
+            and limit > 0
+            and used > limit
+            else "bold"
+        )
+        text.append(
+            human_bytes(used) if isinstance(used, (int, float)) else "-",
+            style,
+        )
+        text.append(" / ", "dim")
+        if isinstance(limit, (int, float)) and limit > 0:
+            text.append(human_bytes(limit), "bold")
+        else:
+            text.append("off", "dim")
+        if isinstance(count, (int, float)):
+            text.append(f"  {int(count)} files", "dim")
     return text
 
 

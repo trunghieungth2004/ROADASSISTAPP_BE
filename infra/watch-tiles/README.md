@@ -54,12 +54,17 @@ bash infra/watch-tiles/setup.sh pi-remove
 ```
 
 `pi-install` copies `pi/` and `tools/` to
-`/home/archlinux/roadassist-watch-tiles`, installs `watch-tiles-sync.service`
-and `.timer` as system units (or user units with `WATCH_TILES_SYSTEMD_SCOPE=user`
-when sudo is unavailable and linger is enabled), runs the first sync, and
-installs the `watchtop` status script. Tile data lives under
-`runtime/watch-tiles/versions/<version>` with a `current` symlink; sync
-verifies SHA-256, extracts atomically, and keeps two versions.
+`/home/archlinux/roadassist-watch-tiles`, installs sync and 15-minute health
+units (`watch-tiles-sync.service/.timer` and
+`watch-tiles-health.service/.timer`) as system units (or user units with
+`WATCH_TILES_SYSTEMD_SCOPE=user` when sudo is unavailable and linger is
+enabled), runs the first sync, and installs the `watchtop` status script.
+Tile data lives under `runtime/watch-tiles/versions/<version>` with a
+`current` symlink; sync verifies SHA-256, extracts atomically, and keeps two
+versions. Sync runs Sunday 05:15–15:15 on the odd hours plus Monday 05:15;
+the watchdog writes `runtime/watch-tiles/health/latest.json` and
+`health.jsonl`, checks manifest freshness/gateway serving/disk free, and
+sends transition alerts via `WATCH_TILES_ALERT_WEBHOOK`.
 
 ## Auth and gateway
 
