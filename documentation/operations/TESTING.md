@@ -1,6 +1,6 @@
 # Testing
 
-Backend tested with **Jest** across two tiers — 103 unit suites (1293 tests) and 25 integration suites (215 tests), all green:
+Backend tested with **Jest** across two tiers — 104 unit suites (1260 tests) and 25 integration suites (216 tests), all green:
 
 - **Unit tests** — mocked Firestore, run offline, no credentials needed.
 - **Integration tests** — real Firestore + Auth emulators, exercise the full request lifecycle.
@@ -38,15 +38,18 @@ cd ../watch-tiles/tools/watchtop && ./run --help >/dev/null
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Pytest covers 274 radio tests for queue UTC/expiry/batching, worker publish
-filtering and music skip fail-open, music-gate `/score` cache/watchdog/freshness,
-gate regression fixtures, cluster diameter cap, incremental projection
-equivalence and cursor queries, capture fallback/url refresh,
-backup/restore sanitization, health monitor thresholds, merged-HCMC candidate
-span clamping, and non-resolver error attribution; the radiotop suite
-adds 41 client/UI tests including focus, Enter detail/dialogs, empty states,
-worker-music window errors, equal-height capture-exit rows and retention
-thresholds.
+Pytest covers 320 radio tests (42 skipped) for queue UTC/expiry/batching,
+queue-DB coverage accounting including skipped/failed segments and transcript
+fallback, sherpa tiny-tail chunk merging and sub-0.5 s clip guarding, worker
+publish filtering and music skip fail-open, music-gate `/score`
+cache/watchdog/freshness, gate regression fixtures, cluster diameter cap,
+incremental projection equivalence and cursor queries, capture fallback/url
+refresh, backup/restore sanitization, health monitor thresholds,
+merged-HCMC candidate span clamping, and non-resolver error attribution; the
+Jest radio resolver suite adds 15 s timeout default/override coverage. The
+radiotop suite adds 41 client/UI tests including focus, Enter
+detail/dialogs, empty states, worker-music window errors, equal-height
+capture-exit rows and retention thresholds.
 The standalone fan suite adds 27 tests for curve
 steps, fixed/override modes, API validation, sysfs PWM, tach
 startup/recovery, fail-safe status, official Pi fan telemetry and fantop

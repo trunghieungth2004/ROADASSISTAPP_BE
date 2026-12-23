@@ -266,10 +266,16 @@ gcloud auth gate as every other step. Production radio audio retention is
 `RADIO_AUDIO_RETENTION_RESERVE_MB=2048` (runtime setting persists in
 `runtime/radio-settings.json`; backup includes it). The production Pi image
 was deployed by rsyncing `infra/radio` source while preserving `.env`,
-`config`, `models`, and `runtime`, tagging the previous image
-`roadassist-radio:pre-retention-20261222` for rollback, building
-`roadassist-radio:local`, and recreating only the `radio` container under the
-`music-gate` profile. The interactive deploy menu asks for the
+`config`, `models`, and `runtime`, tagging the previous image for rollback,
+building `roadassist-radio:local`, and recreating only the `radio` container
+under the `music-gate` profile. On 2026-12-22 the retention deploy tagged
+`roadassist-radio:pre-retention-20261222`; on 2026-12-23 the
+resolver-timeout/coverage/ASR deploy backed up `.env` to
+`.env.pre-timeout-20261223`, set `RADIO_EXTRACT_TIMEOUT_SECONDS=45`, tagged
+`roadassist-radio:pre-timeout-20261223` (`23f897c61aab`), rebuilt
+`roadassist-radio:local` (`d2b498c32917`), and recreated only `radio`. The
+matching Functions deploy moved `api` to revision `api-00185-meq` with
+`RADIO_GEO_RESOLVER_TIMEOUT_MS=15000`. The interactive deploy menu asks for the
 radio mode when step 6 is selected. `LL` asks for the device (`here` or `pi`).
 For `here`, it builds and starts the local node with the 68M Zipformer. For
 `pi`, it installs Docker, Compose and `acl`, configures Docker log rotation,
@@ -300,7 +306,13 @@ read `RADIO_INCOMPLETE_FALLBACK` (default off),
 `RADIO_FALLBACK_CONFIDENCE=0.85` and the extraction timeout budgets from
 `functions/.env`; the Spatialite resolver uses `RADIO_GEO_RESOLVER_URL`,
 `RADIO_GEO_RESOLVER_AUTH`, `RADIO_GEO_RESOLVER_AUDIENCE`,
-`RADIO_GEO_RESOLVER_SECRET` and `RADIO_GEO_RESOLVER_TIMEOUT_MS`.
+`RADIO_GEO_RESOLVER_SECRET` and `RADIO_GEO_RESOLVER_TIMEOUT_MS` (default and
+deployed value `15000`, covering scale-to-zero resolver cold starts observed
+at 5–10 s). The production Pi sets `RADIO_EXTRACT_TIMEOUT_SECONDS=45` so the
+radio HTTP client outlasts the Gemini and resolver budgets. The resolver
+stays scale-to-zero (`minScale=0`, `maxScale=5`, 30 s service timeout); if
+cold starts exceed 15 s, redeploy with `RADIO_RESOLVER_MIN_INSTANCES=1` or
+raise the client timeout.
 
 `LC` builds locally and deploys the GCE VM; `CC` builds with Cloud Build and
 deploys the same VM. Both install the node agent and monitoring timers by
@@ -459,8 +471,11 @@ GCLOUD_PROJECT=roadassistapp-c2e37 bash cloud/resolver/setup.sh setup
 
 Set `RADIO_GEO_RESOLVER_URL`, `RADIO_GEO_RESOLVER_AUTH`,
 `RADIO_GEO_RESOLVER_AUDIENCE`, `RADIO_GEO_RESOLVER_SECRET` and
-`RADIO_GEO_RESOLVER_TIMEOUT_MS` in `functions/.env`. There is no resolver mode
-or JSON fallback: Functions always call the Python resolver and fail closed.
+`RADIO_GEO_RESOLVER_TIMEOUT_MS` in `functions/.env`. Production revision
+`radio-geo-resolver-00009-64d` serves 100% traffic with 1 vCPU / 1 GiB,
+`minScale=0`, `maxScale=5` and a 30 s Cloud Run timeout; backend calls use
+the 15 s client timeout. There is no resolver mode or JSON fallback: Functions
+always call the Python resolver and fail closed.
 
 See [SQLITE_GAZETTEER.md](../radio/SQLITE_GAZETTEER.md) for schema, clue
 fields, resolver behavior, known limitations, staged deployment, rollback and

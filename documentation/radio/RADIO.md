@@ -156,6 +156,13 @@ GCLOUD_PROJECT=roadassistapp-c2e37 bash setup.sh -gazetteer
 GCLOUD_PROJECT=roadassistapp-c2e37 bash cloud/resolver/setup.sh setup
 ```
 
+The resolver runs scale-to-zero on Cloud Run (`minScale=0`, `maxScale=5`,
+1 vCPU / 1 GiB, 30 s service timeout). Backend calls wait up to
+`RADIO_GEO_RESOLVER_TIMEOUT_MS` (default 15000) so observed 5–10 s cold
+starts complete instead of dropping incidents; lower-level timeouts previously
+produced `resolver_error` drops. If a cold start exceeds 15 s, redeploy with
+`RADIO_RESOLVER_MIN_INSTANCES=1` or raise the client timeout.
+
 `RADIO_GAZETTEER_SYNC=on` sets
 `RADIO_GAZETTEER_PATH=/data/gazetteer/current/hcmc_gazetteer.sqlite` and
 installs `radio-gazetteer.timer`. The updater verifies the manifest and
@@ -225,10 +232,13 @@ alongside `incidents`; missing checked locations produce a partial result with
 `Thiếu địa điểm` by default (`RADIO_INCOMPLETE_FALLBACK=off`). Set
 `RADIO_INCOMPLETE_FALLBACK=cloudflare` for automatic Cloudflare fallback on
 incomplete results; provider 429/5xx/timeout errors fall back when
-`RADIO_EXTRACT_FALLBACK=cloudflare`. The total backend deadline is
+`RADIO_EXTRACT_FALLBACK=cloudflare`. The total backend provider deadline is
 `RADIO_EXTRACT_DEADLINE_MS` (default 25000), with
-`RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2) and
-`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). When both Gemini and Cloudflare fail,
+`RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2),
+`RADIO_CLOUDFLARE_TIMEOUT_MS` (9000) and `RADIO_GEO_RESOLVER_TIMEOUT_MS`
+(default 15000). The production Pi sets `RADIO_EXTRACT_TIMEOUT_SECONDS=45`
+so the radio HTTP client outlasts the Gemini and resolver budgets; Cloud Run
+Functions has a 120 s timeout. When both Gemini and Cloudflare fail,
 the backend returns the original provider status with both error messages so
 the radio worker can log and retry the real cause. Set
 `RADIO_EXTRACTOR=gemini` and `RADIO_EXTRACT_URL` in `.env` to use that path
@@ -1205,10 +1215,16 @@ run recently. A state change can be POSTed to `RADIO_ALERT_WEBHOOK`; without
 a webhook the probe is local-only.
 
 `tools/coverage.py` reports scheduled-window coverage per source, segment
-counts, peak hours and gaps. It reads host boot intervals from
-`journalctl --list-boots` and labels each gap `host_down` or `capture_gap`, so
-an overnight power loss is not confused with a stream failure. The daily
-report is written to `runtime/audit/coverage-daily.json`.
+counts, peak hours and gaps. It reads segment jobs from `runtime/queue.db`
+(`DONE`, `SKIPPED` and `FAILED` paths deduplicated by segment start), so
+music-only segments skipped by the gate count as captured audio; transcript
+JSONL files are read only when `queue.db` is unavailable. It reads host boot
+intervals from `journalctl --list-boots` and labels each gap `host_down` or
+`capture_gap`, so an overnight power loss is not confused with a stream
+failure. The daily report is written to `runtime/audit/coverage-daily.json`.
+After the 2026-12-23 deploy, a two-day production run reported 99% coverage
+for both VOH3 and VOV91 from queue jobs instead of the transcript-only
+undercount.
 
 `tools/audit_daily.py` writes `runtime/audit/latest.json`, which `GET /audit`
 serves. It reports multi-location events, same-response collapses, fallback
@@ -1305,8 +1321,12 @@ The optional sherpa file overrides are `ASR_SHERPA_ENCODER`,
 silence-aligned chunks capped by `ASR_SHERPA_MAX_CHUNK_SECONDS` (default 20;
 `0` disables chunking and decodes the whole segment), with
 `ASR_SHERPA_MIN_CHUNK_SECONDS` (default 6) and
-`ASR_SHERPA_CHUNK_PAD_SECONDS` (default 0). Chunked decoding keeps the ONNX
-Runtime CPU arena bounded while preserving segment text chunks and timestamps.
+`ASR_SHERPA_CHUNK_PAD_SECONDS` (default 0). A trailing chunk shorter than
+0.5 seconds is merged into the previous chunk, and clips shorter than 0.5
+seconds are not sent to the decoder, preventing tiny-tail ONNX
+`Invalid input shape` failures; the deployed Pi image includes this guard.
+Chunked decoding keeps the ONNX Runtime CPU arena bounded while preserving
+segment text chunks and timestamps.
 
 The `transformers` backend loads PhoWhisper directly and works on ARM64
 with PyTorch CPU wheels. For local capture or offline work, use

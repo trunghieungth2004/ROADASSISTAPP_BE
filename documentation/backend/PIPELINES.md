@@ -441,7 +441,10 @@ stops producing a newer file.
 Jobs are persisted in `/data/queue.db` with `PENDING`, `RUNNING`, `DONE`,
 `SKIPPED` (music-only segments in skip mode) and `FAILED` states. A `RUNNING` job is returned to `PENDING` on startup,
 failed jobs retry up to three times, and failed audio is moved to
-`runtime/failed/`. The worker keeps one completed segment long enough to
+`runtime/failed/`. `tools/coverage.py` counts `DONE`, `SKIPPED` and `FAILED`
+queue paths as captured audio, deduplicated by segment start, and falls back
+to transcript JSONL only when the queue database is unavailable. The worker
+keeps one completed segment long enough to
 build a 5-second overlap window (`RADIO_SEGMENT_OVERLAP_SECONDS`) with the
 next segment, then deletes it unless `RADIO_KEEP_AUDIO=true`.
 
@@ -461,9 +464,13 @@ A missing segment really is missing audio: the 5-second overlap only covers
 the boundary between adjacent segments and cannot recover a whole segment.
 The recent-audio buffer covers at most its configured retention window.
 
-The Zipformer tier decodes the whole closed segment. The PhoWhisper fallback
-re-chunks each segment into silence-aligned windows of at most 24 seconds so
-every decode stays inside Whisper's 30-second window.
+The Zipformer tier decodes closed segments in silence-aligned chunks capped
+at 20 seconds (`ASR_SHERPA_MAX_CHUNK_SECONDS`, default 20; `0` disables
+chunking), merging any trailing remainder under 0.5 seconds into the previous
+chunk and skipping clips under 0.5 seconds so tiny tails cannot reach the ONNX
+decoder. The PhoWhisper fallback re-chunks each segment into silence-aligned
+windows of at most 24 seconds so every decode stays inside Whisper's
+30-second window.
 
 The queue and capture health are exposed by `GET /health` under `queue`;
 `capture_last_segment_at` reports the newest segment timestamp. ffmpeg is
@@ -873,11 +880,13 @@ rules and resolver hints. The backend endpoint:
   auto-fallback unless `RADIO_INCOMPLETE_FALLBACK=cloudflare` is set.
   Fallback incidents are capped at `RADIO_FALLBACK_CONFIDENCE` (default
   `0.85`) while `providerConfidence` keeps the raw model value, so they land
-  in candidate/watch review instead of auto-confirming. The total extraction
-  deadline is `RADIO_EXTRACT_DEADLINE_MS` (default 25000, below the radio
-  client timeout of 30 s), with `RADIO_GEMINI_TIMEOUT_MS` (15000),
-  `RADIO_GEMINI_MAX_ATTEMPTS` (2, no timeout retry) and
-  `RADIO_CLOUDFLARE_TIMEOUT_MS` (9000). Structured logs record Gemini
+  in candidate/watch review instead of auto-confirming. The provider deadline
+  is `RADIO_EXTRACT_DEADLINE_MS` (default 25000), below the radio client
+  timeout (`RADIO_EXTRACT_TIMEOUT_SECONDS`, 45 s deployed on the Pi), with
+  `RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2, no
+  timeout retry), `RADIO_CLOUDFLARE_TIMEOUT_MS` (9000) and
+  `RADIO_GEO_RESOLVER_TIMEOUT_MS` (default 15000, covering scale-to-zero
+  resolver cold starts observed at 5–10 s). Structured logs record Gemini
   errors (cause/status/body slice), incomplete labels, fallback reason and
   latency without keys. `RADIO_EXTRACT_PROVIDER=cloudflare` forces the
   Cloudflare extraction path; both providers return the same clue schema and
@@ -927,9 +936,12 @@ Key handling:
 - `MAPTILER_KEY` is the same public MapTiler key used by FE/MOBILE, kept in
   the backend environment for `/radio/geocode` only and never sent to the
   radio container.
-- `RADIO_GEO_RESOLVER_URL`, `RADIO_GEO_RESOLVER_AUTH` and
-  `RADIO_GEO_RESOLVER_SECRET` configure the required Spatialite resolver;
-  failures fail closed.
+- `RADIO_GEO_RESOLVER_URL`, `RADIO_GEO_RESOLVER_AUTH`,
+  `RADIO_GEO_RESOLVER_SECRET` and `RADIO_GEO_RESOLVER_TIMEOUT_MS` configure
+  the required Spatialite resolver; failures fail closed. The resolver stays
+  scale-to-zero on Cloud Run (`minScale=0`, `maxScale=5`, 30 s service
+  timeout); raise its minimum instances if cold starts exceed the 15 s client
+  timeout.
 - Never commit a plaintext Gemini key or copy the decrypted file into an
   image.
 - Keys are never written to logs.

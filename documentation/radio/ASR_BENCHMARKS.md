@@ -266,4 +266,9 @@ segments in silence-aligned chunks of at most 20 seconds
 (`ASR_SHERPA_MAX_CHUNK_SECONDS`, with `ASR_SHERPA_MIN_CHUNK_SECONDS` and
 `ASR_SHERPA_CHUNK_PAD_SECONDS`) reduced the arena to ~0.40 GB in the Pi test and kept the live radio
 process around ~0.65 GB RSS with 2.5–4.5 s latency; set the max to `0` to
-return to whole-segment decoding.
+return to whole-segment decoding. Trailing chunks shorter than 0.5 seconds are
+merged into the previous chunk and clips under 0.5 seconds are skipped, so
+tiny decoder tails (such as the 0.015 s remainder of a 60.015 s segment)
+cannot trigger ONNX `Invalid input shape` failures. The deployed Pi image
+includes this guard and the regression tests cover 60.015 s and 40.01 s
+segments.

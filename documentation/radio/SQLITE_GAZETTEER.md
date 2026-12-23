@@ -39,7 +39,11 @@ Applies to Pi, local and cloud radio hosts.
    `POST /resolve` and `POST /candidates`.
 3. Firebase Functions sends the extraction clue payload to `/resolve` and
    fails closed when the resolver rejects or is unavailable. There is no
-   MapTiler or TypeScript resolver fallback for incident placement.
+   MapTiler or TypeScript resolver fallback for incident placement. The
+   resolver runs scale-to-zero on Cloud Run (`minScale=0`, `maxScale=5`,
+   30 s service timeout); Functions uses `RADIO_GEO_RESOLVER_TIMEOUT_MS=15000`
+   so 5–10 s cold starts complete instead of being dropped as
+   `resolver_error`.
 
 Both systems share schema v3, spatial indexes, admin data/version, alias
 statistics and the Python resolver in `infra/radio/app/resolver.py`. The

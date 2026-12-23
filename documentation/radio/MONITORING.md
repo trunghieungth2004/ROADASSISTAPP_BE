@@ -20,9 +20,11 @@ getting backups even before the standalone backup timer is installed.
 
 The health probe calls `http://127.0.0.1:8090/health` (cached by the radio
 API; `/health/live` and `/health/summary` are the lightweight endpoints for
-pollers). The coverage report reads `config/sources.json` and the transcript
-JSONL files. The audit report reads the projection database and the coverage
-report.
+pollers). The coverage report reads `config/sources.json` and segment jobs
+from `runtime/queue.db` (`DONE`, `SKIPPED` and `FAILED`, deduplicated by
+segment start), so music-only skipped segments count as captured audio; it
+falls back to transcript JSONL files only when `queue.db` is unavailable. The
+audit report reads the projection database and the coverage report.
 
 Compose services behind profiles must be started explicitly:
 
@@ -309,6 +311,10 @@ Inspect today's coverage:
 python3 tools/coverage.py --root "$PWD" --days 1 --gap-minutes 3
 ```
 
+The deployed tool counts captured segments from `runtime/queue.db` first
+(including music-skipped and ASR-failed segments), and uses transcript JSONL
+files only as a fallback when the queue database is unavailable.
+
 Inspect the audit served by the API:
 
 ```bash
@@ -329,8 +335,11 @@ A `host_down` gap that ends at the current boot time is a reboot or power
 loss. A `capture_gap` during a scheduled window points at the stream, the
 capture worker or the segment finalization path.
 
-Coverage percentages are minute buckets with at least one transcript divided
+Coverage percentages are minute buckets with at least one captured segment
+(queue `DONE`/`SKIPPED`/`FAILED` paths, or the transcript fallback) divided
 by scheduled minutes. They are descriptive, not a service-level objective.
+The production Pi coverage report after the 2026-12-23 deploy reads
+`queue.db` and reported 99% for both sources over two days.
 
 ## Backups and restore
 
