@@ -3,6 +3,8 @@ import argparse
 import glob
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -72,6 +74,53 @@ def load_sources(root: str) -> list[dict]:
                 if isinstance(source, dict) and source.get("enabled") is not False
             ]
     return []
+
+
+SEGMENT_NAME = re.compile(r"segment-(\d{8})-(\d{6})")
+
+
+def segment_stamp(path: str) -> datetime | None:
+    match = SEGMENT_NAME.search(os.path.basename(str(path)))
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(
+            match.group(1) + match.group(2),
+            "%Y%m%d%H%M%S",
+        ).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def load_queue_segments(runtime: str, source_id: str) -> list[datetime] | None:
+    path = os.path.join(runtime, "queue.db")
+    if not os.path.isfile(path):
+        return None
+    try:
+        connection = sqlite3.connect(path, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = connection.execute(
+            """
+            SELECT path
+            FROM jobs
+            WHERE source_id = ?
+              AND status IN ('DONE', 'SKIPPED', 'FAILED')
+            """,
+            (source_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    stamps = {}
+    for row in rows:
+        stamp = segment_stamp(str(row[0] or ""))
+        if stamp is None:
+            continue
+        stamps[stamp] = stamp
+    return sorted(stamps.values())
 
 
 def load_segments(runtime: str, source_id: str) -> list[datetime]:
@@ -283,9 +332,12 @@ def build(root: str, days: int, timezone_name: str, gap_minutes: int) -> dict:
         source_id = str(source.get("id") or "")
         if not source_id:
             continue
+        segments = load_queue_segments(runtime, source_id)
+        if segments is None:
+            segments = load_segments(runtime, source_id)
         sources.append(source_report(
             source,
-            load_segments(runtime, source_id),
+            segments,
             parse_windows(str(source.get("windows") or "")),
             days,
             zone,

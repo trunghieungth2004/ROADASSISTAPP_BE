@@ -103,7 +103,7 @@ const callGeoResolver = async (
   if (!url) throw new Error("RADIO_GEO_RESOLVER_URL is not configured");
   const timeout = Math.max(
     500,
-    envNumber("RADIO_GEO_RESOLVER_TIMEOUT_MS", 6000),
+    envNumber("RADIO_GEO_RESOLVER_TIMEOUT_MS", 15000),
   );
   const headers: Record<string, string> = {
     "Content-Type": "application/json",

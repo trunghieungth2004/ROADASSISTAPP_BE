@@ -10,6 +10,9 @@ import numpy as np
 from .config import Settings
 
 
+MIN_DECODE_SECONDS = 0.5
+
+
 def _normalise_chunks(chunks: Any) -> list[dict[str, Any]]:
     if not isinstance(chunks, list):
         return []
@@ -122,6 +125,9 @@ def _chunk_bounds(
         bounds.append((start, cut))
         start = cut
     bounds.append((start, duration))
+    if len(bounds) > 1 and bounds[-1][1] - bounds[-1][0] < MIN_DECODE_SECONDS:
+        bounds[-2] = (bounds[-2][0], bounds[-1][1])
+        bounds.pop()
     padded: list[tuple[float, float]] = []
     for start, end in bounds:
         padded.append(
@@ -180,6 +186,8 @@ def _decode_sherpa_chunks(
             max(0, int(end * sample_rate))
         ]
         if len(clip) == 0:
+            continue
+        if len(clip) < max(1, int(MIN_DECODE_SECONDS * sample_rate)):
             continue
         stream = recognizer.create_stream()
         stream.accept_waveform(sample_rate, clip)

@@ -86,6 +86,52 @@ class SherpaChunkTests(unittest.TestCase):
         self.assertEqual(chunks, [])
         self.assertEqual(recognizer.calls, [])
 
+    def test_tiny_tail_merges_into_previous_chunk(self):
+        recognizer = FakeRecognizer("Đuôi")
+        samples = np.full(int(16000 * 60.015), 0.1, dtype=np.float32)
+        text, chunks = _decode_sherpa_chunks(
+            recognizer,
+            samples,
+            16000,
+            max_chunk_seconds=20.0,
+            min_chunk_seconds=6.0,
+        )
+        self.assertEqual(text, "đuôi đuôi đuôi")
+        self.assertEqual(len(recognizer.calls), 3)
+        self.assertTrue(
+            all(length >= 16000 * 0.5 for _, length in recognizer.calls)
+        )
+        self.assertGreaterEqual(recognizer.calls[-1][1], 16000 * 20)
+        self.assertEqual(chunks[-1]["timestamp"], [40.0, 60.015])
+
+    def test_short_tail_after_two_chunks_merges(self):
+        recognizer = FakeRecognizer("Cuối")
+        samples = np.full(int(16000 * 40.01), 0.1, dtype=np.float32)
+        text, chunks = _decode_sherpa_chunks(
+            recognizer,
+            samples,
+            16000,
+            max_chunk_seconds=20.0,
+            min_chunk_seconds=6.0,
+        )
+        self.assertEqual(text, "cuối cuối")
+        self.assertEqual(len(recognizer.calls), 2)
+        self.assertEqual(recognizer.calls[-1][1], int(16000 * 20.01))
+        self.assertEqual(chunks[-1]["timestamp"], [20.0, 40.01])
+
+    def test_tiny_audio_is_not_decoded(self):
+        recognizer = FakeRecognizer()
+        samples = np.full(int(16000 * 0.2), 0.1, dtype=np.float32)
+        text, chunks = _decode_sherpa_chunks(
+            recognizer,
+            samples,
+            16000,
+            max_chunk_seconds=20.0,
+        )
+        self.assertEqual(text, "")
+        self.assertEqual(chunks, [])
+        self.assertEqual(recognizer.calls, [])
+
     def test_chunk_config_reads_env_and_clamps(self):
         with patch.dict(os.environ, {
             "ASR_SHERPA_MAX_CHUNK_SECONDS": "18",

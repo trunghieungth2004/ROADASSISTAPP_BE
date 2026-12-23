@@ -74,6 +74,33 @@ describe("radioGeoResolver", () => {
     );
   });
 
+  it("uses a 15 second resolver timeout by default", async () => {
+    process.env.RADIO_GEO_RESOLVER_URL = "https://resolver.example.test";
+    process.env.RADIO_GEO_RESOLVER_SECRET = "secret-value";
+    const timeout = jest.spyOn(AbortSignal, "timeout").mockImplementation(
+      () => new AbortController().signal,
+    );
+    jest.mocked(global.fetch).mockResolvedValue(
+      jsonResponse(resolverEnvelope()) as never,
+    );
+    await callGeoResolver("test", {});
+    expect(timeout).toHaveBeenCalledWith(15000);
+  });
+
+  it("honors the resolver timeout override", async () => {
+    process.env.RADIO_GEO_RESOLVER_URL = "https://resolver.example.test";
+    process.env.RADIO_GEO_RESOLVER_SECRET = "secret-value";
+    process.env.RADIO_GEO_RESOLVER_TIMEOUT_MS = "25000";
+    const timeout = jest.spyOn(AbortSignal, "timeout").mockImplementation(
+      () => new AbortController().signal,
+    );
+    jest.mocked(global.fetch).mockResolvedValue(
+      jsonResponse(resolverEnvelope()) as never,
+    );
+    await callGeoResolver("test", {});
+    expect(timeout).toHaveBeenCalledWith(25000);
+  });
+
   it("calls the resolver with shared-secret auth", async () => {
     process.env.RADIO_GEO_RESOLVER_URL = "https://resolver.example.test/";
     process.env.RADIO_GEO_RESOLVER_SECRET = "secret-value";
