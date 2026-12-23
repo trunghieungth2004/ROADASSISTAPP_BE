@@ -81,6 +81,7 @@ infra/radio/
     replay_resolver.py
     eval_accuracy.py
     nightly_eval.py
+    nightly_eval.sh
     build_hotwords.py
     export_bpe_vocab.py
     install_monitoring.sh
@@ -1261,7 +1262,9 @@ metadata, confirmed/watch quotes with explicit outside-region cues despite
 same-name HCMC locations, directional/generic non-location labels, and
 same-label coordinate spread.
 
-`tools/nightly_eval.py` is the read-only nightly evaluation. It snapshots
+`tools/nightly_eval.py` is the read-only nightly evaluation, invoked through
+`tools/nightly_eval.sh` (inside the radio container when running, otherwise
+host Python). It snapshots
 `incidents.jsonl`, overrides, transcripts, SQLite DBs and the gazetteer into
 a temporary directory under `runtime/audit/`, runs `eval_accuracy.py`
 (`overrides`, `archive`, `fuzzy`), checks queue failures, fallback rate,

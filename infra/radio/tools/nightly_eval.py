@@ -69,8 +69,12 @@ def _sqlite_snapshot(source: Path, target: Path) -> bool:
         source_connection.close()
 
 
-def create_snapshot(root: Path, snapshot: Path) -> dict:
-    runtime = root / "runtime"
+def create_snapshot(
+    root: Path,
+    snapshot: Path,
+    runtime: Path | None = None,
+) -> dict:
+    runtime = runtime or (root / "runtime")
     result = {
         "databases": [],
         "files": [],
@@ -716,9 +720,13 @@ def build_report(
     fuzzy_samples: int = 60,
     archive_limit: int = 0,
     history_path: str | Path | None = None,
+    runtime_dir: str | Path | None = None,
 ) -> dict:
     root_path = Path(root).resolve()
-    runtime = root_path / "runtime"
+    runtime = (
+        Path(runtime_dir).resolve()
+        if runtime_dir else root_path / "runtime"
+    )
     audit_dir = runtime / "audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
     history = Path(history_path) if history_path else (
@@ -735,7 +743,11 @@ def build_report(
         dir=str(audit_dir),
     ))
     try:
-        snapshot_info = create_snapshot(root_path, snapshot_path)
+        snapshot_info = create_snapshot(
+            root_path,
+            snapshot_path,
+            runtime,
+        )
         snapshot_info["transcriptFiles"] = snapshot_info.pop("transcripts", 0)
         snapshot_info["runtimeDir"] = str(snapshot_path)
         report = evaluate_snapshot(
@@ -812,18 +824,26 @@ def main() -> None:
     parser.add_argument("--timezone", default="Asia/Ho_Chi_Minh")
     parser.add_argument("--fuzzy-samples", type=int, default=60)
     parser.add_argument("--archive-limit", type=int, default=0)
-    parser.add_argument("--output", default="runtime/audit/eval-daily.json")
-    parser.add_argument(
-        "--history",
-        default="runtime/audit/eval-history.jsonl",
-    )
+    parser.add_argument("--runtime-dir", default="")
+    parser.add_argument("--output", default="")
+    parser.add_argument("--history", default="")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     root = Path(args.root).resolve()
-    output = Path(args.output)
+    runtime = (
+        Path(args.runtime_dir).resolve()
+        if args.runtime_dir else root / "runtime"
+    )
+    output = (
+        Path(args.output)
+        if args.output else runtime / "audit" / "eval-daily.json"
+    )
     if not output.is_absolute():
         output = root / output
-    history = Path(args.history)
+    history = (
+        Path(args.history)
+        if args.history else runtime / "audit" / "eval-history.jsonl"
+    )
     if not history.is_absolute():
         history = root / history
     report = build_report(
@@ -833,6 +853,7 @@ def main() -> None:
         args.fuzzy_samples,
         args.archive_limit,
         history_path=history,
+        runtime_dir=runtime,
     )
     _atomic_write(
         output,

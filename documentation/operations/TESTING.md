@@ -38,7 +38,7 @@ cd ../watch-tiles/tools/watchtop && ./run --help >/dev/null
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Pytest covers 326 radio tests (42 skipped) for queue UTC/expiry/batching,
+Pytest covers 327 radio tests (42 skipped) for queue UTC/expiry/batching,
 queue-DB coverage accounting including skipped/failed segments and transcript
 fallback, sherpa tiny-tail chunk merging and sub-0.5 s clip guarding, nightly
 evaluation snapshot/read-only/verdict/baseline regression tests, evaluation

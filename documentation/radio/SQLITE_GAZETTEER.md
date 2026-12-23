@@ -295,7 +295,7 @@ replays the existing transcript/ledger archive; optional address and ASR
 adapters score public dataset files when supplied locally. Public datasets are
 not bundled with the runtime.
 
-`tools/nightly_eval.py` runs the same offline overrides, archive and fuzzy
+`tools/nightly_eval.py` (via `tools/nightly_eval.sh`) runs the same offline overrides, archive and fuzzy
 suites against a temporary read-only snapshot, adds coverage/queue/fallback/
 resolver-integrity checks, records `runtime/audit/eval-daily.json` and
 `eval-history.jsonl`, and is scheduled by `radio-eval.timer` at 02:30

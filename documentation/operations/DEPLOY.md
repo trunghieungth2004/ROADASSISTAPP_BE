@@ -275,7 +275,13 @@ resolver-timeout/coverage/ASR deploy backed up `.env` to
 `roadassist-radio:pre-timeout-20261223` (`23f897c61aab`), rebuilt
 `roadassist-radio:local` (`d2b498c32917`), and recreated only `radio`. The
 matching Functions deploy moved `api` to revision `api-00185-meq` with
-`RADIO_GEO_RESOLVER_TIMEOUT_MS=15000`. The interactive deploy menu asks for the
+`RADIO_GEO_RESOLVER_TIMEOUT_MS=15000`. On 2026-12-23 the
+Cloudflare-parity/Gemini-retry-circuit/nightly-evaluation deploy moved `api`
+to revision `api-00186-bor` (`RADIO_FALLBACK_CONFIDENCE=1` plus the retry and
+circuit env values), backed up `.env` to `.env.pre-eval-20261223`, tagged
+`roadassist-radio:pre-eval-20261223` (`d2b498c32917`), rebuilt
+`roadassist-radio:local` (`b43340e4d8dd`), recreated only `radio`, and
+activated `radio-eval.timer` in user scope on the Pi. The interactive deploy menu asks for the
 radio mode when step 6 is selected. `LL` asks for the device (`here` or `pi`).
 For `here`, it builds and starts the local node with the 68M Zipformer. For
 `pi`, it installs Docker, Compose and `acl`, configures Docker log rotation,

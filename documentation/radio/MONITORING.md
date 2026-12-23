@@ -76,6 +76,17 @@ radio-backup.timer          daily 03:10
 radio-two-source.service    continuous, 5-minute samples
 ```
 
+On the production Pi, `radio-eval.timer` is installed in user scope
+(`~/.config/systemd/user/radio-eval.timer`, linger enabled) and visible via
+`systemctl --user list-timers radio-eval.timer`; its wrapper
+`tools/nightly_eval.sh` runs inside the radio container, which bundles
+`mod_spatialite`. The root installer ships the equivalent system-scope unit.
+The first production run completed in about 14 minutes (420 fuzzy samples and
+2,868 archive records), finishing before the 03:10 backup: 8/9 checks passed
+with one `WARN` for 15 recent queue failures in the two-day window; overrides
+were 81/81, fuzzy top-1 89.5%, coverage 97.9/98.3%, fallback 21.7%, resolver
+p95 4,813 ms and DB/gazetteer integrity passed.
+
 Gazetteer sync is installed only when `RADIO_GAZETTEER_SYNC=on` (or when the
 standalone installer is run). Confirm the timer is active, the current version
 advances, and `runtime/gazetteer/state.json` reports `current` rather than
@@ -181,13 +192,15 @@ cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
 python3 tools/healthcheck.py --root "$PWD"
 python3 tools/coverage.py --root "$PWD" --days 2 --gap-minutes 5
 python3 tools/audit_daily.py --root "$PWD" --days 2
-python3 tools/nightly_eval.py --root "$PWD" --days 2
+tools/nightly_eval.sh --days 2
 ```
 
 `nightly_eval.py` is read-only against production records: it snapshots into a
 temporary directory, never calls publish or provider APIs, and writes
 `runtime/audit/eval-daily.json` plus `runtime/audit/eval-history.jsonl` for the
-TUI and `GET /audit/evaluation`.
+TUI and `GET /audit/evaluation`. The `tools/nightly_eval.sh` wrapper runs the
+tool inside the running radio container (which bundles `mod_spatialite`), or
+falls back to host Python; `radio-eval.timer` invokes this wrapper at 02:30.
 
 The audit report also includes `ledger.overrideAlignment` (human decisions
 in `location-overrides.json` checked against the projected records: reject,
@@ -491,7 +504,7 @@ sudo systemctl daemon-reload
 | coverage gap says `host_down` | inspect `journalctl --list-boots`; confirm BIOS restore-on-power-loss or RTC wake if the host must run 24/7 |
 | coverage gap says `capture_gap` | check the source stream, the capture worker and the segment finalizer for that source |
 | audit shows fallback incidents | check `/health` provider counters, Gemini circuit state and backend Gemini/Cloudflare logs |
-| Evaluation tab says `no evaluation yet` or `STALE` | run `python3 tools/nightly_eval.py --root "$PWD" --days 2`, check `journalctl -u radio-eval.service` and `runtime/audit/eval-daily.json` |
+| Evaluation tab says `no evaluation yet` or `STALE` | run `tools/nightly_eval.sh --days 2`, check `journalctl -u radio-eval.service` (or `--user` on the Pi) and `runtime/audit/eval-daily.json` |
 | source alert never arrives | webhook is transition-only; check `latest.json` and configure the webhook before the next failure |
 | audit shows `precisionNone` | inspect `runtime/audit/latest.json` and apply a `--keep --precision` override |
 | no reports after install | `systemctl list-timers 'radio-*'`, then run each service once manually |

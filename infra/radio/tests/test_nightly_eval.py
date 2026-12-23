@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -170,6 +171,61 @@ class NightlyEvalTests(unittest.TestCase):
         rows = nightly_eval.load_history(history)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["verdict"], "pass")
+
+    def test_build_report_accepts_explicit_runtime_dir(self):
+        directory, root = self._root()
+        self.addCleanup(directory.cleanup)
+        alternate = root / "data-runtime"
+        shutil.copytree(root / "runtime", alternate)
+        with patch.object(
+            nightly_eval.eval_accuracy,
+            "evaluate_overrides",
+            return_value={
+                "overrides": 0,
+                "passed": 0,
+                "failed": 0,
+                "passRate": 0.0,
+                "failures": [],
+            },
+        ), patch.object(
+            nightly_eval.eval_accuracy,
+            "evaluate_archive",
+            return_value={
+                "totals": {
+                    "records": 1,
+                    "accepted": 1,
+                    "rejected": 0,
+                    "errors": 0,
+                    "acceptRate": 1.0,
+                },
+                "drift": {},
+            },
+        ), patch.object(
+            nightly_eval.eval_accuracy,
+            "evaluate_fuzzy",
+            return_value={
+                "samples": 1,
+                "top1Recall": 1.0,
+                "top5Recall": 1.0,
+                "latencyMsPerQuery": 1.0,
+            },
+        ), patch.object(
+            nightly_eval,
+            "_snapshot_coverage",
+            return_value=[{
+                "id": "voh3",
+                "coverage": 0.99,
+                "maxGapSeconds": 0,
+                "segments": 100,
+            }],
+        ):
+            report = nightly_eval.build_report(
+                root,
+                days=2,
+                runtime_dir=alternate,
+            )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertIn(".eval-snapshot-", report["details"]["snapshot"]["runtimeDir"])
 
     def test_override_failure_fails_evaluation(self):
         directory, root = self._root()

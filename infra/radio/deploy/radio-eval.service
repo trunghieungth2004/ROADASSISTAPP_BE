@@ -6,4 +6,4 @@ Documentation=file:/home/archlinux/ROADASSISTAPP_BE/documentation/radio/RADIO.md
 Type=oneshot
 User=archlinux
 WorkingDirectory=/home/archlinux/ROADASSISTAPP_BE/infra/radio
-ExecStart=/usr/bin/python3 /home/archlinux/ROADASSISTAPP_BE/infra/radio/tools/nightly_eval.py --root /home/archlinux/ROADASSISTAPP_BE/infra/radio --days 2 --output runtime/audit/eval-daily.json --history runtime/audit/eval-history.jsonl
+ExecStart=/home/archlinux/ROADASSISTAPP_BE/infra/radio/tools/nightly_eval.sh --days 2
