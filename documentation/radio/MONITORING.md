@@ -90,7 +90,13 @@ passed. The `queue.failures` check now gates on **new failures since the
 previous run** (`finished_at` plus failed-total delta): 0 passes, 1–4 warns,
 >=5 fails; the rolling two-day count and its category breakdown remain
 visible as context, and a baseline-less first run is skipped rather than
-warning on legacy failures.
+warning on legacy failures. After deploying that fix (Pi image
+`02e60b56d5a6`), a reduced in-container evaluation against a copy of the
+history baseline returned **9/9 PASS** with `New queue failures 0` (total
+229; recent 2-day 14 split into `asr_shape=4`, `rate_limit=4`,
+`validation_4xx=3`, `provider_5xx=2`, `audio_decode=1`). The production
+`runtime/audit/eval-daily.json` keeps the earlier pre-fix `WARN` until the next
+scheduled 02:30 run writes the full report.
 
 Gazetteer sync is installed only when `RADIO_GAZETTEER_SYNC=on` (or when the
 standalone installer is run). Confirm the timer is active, the current version

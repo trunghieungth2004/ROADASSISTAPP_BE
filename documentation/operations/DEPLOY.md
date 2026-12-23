@@ -281,7 +281,15 @@ to revision `api-00186-bor` (`RADIO_FALLBACK_CONFIDENCE=1` plus the retry and
 circuit env values), backed up `.env` to `.env.pre-eval-20261223`, tagged
 `roadassist-radio:pre-eval-20261223` (`d2b498c32917`), rebuilt
 `roadassist-radio:local` (`b43340e4d8dd`), recreated only `radio`, and
-activated `radio-eval.timer` in user scope on the Pi. The interactive deploy menu asks for the
+activated `radio-eval.timer` in user scope on the Pi. On 2026-12-23 the
+new-queue-failure evaluation fix was deployed by rsyncing source, backing up
+`.env` to `.env.pre-queue-eval-20261223`, tagging
+`roadassist-radio:pre-queue-eval-20261223` (`b43340e4d8dd`), rebuilding
+`roadassist-radio:local` (`02e60b56d5a6`), and recreating only `radio`; backend
+stayed on `api-00186-bor`. A reduced post-deploy evaluation (10 archive
+records, 7 fuzzy samples, written to `/tmp`) returned 9/9 PASS with new queue
+failures 0; the full production report remains the pre-fix `WARN` until the
+next scheduled 02:30 run replaces it. The interactive deploy menu asks for the
 radio mode when step 6 is selected. `LL` asks for the device (`here` or `pi`).
 For `here`, it builds and starts the local node with the 68M Zipformer. For
 `pi`, it installs Docker, Compose and `acl`, configures Docker log rotation,
