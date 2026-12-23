@@ -59,6 +59,8 @@ infra/radio/
     radio-coverage.timer
     radio-audit.service
     radio-audit.timer
+    radio-eval.service
+    radio-eval.timer
     radio-backup.service
     radio-backup.timer
     radio-gazetteer.service
@@ -78,6 +80,7 @@ infra/radio/
     cleanup_legacy_geo.py
     replay_resolver.py
     eval_accuracy.py
+    nightly_eval.py
     build_hotwords.py
     export_bpe_vocab.py
     install_monitoring.sh
@@ -225,14 +228,24 @@ fields, then sends the clue payload to the Python `radio-geo-resolver` Cloud
 Run service backed by the same SpatiaLite database. There is no legacy
 TypeScript or MapTiler incident-resolution fallback: if the resolver rejects
 or is unavailable, extraction fails closed. `MAPTILER_KEY` remains only for
-the separate `/radio/geocode` utility. Cloudflare fallback incidents are
-capped at `RADIO_FALLBACK_CONFIDENCE` (default 0.85) and returned with raw
-`providerConfidence` and `fallback: true`. Gemini returns a `checks` array
+the separate `/radio/geocode` utility. Cloudflare fallback incidents are on
+par with Gemini: `RADIO_FALLBACK_CONFIDENCE` defaults to `1` (the raw provider
+confidence is kept in `providerConfidence`, `fallback: true` stays for
+provenance, and the same quote/scope/resolver/confirmation gates apply).
+Gemini returns a `checks` array
 alongside `incidents`; missing checked locations produce a partial result with
 `Thiếu địa điểm` by default (`RADIO_INCOMPLETE_FALLBACK=off`). Set
 `RADIO_INCOMPLETE_FALLBACK=cloudflare` for automatic Cloudflare fallback on
 incomplete results; provider 429/5xx/timeout errors fall back when
-`RADIO_EXTRACT_FALLBACK=cloudflare`. The total backend provider deadline is
+`RADIO_EXTRACT_FALLBACK=cloudflare`. Gemini 429 responses are retried within
+`RADIO_GEMINI_MAX_ATTEMPTS` (2) using `RADIO_GEMINI_RETRY_BASE_MS` (default
+500, capped at 5000 ms or `Retry-After`), and repeated 429s open a quota
+circuit (`RADIO_GEMINI_CIRCUIT_FAILURES` default 3,
+`RADIO_GEMINI_CIRCUIT_COOLDOWN_MS` 300000, quota-body cooldown
+`RADIO_GEMINI_QUOTA_COOLDOWN_MS` 900000) that bypasses Gemini to Cloudflare
+until a half-open probe succeeds. `GET /health` exposes
+`extractor.geminiCircuit`, `lastGeminiAttempts` and `lastGeminiRetries`.
+The total backend provider deadline is
 `RADIO_EXTRACT_DEADLINE_MS` (default 25000), with
 `RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2),
 `RADIO_CLOUDFLARE_TIMEOUT_MS` (9000) and `RADIO_GEO_RESOLVER_TIMEOUT_MS`
@@ -321,7 +334,7 @@ local and VOH3 is off-air 23:00–05:00 local. Override the Pi default with
 `RADIO_AGENT=on` (default) installs `roadassist-node-agent.service` during
 cutover, so the host appears in Admin → Engines as a pending node. Set
 `RADIO_AGENT=off` to run without admin control. `RADIO_MONITORING=on` installs
-the radio health, coverage and audit timers.
+the radio health, coverage, audit and evaluation timers.
 
 Check health:
 
@@ -560,7 +573,7 @@ The lab can be retired without deleting data:
 ```bash
 cd infra/radio
 docker compose down
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-two-source.service
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-eval.timer radio-two-source.service
 systemctl --user disable --now radio-gazetteer.timer
 sudo systemctl disable --now roadassist-node-agent.service
 docker image prune -a -f
@@ -847,13 +860,22 @@ interval, keeps the last good snapshot with a stale/error badge, uses
 hotspot reports in a worker thread. Provider, hotspot, settings, help and
 incident modals share a scrollable dialog shell; provider detail adds
 p50/p95/last latency, timeout/rate-limit/HTTP/network error counters, error
-types and fallback history; pipeline detail adds contents/POI/derived-
+types, fallback history and Gemini circuit state/retries; pipeline detail adds contents/POI/derived-
 intersection/alias counts, resolver latency percentiles and compact retained
 audio usage; incident detail shows
 `publishable`, match provenance (`matchMethod`/`matchScore`/`matchMargin`/
 `collisionCount`), latency and backfill state; and the incidents audit strip
 reflects override failures, quarantined records, cross-scope outliers and
 missing entity metadata.
+
+The Evaluation tab reads `GET /audit/evaluation` and presents the nightly
+read-only report: verdict/age/check counts in the header, KPI cards with
+baseline deltas and sparklines, a checks table (`area`, `check`, current,
+baseline, delta, threshold, status), Enter detail with history and failing
+examples, and `h` to switch to run history. `E` focuses the tab; the header
+shows the evaluation verdict and the tab badge turns `WARN` when an available
+evaluation is stale, warn or fail. The evaluation job never publishes or
+mutates production records.
 
 Keys:
 
@@ -866,6 +888,8 @@ P                    provider status and today totals
 I                    pipeline, gazetteer and resolver status
 S                    audio retention settings
 H                    hotspot report
+E                    focus nightly evaluation report
+h                    toggle evaluation checks / history
 i                    focus incidents
 e / l                focus event log
 f                    filter incidents by source
@@ -930,7 +954,9 @@ STALE         watch older than 24 hours
 row keeps the watch state and a `watchMentionCount`; repeats become
 `DUPLICATE`. A watch is marked `watchPriority=high` when it contains strong
 wording (`kẹt xe`, `ùn tắc`, `ngập`, `va chạm`, ...) or has at least two
-mentions. Stale watch rows stay in `view=raw` but are hidden from the
+mentions. `radiotop` renders that high-priority `watch` state as `WATCH!` in
+bold red; it remains a `watch` candidate and is not auto-confirmed or
+published. Stale watch rows stay in `view=raw` but are hidden from the
 grouped view.
 
 Candidates are never published automatically. They remain in the local
@@ -1235,8 +1261,21 @@ metadata, confirmed/watch quotes with explicit outside-region cues despite
 same-name HCMC locations, directional/generic non-location labels, and
 same-label coordinate spread.
 
-The `deploy/` directory contains systemd units for a five-minute health probe
-and daily coverage and audit reports:
+`tools/nightly_eval.py` is the read-only nightly evaluation. It snapshots
+`incidents.jsonl`, overrides, transcripts, SQLite DBs and the gazetteer into
+a temporary directory under `runtime/audit/`, runs `eval_accuracy.py`
+(`overrides`, `archive`, `fuzzy`), checks queue failures, fallback rate,
+resolver p95, coverage and DB integrity, compares against
+`runtime/audit/eval-history.jsonl`, and writes
+`runtime/audit/eval-daily.json`. It never calls publish APIs, Gemini/Cloudflare
+or reprocess/backfill tools and only writes evaluation reports/history.
+`radio-eval.timer` runs it daily at `02:30 Asia/Ho_Chi_Minh` during radio
+downtime. `GET /audit/evaluation` returns the latest report plus history and
+`GET /health` exposes the compact `evaluation` summary. `E` in `radiotop`
+focuses the Evaluation tab; `h` toggles checks/history; Enter opens detail.
+
+The `deploy/` directory contains systemd units for a five-minute health probe,
+daily coverage/audit reports, the nightly evaluation and backups:
 
 `setup.sh` installs them automatically after the stack is healthy and the
 node agent is installed. Disable with `RADIO_MONITORING=off`.

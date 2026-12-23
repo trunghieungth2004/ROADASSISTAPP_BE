@@ -726,12 +726,146 @@ const responseErrorBody = async (response: Response): Promise<string> => {
   return "";
 };
 
+type GeminiCircuitStatus = {
+  state: string;
+  failures: number;
+  threshold: number;
+  openUntil: string | null;
+  cooldownMs: number;
+  cooldownSeconds: number;
+  lastStatus: number;
+  lastOpenedAt: string | null;
+};
+
+type GeminiCallResult = {
+  payload: unknown;
+  attempts: number;
+  retries: number;
+};
+
+const geminiCircuit = {
+  failures: 0,
+  openUntil: 0,
+  lastOpenedAt: 0,
+  lastStatus: 0,
+};
+
+const geminiCircuitThreshold = (): number =>
+  Math.max(
+    1,
+    Math.min(20, Math.floor(envNumber("RADIO_GEMINI_CIRCUIT_FAILURES", 3))),
+  );
+
+const geminiCircuitCooldownMs = (): number =>
+  Math.max(1, envNumber("RADIO_GEMINI_CIRCUIT_COOLDOWN_MS", 300000));
+
+const geminiQuotaCooldownMs = (): number =>
+  Math.max(
+    geminiCircuitCooldownMs(),
+    envNumber("RADIO_GEMINI_QUOTA_COOLDOWN_MS", 900000),
+  );
+
+const geminiCircuitStatus = (): GeminiCircuitStatus => {
+  const now = Date.now();
+  const threshold = geminiCircuitThreshold();
+  const open = now < geminiCircuit.openUntil;
+  const state = open ?
+    "open" :
+    (geminiCircuit.failures >= threshold ? "half_open" : "closed");
+  const cooldownMs = Math.max(0, geminiCircuit.openUntil - now);
+  return {
+    state,
+    failures: geminiCircuit.failures,
+    threshold,
+    openUntil: geminiCircuit.openUntil ?
+      new Date(geminiCircuit.openUntil).toISOString() : null,
+    cooldownMs,
+    cooldownSeconds: Math.ceil(cooldownMs / 1000),
+    lastStatus: geminiCircuit.lastStatus,
+    lastOpenedAt: geminiCircuit.lastOpenedAt ?
+      new Date(geminiCircuit.lastOpenedAt).toISOString() : null,
+  };
+};
+
+const resetGeminiCircuit = (): void => {
+  geminiCircuit.failures = 0;
+  geminiCircuit.openUntil = 0;
+  geminiCircuit.lastOpenedAt = 0;
+  geminiCircuit.lastStatus = 0;
+};
+
+const recordGeminiSuccess = (): void => {
+  if (geminiCircuit.failures > 0 || geminiCircuit.openUntil > 0) {
+    console.info(JSON.stringify({
+      event: "radio_gemini_circuit_close",
+    }));
+  }
+  geminiCircuit.failures = 0;
+  geminiCircuit.openUntil = 0;
+  geminiCircuit.lastOpenedAt = 0;
+  geminiCircuit.lastStatus = 200;
+};
+
+const geminiQuotaBody = (body: string): boolean =>
+  /quota|billing|resource_exhausted/i.test(body);
+
+const recordGeminiQuotaFailure = (status: number, body: string): void => {
+  geminiCircuit.lastStatus = status;
+  geminiCircuit.failures += 1;
+  const threshold = geminiCircuitThreshold();
+  if (geminiCircuit.failures >= threshold) {
+    const quota = geminiQuotaBody(body);
+    const cooldownMs = quota ?
+      geminiQuotaCooldownMs() :
+      geminiCircuitCooldownMs();
+    const now = Date.now();
+    geminiCircuit.openUntil = now + cooldownMs;
+    geminiCircuit.lastOpenedAt = now;
+    console.warn(JSON.stringify({
+      event: "radio_gemini_circuit_open",
+      failures: geminiCircuit.failures,
+      threshold,
+      status,
+      quota,
+      cooldownMs,
+    }));
+  }
+};
+
+const retryableGeminiStatus = (status: number): boolean =>
+  status === 429 || status >= 500;
+
+const geminiRetryDelay = (
+  response: Response | null,
+  attempt: number,
+  retryBase: number,
+  deadlineAt: number,
+): number | null => {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 1500) return null;
+  const status = response?.status ?? 0;
+  const multiplier = status === 429 ? 2 ** attempt : attempt + 1;
+  let delay = Math.min(5000, retryBase * multiplier);
+  const retryAfter = (
+    response !== null &&
+    typeof response.headers?.get === "function" ?
+      response.headers.get("retry-after") : null
+  );
+  if (retryAfter !== null && retryAfter !== undefined) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      delay = Math.min(5000, seconds * 1000);
+    }
+  }
+  return remaining - delay > 1500 ? delay : null;
+};
+
 const callGemini = async (
   apiKey: string,
   model: string,
   prompt: string,
   deadlineAt: number,
-): Promise<unknown> => {
+): Promise<GeminiCallResult> => {
   const url =
     `${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`;
   const body = {
@@ -752,6 +886,19 @@ const callGemini = async (
       responseSchema: RESPONSE_SCHEMA,
     },
   };
+  const openCircuit = geminiCircuitStatus();
+  if (openCircuit.state === "open") {
+    console.warn(JSON.stringify({
+      event: "radio_gemini_circuit_skip",
+      state: openCircuit.state,
+      cooldownSeconds: openCircuit.cooldownSeconds,
+    }));
+    throw new AppError("Gemini circuit open", 429, {
+      geminiCircuit: openCircuit,
+      geminiAttempts: 0,
+      geminiRetries: 0,
+    });
+  }
   const timeoutCap = Math.max(
     1000,
     envNumber("RADIO_GEMINI_TIMEOUT_MS", 15000),
@@ -760,8 +907,19 @@ const callGemini = async (
     1,
     Math.min(3, Math.floor(envNumber("RADIO_GEMINI_MAX_ATTEMPTS", 2))),
   );
+  const retryBase = Math.max(
+    1,
+    envNumber("RADIO_GEMINI_RETRY_BASE_MS", 500),
+  );
   const started = Date.now();
   let lastStatus = 0;
+  let lastErrorBody = "";
+  let attempts = 0;
+  const details = () => ({
+    geminiCircuit: geminiCircuitStatus(),
+    geminiAttempts: attempts,
+    geminiRetries: Math.max(0, attempts - 1),
+  });
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (deadlineAt - Date.now() < 1000) {
       console.warn(JSON.stringify({
@@ -770,8 +928,9 @@ const callGemini = async (
         cause: "deadline_exceeded",
         latencyMs: Date.now() - started,
       }));
-      throw new AppError("Gemini deadline exceeded", 502);
+      throw new AppError("Gemini deadline exceeded", 502, details());
     }
+    attempts = attempt + 1;
     const timeout = Math.max(
       1000,
       Math.min(timeoutCap, deadlineAt - Date.now()),
@@ -801,46 +960,50 @@ const callGemini = async (
         latencyMs: Date.now() - started,
       }));
       if (timedOut) {
-        throw new AppError("Gemini request timed out", 502);
+        throw new AppError("Gemini request timed out", 502, details());
       }
-      if (
-        attempt + 1 < maxAttempts &&
-        deadlineAt - Date.now() > 1500
-      ) {
-        await sleep(250);
+      const delay = attempt + 1 < maxAttempts ?
+        geminiRetryDelay(null, attempt, retryBase, deadlineAt) : null;
+      if (delay !== null) {
+        await sleep(delay);
         continue;
       }
-      throw new AppError("Gemini request failed", 502);
+      throw new AppError("Gemini request failed", 502, details());
     }
     lastStatus = response.status;
-    if (response.ok) return response.json();
-    const errorBody = await responseErrorBody(response);
+    if (response.ok) {
+      const payload = await response.json();
+      recordGeminiSuccess();
+      return {
+        payload,
+        attempts,
+        retries: Math.max(0, attempts - 1),
+      };
+    }
+    lastErrorBody = await responseErrorBody(response);
     console.warn(JSON.stringify({
       event: "radio_gemini_error",
       attempt: attempt + 1,
       status: response.status,
-      body: errorBody,
+      body: lastErrorBody,
       latencyMs: Date.now() - started,
     }));
-    if (response.status < 500) break;
-    if (
-      attempt + 1 < maxAttempts &&
-      deadlineAt - Date.now() > 1500
-    ) {
-      await sleep(250 * (attempt + 1));
-      continue;
-    }
-    break;
+    if (!retryableGeminiStatus(response.status)) break;
+    const delay = attempt + 1 < maxAttempts ?
+      geminiRetryDelay(response, attempt, retryBase, deadlineAt) : null;
+    if (delay === null) break;
+    await sleep(delay);
   }
   if (lastStatus === 429) {
-    throw new AppError("Gemini rate limited", 429);
+    recordGeminiQuotaFailure(429, lastErrorBody);
+    throw new AppError("Gemini rate limited", 429, details());
   }
-  throw new AppError(`Gemini request failed: ${lastStatus}`, 502);
+  throw new AppError(`Gemini request failed: ${lastStatus}`, 502, details());
 };
 
 const fallbackConfidence = (): number => {
-  const raw = Number(process.env.RADIO_FALLBACK_CONFIDENCE ?? 0.85);
-  if (!Number.isFinite(raw)) return 0.85;
+  const raw = Number(process.env.RADIO_FALLBACK_CONFIDENCE ?? 1);
+  if (!Number.isFinite(raw)) return 1;
   return Math.max(0, Math.min(1, raw));
 };
 
@@ -883,6 +1046,30 @@ const providerFallbackError = (
   );
 };
 
+const geminiErrorTelemetry = (
+  error: unknown,
+  attempts: number,
+  retries: number,
+): {geminiAttempts: number; geminiRetries: number} => {
+  let nextAttempts = attempts;
+  let nextRetries = retries;
+  if (
+    error instanceof AppError &&
+    typeof error.errors === "object" &&
+    error.errors !== null
+  ) {
+    const payload = error.errors as Record<string, unknown>;
+    const attemptsValue = Number(payload.geminiAttempts);
+    const retriesValue = Number(payload.geminiRetries);
+    if (Number.isFinite(attemptsValue)) nextAttempts = attemptsValue;
+    if (Number.isFinite(retriesValue)) nextRetries = retriesValue;
+  }
+  return {
+    geminiAttempts: nextAttempts,
+    geminiRetries: nextRetries,
+  };
+};
+
 const extractRadio = async ({
   source,
   transcript,
@@ -913,17 +1100,27 @@ const extractRadio = async ({
     throw new ValidationError("Invalid candidate count");
   }
   const limited = given.slice(0, MAX_CANDIDATES);
+  let geminiAttempts = 0;
+  let geminiRetries = 0;
+  const geminiTelemetry = () => ({
+    geminiCircuit: geminiCircuitStatus(),
+    geminiAttempts,
+    geminiRetries,
+  });
 
   const runGemini = async () => {
     if (apiKey === "") {
       throw new AppError("Gemini is not configured", 503);
     }
-    const payload = await callGemini(
+    const call = await callGemini(
       apiKey,
       model,
       promptFor(transcript, limited),
       deadlineAt,
     );
+    geminiAttempts = call.attempts;
+    geminiRetries = call.retries;
+    const payload = call.payload;
     const text = modelText(payload);
     const resolved = await resolveIncidents(
       parseJson(text),
@@ -944,6 +1141,7 @@ const extractRadio = async ({
         fallbackReason: undefined,
         resolverLatencyMs: resolved.telemetry.resolver.totalLatencyMs,
         telemetry: resolved.telemetry,
+        ...geminiTelemetry(),
       },
       incomplete: resolved.incomplete,
     };
@@ -984,6 +1182,7 @@ const extractRadio = async ({
       fallbackReason: undefined,
       resolverLatencyMs: resolved.telemetry.resolver.totalLatencyMs,
       telemetry: resolved.telemetry,
+      ...geminiTelemetry(),
     };
   };
 
@@ -1058,6 +1257,13 @@ const extractRadio = async ({
       return partial();
     }
   } catch (error) {
+    const parsedTelemetry = geminiErrorTelemetry(
+      error,
+      geminiAttempts,
+      geminiRetries,
+    );
+    geminiAttempts = parsedTelemetry.geminiAttempts;
+    geminiRetries = parsedTelemetry.geminiRetries;
     const statusCode = error instanceof AppError ? error.statusCode : undefined;
     console.warn(JSON.stringify({
       event: "radio_extract_error",
@@ -1110,6 +1316,8 @@ export {
   extractRadio,
   resolveIncidents,
   normalise,
+  geminiCircuitStatus,
+  resetGeminiCircuit,
   MAX_CANDIDATES,
   HCMC_BOUNDS,
   TYPES,

@@ -303,8 +303,8 @@ to node-level `node-pi`/`radio-pi` (source-suffixed IDs remain aliases), writes
 the music-gate timeout/watchdog/stale and publish/cluster/health defaults, and
 keeps only `RADIO_MUSIC_HEALTH_URL` for the music gate. Backend radio deploys
 read `RADIO_INCOMPLETE_FALLBACK` (default off),
-`RADIO_FALLBACK_CONFIDENCE=0.85` and the extraction timeout budgets from
-`functions/.env`; the Spatialite resolver uses `RADIO_GEO_RESOLVER_URL`,
+`RADIO_FALLBACK_CONFIDENCE=1` (Cloudflare on par with Gemini) and the
+extraction timeout/retry/circuit budgets from `functions/.env`; the Spatialite resolver uses `RADIO_GEO_RESOLVER_URL`,
 `RADIO_GEO_RESOLVER_AUTH`, `RADIO_GEO_RESOLVER_AUDIENCE`,
 `RADIO_GEO_RESOLVER_SECRET` and `RADIO_GEO_RESOLVER_TIMEOUT_MS` (default and
 deployed value `15000`, covering scale-to-zero resolver cold starts observed
@@ -312,7 +312,13 @@ at 5–10 s). The production Pi sets `RADIO_EXTRACT_TIMEOUT_SECONDS=45` so the
 radio HTTP client outlasts the Gemini and resolver budgets. The resolver
 stays scale-to-zero (`minScale=0`, `maxScale=5`, 30 s service timeout); if
 cold starts exceed 15 s, redeploy with `RADIO_RESOLVER_MIN_INSTANCES=1` or
-raise the client timeout.
+raise the client timeout. Gemini retry/circuit knobs are
+`RADIO_GEMINI_RETRY_BASE_MS` (500), `RADIO_GEMINI_CIRCUIT_FAILURES` (3),
+`RADIO_GEMINI_CIRCUIT_COOLDOWN_MS` (300000) and
+`RADIO_GEMINI_QUOTA_COOLDOWN_MS` (900000); `RADIO_GEMINI_MAX_ATTEMPTS` (2)
+bounds 429/5xx attempts. The monitoring installer also installs the read-only
+`radio-eval.timer` (daily 02:30 Asia/Ho_Chi_Minh) for nightly evaluation; it
+snapshots runtime data and never publishes or reprocesses records.
 
 `LC` builds locally and deploys the GCE VM; `CC` builds with Cloud Build and
 deploys the same VM. Both install the node agent and monitoring timers by

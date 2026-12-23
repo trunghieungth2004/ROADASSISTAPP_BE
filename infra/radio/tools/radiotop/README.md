@@ -37,6 +37,8 @@ P                    provider status and today totals
 I                    ingest, worker, pipeline, gazetteer and resolver status
 S                    audio retention settings
 H                    hotspot report
+E                    focus nightly evaluation report
+h                    toggle evaluation checks / history
 i                    focus confirmed incidents
 e / l                focus event log
 f                    filter incidents by source
@@ -55,6 +57,12 @@ gazetteer and Python resolver are active. A JSON path is flagged
 `LEGACY-CONFIG` and pipeline errors or resolver failures show `ERROR` in red;
 a missing database fails closed at startup. An unreachable health endpoint
 shows an error in the header.
+Press `E` for the Evaluation tab (nightly read-only report): header verdict,
+age and check counts, KPI cards with baseline deltas and sparklines, checks
+table (`area`, `check`, current, baseline, delta, threshold, status), Enter for
+check detail/history and failing examples, and `h` to toggle the run-history
+table. The header shows `eval:` and the tab badge turns `WARN` when an available
+evaluation is stale, warn or fail; the job never publishes or mutates records.
 Press `I` for the pipeline dialog with path, schema/SpatiaLite versions, build
 and admin metadata, entry/road/component/intersection/POI/anchor/alias counts,
 resolver status, latency percentiles, compact retained-audio usage, worker
@@ -72,7 +80,8 @@ API or disk rejections appear as control notifications. Changes apply live
 without restarting the worker. The provider strip shows Gemini/Cloudflare/Rules status, p95 latency,
 error counts and today's incident/fallback totals. Press `P` for full provider
 detail including p50/p95/last latency, timeout/rate-limit/HTTP/network error
-counts, error types, fallback history and today's extraction/resolver latency.
+counts, error types, fallback history, Gemini circuit state/failures/cooldown
+and last attempts/retries, and today's extraction/resolver latency.
 Incident detail includes resolver match provenance (`matchMethod`,
 `matchScore`, `matchMargin`, `collisionCount`), extraction/resolver latency,
 structural IDs/precision and backfill status/method/quarantine reason. The
@@ -84,11 +93,12 @@ The `RADIO SERVICE` card also shows the worker music row (`wmusic`: errors in
 the last hour, consecutive errors, last success age) and retained-audio usage
 with percent used (amber at 80%, red over cap). The dashboard reads `/health`
 (with ETag revalidation), `/events`,
-`/incidents`, `/audit`, `/analytics/hotspots`, `/sources` and the optional fan
-API, and writes through `PATCH /sources/{id}`, `/sources/{id}/restart`,
+`/incidents`, `/audit`, `/audit/evaluation`, `/analytics/hotspots`, `/sources`
+and the optional fan API, and writes through `PATCH /sources/{id}`, `/sources/{id}/restart`,
 `/publish/pause`, `/publish/resume` and `PATCH /settings`; the control client
-also exposes `GET /settings`. `/health` includes `settings` and retained-audio
-`retention` stats. Resource cards are split into **PI RESOURCES** (grouped
+also exposes `GET /settings` and `GET /audit/evaluation`. `/health` includes
+`settings`, retained-audio `retention` stats and a compact `evaluation`
+summary. Resource cards are split into **PI RESOURCES** (grouped
 hardware rows, 12V fan, official Pi fan and throttle), **RADIO SERVICE** (RSS,
 threads, queues, retained-audio usage/cap, music gate and worker music health)
 and **CORAL TPU** (hardware telemetry only). Cards stack vertically on narrow

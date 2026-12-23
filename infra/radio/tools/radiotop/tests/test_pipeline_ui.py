@@ -2,6 +2,7 @@ import unittest
 
 from radiotop.app import (
     PipelineScreen,
+    ProviderScreen,
     gazetteer_status,
     resolver_status,
 )
@@ -176,6 +177,28 @@ class PipelineStatusTests(unittest.TestCase):
         self.assertIn("capture exited with code 1: HTTP 502", body)
         self.assertIn("512.0 MB / 2.0 GB  25%", body)
         self.assertIn("4 files", body)
+
+    def test_provider_screen_shows_gemini_circuit(self):
+        health = {
+            "providers": {},
+            "extractor": {
+                "geminiCircuit": {
+                    "state": "open",
+                    "failures": 3,
+                    "threshold": 3,
+                    "cooldownSeconds": 900,
+                    "lastStatus": 429,
+                    "lastOpenedAt": "2026-12-23T10:00:00+00:00",
+                },
+                "lastGeminiAttempts": 2,
+                "lastGeminiRetries": 1,
+            },
+        }
+        body = ProviderScreen(health, tz_offset=7)._body()
+        self.assertIn("GEMINI RESILIENCE", body)
+        self.assertIn("circuit     open", body)
+        self.assertIn("failures    3/3  cooldown 900s", body)
+        self.assertIn("attempts 2  retries 1", body)
 
     def test_missing_health_fields_do_not_crash(self):
         self.assertEqual(

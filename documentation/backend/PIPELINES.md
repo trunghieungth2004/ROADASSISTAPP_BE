@@ -878,9 +878,17 @@ rules and resolver hints. The backend endpoint:
   `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_MODEL`; the default fallback model is
   `@cf/mistralai/mistral-small-3.1-24b-instruct`. Incomplete checks do not
   auto-fallback unless `RADIO_INCOMPLETE_FALLBACK=cloudflare` is set.
-  Fallback incidents are capped at `RADIO_FALLBACK_CONFIDENCE` (default
-  `0.85`) while `providerConfidence` keeps the raw model value, so they land
-  in candidate/watch review instead of auto-confirming. The provider deadline
+  Fallback incidents use the same confidence scale as Gemini:
+  `RADIO_FALLBACK_CONFIDENCE` defaults to `1`, `providerConfidence` keeps the
+  raw model value, `fallback: true` preserves provenance, and quote, scope,
+  resolver and confirmation checks remain shared. Gemini 429 responses are
+  retried within `RADIO_GEMINI_MAX_ATTEMPTS` (2) using
+  `RADIO_GEMINI_RETRY_BASE_MS` (500 ms, capped at 5 s or `Retry-After`);
+  repeated 429s open a quota circuit
+  (`RADIO_GEMINI_CIRCUIT_FAILURES` default 3,
+  `RADIO_GEMINI_CIRCUIT_COOLDOWN_MS` 300000, quota-body cooldown
+  `RADIO_GEMINI_QUOTA_COOLDOWN_MS` 900000) that skips Gemini to Cloudflare
+  until a half-open probe succeeds. The provider deadline
   is `RADIO_EXTRACT_DEADLINE_MS` (default 25000), below the radio client
   timeout (`RADIO_EXTRACT_TIMEOUT_SECONDS`, 45 s deployed on the Pi), with
   `RADIO_GEMINI_TIMEOUT_MS` (15000), `RADIO_GEMINI_MAX_ATTEMPTS` (2, no
@@ -888,7 +896,9 @@ rules and resolver hints. The backend endpoint:
   `RADIO_GEO_RESOLVER_TIMEOUT_MS` (default 15000, covering scale-to-zero
   resolver cold starts observed at 5–10 s). Structured logs record Gemini
   errors (cause/status/body slice), incomplete labels, fallback reason and
-  latency without keys. `RADIO_EXTRACT_PROVIDER=cloudflare` forces the
+  latency without keys; `geminiCircuit`, `geminiAttempts` and `geminiRetries`
+  are returned in the extraction response and exposed through extractor
+  health. `RADIO_EXTRACT_PROVIDER=cloudflare` forces the
   Cloudflare extraction path; both providers return the same clue schema and
   use the same SpatiaLite resolver. The provider prompt includes
   confidence-calibration guidance; `node scripts/cloudflareBenchmark.js

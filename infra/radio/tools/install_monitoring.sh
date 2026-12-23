@@ -60,8 +60,8 @@ case "$PORT" in
   ''|*[!0-9]*) echo "invalid port: $PORT" >&2; exit 1 ;;
 esac
 
-SERVICES="radio-health.service radio-health.timer radio-coverage.service radio-coverage.timer radio-audit.service radio-audit.timer radio-two-source.service radio-backup.service radio-backup.timer"
-TIMERS="radio-health.timer radio-coverage.timer radio-audit.timer radio-backup.timer"
+SERVICES="radio-health.service radio-health.timer radio-coverage.service radio-coverage.timer radio-audit.service radio-audit.timer radio-eval.service radio-eval.timer radio-two-source.service radio-backup.service radio-backup.timer"
+TIMERS="radio-health.timer radio-coverage.timer radio-audit.timer radio-eval.timer radio-backup.timer"
 
 if [ "$ACTION" = "uninstall" ]; then
   systemctl disable --now $TIMERS radio-two-source.service >/dev/null 2>&1 || true

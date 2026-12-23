@@ -173,6 +173,241 @@ def audit_strip(report: dict) -> tuple[str, bool]:
     return text, bad
 
 
+def evaluation_verdict_style(verdict: str) -> str:
+    return {
+        "pass": "bold green",
+        "warn": "bold yellow",
+        "fail": "bold red",
+    }.get(str(verdict or "").lower(), "dim")
+
+
+def evaluation_header_text(evaluation: dict, health: dict | None = None) -> tuple[str, str]:
+    payload = evaluation if isinstance(evaluation, dict) else {}
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else None
+    if not summary or not summary.get("available"):
+        health_summary = (health or {}).get("evaluation")
+        if isinstance(health_summary, dict):
+            summary = health_summary
+    summary = summary or {}
+    if not summary.get("available"):
+        return "no evaluation yet — nightly at 02:30", "dim"
+    verdict = str(summary.get("verdict") or "unknown").lower()
+    age = summary.get("ageSeconds")
+    age_text = (
+        duration_text(int(age)) + " ago"
+        if isinstance(age, (int, float)) and not isinstance(age, bool)
+        and age >= 0 else "never"
+    )
+    checks = summary.get("checks") if isinstance(summary.get("checks"), dict) else {}
+    stale_text = "  STALE" if summary.get("stale") else ""
+    text = (
+        f"{verdict.upper()}{stale_text}  {age_text}  "
+        f"passed {checks.get('passed', 0)}/{checks.get('checks', 0)}  "
+        f"warn {summary.get('warned', checks.get('warned', 0))}  "
+        f"fail {summary.get('failed', checks.get('failed', 0))}  "
+        f"skip {checks.get('skipped', 0)}"
+    )
+    return text, evaluation_verdict_style(verdict)
+
+
+def _format_metric_value(value, unit: str = "") -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "-"
+    number = float(value)
+    if unit == "ratio":
+        return f"{number * 100:.1f}%"
+    if unit == "ms":
+        return f"{number:.0f}ms"
+    if float(number).is_integer():
+        return str(int(number))
+    return f"{number:.2f}"
+
+
+def evaluation_cards_text(report: dict, history: list[dict]) -> str:
+    metrics = report.get("metrics") or {}
+    checks = {
+        check.get("id"): check
+        for check in report.get("checks") or []
+        if isinstance(check, dict)
+    }
+
+    def item(label: str, check_id: str, metric_key: str, unit: str) -> str:
+        value = metrics.get(metric_key)
+        check = checks.get(check_id) or {}
+        delta = check.get("delta")
+        arrow = "─"
+        delta_text = ""
+        if isinstance(delta, (int, float)) and not isinstance(delta, bool):
+            if delta > 0:
+                arrow = "▲"
+            elif delta < 0:
+                arrow = "▼"
+            delta_text = _format_metric_value(abs(delta), unit)
+        suffix = f" {arrow}{delta_text}" if delta_text else f" {arrow}"
+        return f"{label} {_format_metric_value(value, unit)}{suffix}"
+    cards = [
+        item("override", "overrides.alignment", "overridePassRate", "ratio"),
+        item("archive", "archive.acceptance", "archiveAcceptRate", "ratio"),
+        item("fuzzy", "fuzzy.retrieval", "fuzzyTop1Recall", "ratio"),
+        item("resolver", "resolver.latency", "resolverLatencyP95", "ms"),
+        item("coverage", "coverage.capture", "coverageMin", "ratio"),
+        item("fallback", "provider.fallback", "fallbackRate", "ratio"),
+        item("failures", "queue.failures", "queueRecentFailed", "count"),
+    ]
+    rows = [
+        "  ".join(cards[:4]),
+        "  ".join(cards[4:]),
+    ]
+    trend_specs = (
+        ("override", "overridePassRate"),
+        ("archive", "archiveAcceptRate"),
+        ("fuzzy", "fuzzyTop1Recall"),
+        ("coverage", "coverageMin"),
+    )
+    trend_parts = []
+    for label, key in trend_specs:
+        values = [
+            float(entry["metrics"][key])
+            for entry in history
+            if isinstance(entry, dict)
+            and isinstance(entry.get("metrics"), dict)
+            and isinstance(entry["metrics"].get(key), (int, float))
+            and not isinstance(entry["metrics"].get(key), bool)
+        ]
+        trend_parts.append(f"{label} {sparkline(values, 10)}")
+    rows.append("  ".join(trend_parts))
+    return "\n".join(rows)
+
+
+CHECK_METRIC_KEYS = {
+    "overrides.alignment": ("overridePassRate", "ratio"),
+    "archive.acceptance": ("archiveAcceptRate", "ratio"),
+    "fuzzy.retrieval": ("fuzzyTop1Recall", "ratio"),
+    "coverage.capture": ("coverageMin", "ratio"),
+    "resolver.latency": ("resolverLatencyP95", "ms"),
+    "provider.fallback": ("fallbackRate", "ratio"),
+    "queue.failures": ("queueRecentFailed", "count"),
+    "integrity.databases": ("integrityOk", "count"),
+    "integrity.gazetteer": ("gazetteerPresent", "count"),
+}
+
+
+def evaluation_check_body(check: dict, report: dict, history: list[dict]) -> str:
+    check_id = str(check.get("id") or "")
+    value = check.get("value")
+    unit = str(check.get("unit") or "")
+    baseline = check.get("baseline")
+    delta = check.get("delta")
+    lines = [
+        f"CHECK {check_id}",
+        f"area        {check.get('area') or '-'}",
+        f"label       {check.get('label') or '-'}",
+        f"status      {str(check.get('status') or '-').upper()}",
+        f"current     {_format_metric_value(value, unit)}",
+        f"baseline    {_format_metric_value(baseline, unit)}",
+        (
+            "delta       "
+            f"{_format_metric_value(delta, unit) if delta is not None else '-'}"
+        ),
+        f"threshold   {check.get('threshold') or '-'}",
+        f"detail      {check.get('detail') or '-'}",
+    ]
+    metric_spec = CHECK_METRIC_KEYS.get(check_id)
+    values = []
+    if metric_spec:
+        metric_key, metric_unit = metric_spec
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            metrics = entry.get("metrics")
+            if not isinstance(metrics, dict):
+                continue
+            metric_value = metrics.get(metric_key)
+            if isinstance(metric_value, (int, float)) and not isinstance(
+                metric_value, bool
+            ):
+                values.append(float(metric_value))
+        lines.extend([
+            "",
+            "HISTORY",
+            f"  runs      {len(values)}",
+            f"  trend     {sparkline(values, 30)}",
+        ])
+        for entry in history[-7:]:
+            if not isinstance(entry, dict):
+                continue
+            metric_value = (entry.get("metrics") or {}).get(metric_key)
+            lines.append(
+                f"  {str(entry.get('generatedAt') or '-')[:19]}  "
+                f"{str(entry.get('verdict') or '-').upper():5}  "
+                f"{_format_metric_value(metric_value, metric_unit)}"
+            )
+    details = report.get("details") or {}
+    examples = []
+    if check_id.startswith("overrides."):
+        examples = (details.get("overrides") or {}).get("failures") or []
+    elif check_id.startswith("archive."):
+        archive = details.get("archive") or {}
+        examples = archive.get("rejectedExamples") or archive.get("driftExamples") or []
+    elif check_id.startswith("fuzzy."):
+        examples = (details.get("fuzzy") or {}).get("failures") or []
+    elif check_id.startswith("queue."):
+        examples = (details.get("queue") or {}).get("recentFailedExamples") or []
+    if examples:
+        lines.extend(["", "EXAMPLES"])
+        for example in examples[:5]:
+            lines.append("  " + str(example)[:240])
+    return "\n".join(lines)
+
+
+def evaluation_history_body(entry: dict) -> str:
+    metrics = entry.get("metrics") if isinstance(entry.get("metrics"), dict) else {}
+    summary = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
+    lines = [
+        f"RUN {entry.get('generatedAt') or '-'}",
+        f"verdict     {str(entry.get('verdict') or '-').upper()}",
+        f"duration    {entry.get('durationSeconds', '-')}s",
+        (
+            f"checks      passed {summary.get('passed', 0)}  "
+            f"warn {summary.get('warned', 0)}  "
+            f"fail {summary.get('failed', 0)}  "
+            f"skip {summary.get('skipped', 0)}"
+        ),
+        "",
+        "METRICS",
+    ]
+    for key in sorted(metrics):
+        value = metrics[key]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            suffix = "%" if key.endswith(("Rate", "Recall", "Min")) else ""
+            number = value * 100 if suffix else value
+            text = (
+                f"{number:.1f}{suffix}"
+                if isinstance(value, float) else str(value)
+            )
+        else:
+            text = "-" if value is None else str(value)
+        lines.append(f"  {key:<24} {text}")
+    return "\n".join(lines)
+
+
+class EvaluationScreen(DialogScreen):
+    def __init__(self, title: str, body: str):
+        super().__init__()
+        self.title_text = title
+        self.body = body
+
+    def render_header(self):
+        return Text.assemble(
+            (" EVALUATION ", "bold reverse"),
+            ("  ", ""),
+            (self.title_text, "bold"),
+        )
+
+    def compose_body(self) -> ComposeResult:
+        yield Static(self.body, classes="dialog-content")
+
+
 class HeaderBar(Static):
     def update_health(
         self,
@@ -236,6 +471,18 @@ class HeaderBar(Static):
                 )
             elif int(cadence.get("gapsLastHour", 0)) > 0:
                 alerts.append(f"{label} {cadence.get('gapsLastHour')} gaps/h")
+        evaluation_summary = health.get("evaluation") or {}
+        eval_text = "-"
+        eval_style = "dim"
+        if isinstance(evaluation_summary, dict) and evaluation_summary.get("available"):
+            verdict = str(evaluation_summary.get("verdict") or "unknown").upper()
+            stale = bool(evaluation_summary.get("stale"))
+            eval_text = f"{verdict}{'!' if stale else ''}"
+            eval_style = (
+                "bold red" if verdict == "FAIL" else
+                "bold yellow" if stale or verdict == "WARN" else
+                "bold green"
+            )
         parts = [
             (" RADIOTOP ", "bold reverse"),
             ("  gate:", "dim"),
@@ -246,6 +493,8 @@ class HeaderBar(Static):
             (gazetteer_status(health)[0], gazetteer_status(health)[1]),
             ("  res:", "dim"),
             (resolver_status(health)[0], resolver_status(health)[1]),
+            ("  eval:", "dim"),
+            (eval_text, eval_style),
             ("  worker:", "dim"),
             ("on" if health.get("worker_running") else "off", "bold"),
             ("  queue:", "dim"),
@@ -490,7 +739,29 @@ class ProviderScreen(DialogScreen):
                 f"  last error  {stats.get('lastError') or '-'}",
                 "",
             ])
+        extractor = self.health.get("extractor") or {}
+        circuit = extractor.get("geminiCircuit") or {}
+        circuit_lines = []
+        if isinstance(circuit, dict) and circuit:
+            circuit_lines = [
+                "",
+                "GEMINI RESILIENCE",
+                f"  circuit     {circuit.get('state') or '-'}",
+                (
+                    "  failures    "
+                    f"{circuit.get('failures', 0)}/{circuit.get('threshold', 0)}"
+                    f"  cooldown {circuit.get('cooldownSeconds', 0)}s"
+                ),
+                f"  last status {circuit.get('lastStatus', '-')}",
+                (
+                    "  last call   "
+                    f"attempts {extractor.get('lastGeminiAttempts', 0)}  "
+                    f"retries {extractor.get('lastGeminiRetries', 0)}"
+                ),
+                f"  opened at   {format_timestamp(circuit.get('lastOpenedAt'), self.tz_offset)}",
+            ]
         lines.extend([
+            *circuit_lines,
             "RULES",
             "  status      ready (local fallback)",
             "",
@@ -1263,7 +1534,7 @@ class IncidentScreen(DialogScreen):
 class RadiotopPane(ServicePane):
     tab_id = "radio"
     tab_title = "Radio"
-    hints = "r refresh  p pause  f source  g view  c state  i incidents  e events  ? help"
+    hints = "r refresh  p pause  E evaluation  h history  f source  g view  c state  ? help"
     DEFAULT_CSS = """
     #sources {
         height: auto;
@@ -1311,16 +1582,22 @@ class RadiotopPane(ServicePane):
         min-height: 12;
         border-top: solid $panel;
     }
-    #incidents, #events {
+    #incidents, #events, #evaluation {
         height: 1fr;
     }
-    #incidents-header {
+    #incidents-header, #evaluation-header {
         height: auto;
         padding: 0 1;
         color: $text;
         background: $panel;
     }
-    #incidents-table {
+    #evaluation-cards {
+        height: auto;
+        min-height: 3;
+        padding: 0 1;
+        color: $text;
+    }
+    #incidents-table, #evaluation-table {
         height: 1fr;
     }
     #events-log {
@@ -1341,6 +1618,8 @@ class RadiotopPane(ServicePane):
         Binding("I", "pipeline_details", "Pipeline", show=False),
         Binding("S", "settings", "Settings", show=False),
         Binding("H", "hotspot_details", "Hotspots", show=False),
+        Binding("E", "focus_evaluation", "Evaluation", show=False),
+        Binding("h", "toggle_eval_history", "Eval history", show=False),
         Binding("i", "focus_incidents", "Incidents", show=False),
         Binding("e", "focus_events", "Events", show=False),
         Binding("f", "cycle_source_filter", "Filter"),
@@ -1384,11 +1663,18 @@ class RadiotopPane(ServicePane):
         self.incident_view = "grouped"
         self.state_filter = "all"
         self.audit: dict = {}
+        self.evaluation: dict = {}
+        self.evaluation_history: list[dict] = []
+        self.evaluation_view = "checks"
+        self.visible_evaluation_checks: list[dict] = []
+        self.visible_evaluation_history: list[dict] = []
         self.visible_incidents: list[dict] = []
         self.source_filter: str | None = None
         self._table_key = None
+        self._eval_table_key = None
         self.error: str | None = None
         self._audit_polled_at = 0.0
+        self._evaluation_polled_at = 0.0
         self._last_success_at: float | None = None
         self._refresh_lock = threading.Lock()
 
@@ -1406,6 +1692,10 @@ class RadiotopPane(ServicePane):
                 yield DataTable(id="incidents-table")
             with TabPane("Events", id="events"):
                 yield RichLog(id="events-log", highlight=False, markup=False)
+            with TabPane("Evaluation", id="evaluation"):
+                yield Static(id="evaluation-header")
+                yield Static(id="evaluation-cards")
+                yield DataTable(id="evaluation-table")
 
     def on_mount(self) -> None:
         self.query_one(HeaderBar).update_health(
@@ -1425,6 +1715,9 @@ class RadiotopPane(ServicePane):
         table.add_column("Location", width=44)
         table.add_column("Conf", width=5)
         table.add_column("Info", width=20)
+        eval_table = self.query_one("#evaluation-table", DataTable)
+        eval_table.cursor_type = "row"
+        eval_table.zebra_stripes = True
         self.set_interval(self.refresh_seconds, self.refresh_data)
         self.refresh_data()
 
@@ -1480,7 +1773,10 @@ class RadiotopPane(ServicePane):
                 full = not (revision and revision == self.projection_revision)
                 now = time.monotonic()
                 audit_due = full or now - self._audit_polled_at >= 60.0
-                with ThreadPoolExecutor(max_workers=4) as pool:
+                evaluation_due = (
+                    full or now - self._evaluation_polled_at >= 60.0
+                )
+                with ThreadPoolExecutor(max_workers=5) as pool:
                     incidents_future = pool.submit(
                         self.client.incidents,
                         0 if full else self.incident_seq,
@@ -1493,6 +1789,11 @@ class RadiotopPane(ServicePane):
                     audit_future = (
                         pool.submit(self.client.audit) if audit_due else None
                     )
+                    evaluation_future = (
+                        pool.submit(self.client.evaluation)
+                        if evaluation_due and hasattr(self.client, "evaluation")
+                        else None
+                    )
                     fan_future = pool.submit(fetch_fan_status, self.fan_url)
                     incidents = incidents_future.result()
                     events = events_future.result()
@@ -1503,6 +1804,13 @@ class RadiotopPane(ServicePane):
                             self._audit_polled_at = now
                         except RadioError:
                             audit = None
+                    evaluation = None
+                    if evaluation_future is not None:
+                        try:
+                            evaluation = evaluation_future.result()
+                            self._evaluation_polled_at = now
+                        except RadioError:
+                            evaluation = None
                     fan_status, fan_error = fan_future.result()
             except RadioError as error:
                 self.call_from_thread(self.show_error, str(error))
@@ -1516,6 +1824,7 @@ class RadiotopPane(ServicePane):
                 full,
                 fan_status,
                 fan_error,
+                evaluation,
             )
         finally:
             self._refresh_lock.release()
@@ -1543,6 +1852,7 @@ class RadiotopPane(ServicePane):
         full: bool = False,
         fan_status: dict | None = None,
         fan_error: str | None = None,
+        evaluation: dict | None = None,
     ) -> None:
         self.error = None
         self.health = health
@@ -1554,6 +1864,10 @@ class RadiotopPane(ServicePane):
         )
         if audit is not None:
             self.audit = audit
+        if isinstance(evaluation, dict):
+            self.evaluation = evaluation
+            self.evaluation_history = list(evaluation.get("history") or [])
+            self._eval_table_key = None
         self.query_one(HeaderBar).update_health(
             health,
             tz_offset=self.tz_offset_hours,
@@ -1629,6 +1943,16 @@ class RadiotopPane(ServicePane):
             int(worker_music.get("consecutiveErrors") or 0)
             if isinstance(worker_music, dict) else 0
         )
+        evaluation_summary = health.get("evaluation") or {}
+        evaluation_bad = bool(
+            isinstance(evaluation_summary, dict)
+            and evaluation_summary.get("available")
+            and (
+                evaluation_summary.get("stale")
+                or str(evaluation_summary.get("verdict") or "").lower()
+                in {"warn", "fail"}
+            )
+        )
         if (
             gaz_label in {"ERROR", "LEGACY-CONFIG"}
             or res_label == "ERROR"
@@ -1640,10 +1964,12 @@ class RadiotopPane(ServicePane):
             or res_label != "SPATIALITE"
             or source_warn
             or worker_errors > 0
+            or evaluation_bad
         ):
             badge = "WARN"
         else:
             badge = "OK"
+        self.rebuild_evaluation_table()
         self.report_status(badge)
 
     def _write_event(self, log: RichLog, event: dict) -> None:
@@ -1869,10 +2195,141 @@ class RadiotopPane(ServicePane):
                 key=str(record.get("seq")),
             )
 
+    def rebuild_evaluation_table(self) -> None:
+        report = self.evaluation.get("report") or {}
+        history = self.evaluation_history
+        summary = (
+            self.evaluation.get("summary")
+            if isinstance(self.evaluation.get("summary"), dict)
+            else self.health.get("evaluation")
+        )
+        summary = summary if isinstance(summary, dict) else {}
+        header = self.query_one("#evaluation-header", Static)
+        header_text, header_style = evaluation_header_text(
+            self.evaluation,
+            self.health,
+        )
+        header.update(Content.assemble(
+            (" EVALUATION ", "bold reverse"),
+            ("  ", ""),
+            (header_text, header_style),
+        ))
+        key = (
+            report.get("generatedAt"),
+            len(history),
+            self.evaluation_view,
+            summary.get("verdict"),
+            summary.get("stale"),
+        )
+        if key == self._eval_table_key:
+            return
+        self._eval_table_key = key
+        cards = self.query_one("#evaluation-cards", Static)
+        if report:
+            cards.update(evaluation_cards_text(report, history))
+        else:
+            cards.update("No evaluation report yet — nightly run at 02:30")
+        table = self.query_one("#evaluation-table", DataTable)
+        table.clear(columns=True)
+        if self.evaluation_view == "history":
+            table.add_column("Generated", width=22)
+            table.add_column("Verdict", width=8)
+            table.add_column("Checks", width=8)
+            table.add_column("Pass", width=5)
+            table.add_column("Warn", width=5)
+            table.add_column("Fail", width=5)
+            table.add_column("Skip", width=5)
+            table.add_column("Duration", width=9)
+            entries = list(reversed(history))[-100:]
+            self.visible_evaluation_history = entries
+            self.visible_evaluation_checks = []
+            for index, entry in enumerate(entries):
+                counts = entry.get("summary") or {}
+                verdict = str(entry.get("verdict") or "unknown").lower()
+                table.add_row(
+                    format_timestamp(
+                        entry.get("generatedAt"),
+                        self.tz_offset_hours,
+                    ),
+                    Text(verdict.upper(), style=evaluation_verdict_style(verdict)),
+                    str(counts.get("checks", "-")),
+                    str(counts.get("passed", "-")),
+                    str(counts.get("warned", "-")),
+                    str(counts.get("failed", "-")),
+                    str(counts.get("skipped", "-")),
+                    f"{entry.get('durationSeconds', '-')}s",
+                    key=str(index),
+                )
+            return
+        table.add_column("Area", width=11)
+        table.add_column("Check", width=27)
+        table.add_column("Current", width=10)
+        table.add_column("Baseline", width=10)
+        table.add_column("Delta", width=10)
+        table.add_column("Threshold", width=24)
+        table.add_column("Status", width=8)
+        checks = [
+            check for check in report.get("checks") or []
+            if isinstance(check, dict)
+        ]
+        self.visible_evaluation_checks = checks
+        self.visible_evaluation_history = []
+        for index, check in enumerate(checks):
+            status = str(check.get("status") or "").lower()
+            styles = {
+                "pass": "bold green",
+                "warn": "bold yellow",
+                "fail": "bold red",
+                "skip": "dim",
+            }
+            unit = str(check.get("unit") or "")
+            value = check.get("value")
+            baseline = check.get("baseline")
+            delta = check.get("delta")
+            delta_text = (
+                _format_metric_value(delta, unit)
+                if isinstance(delta, (int, float)) and not isinstance(delta, bool)
+                else "-"
+            )
+            if isinstance(delta, (int, float)) and not isinstance(delta, bool):
+                if delta > 0:
+                    delta_text = "+" + delta_text
+            table.add_row(
+                str(check.get("area") or "-"),
+                str(check.get("label") or check.get("id") or "-"),
+                _format_metric_value(value, unit),
+                _format_metric_value(baseline, unit),
+                delta_text,
+                str(check.get("threshold") or "-")[:24],
+                Text(status.upper(), style=styles.get(status, "")),
+                key=str(index),
+            )
+
     def on_data_table_row_selected(
         self,
         event: DataTable.RowSelected,
     ) -> None:
+        if event.data_table.id == "evaluation-table":
+            index = event.cursor_row
+            if self.evaluation_view == "history":
+                if 0 <= index < len(self.visible_evaluation_history):
+                    entry = self.visible_evaluation_history[index]
+                    self.push_screen(EvaluationScreen(
+                        f"RUN {str(entry.get('generatedAt') or '-')[:19]}",
+                        evaluation_history_body(entry),
+                    ))
+                return
+            if 0 <= index < len(self.visible_evaluation_checks):
+                check = self.visible_evaluation_checks[index]
+                self.push_screen(EvaluationScreen(
+                    f"CHECK {check.get('id') or '-'}",
+                    evaluation_check_body(
+                        check,
+                        self.evaluation.get("report") or {},
+                        self.evaluation_history,
+                    ),
+                ))
+            return
         if event.data_table.id != "incidents-table":
             return
         index = event.cursor_row
@@ -1927,6 +2384,24 @@ class RadiotopPane(ServicePane):
     def action_focus_incidents(self) -> None:
         self.query_one(TabbedContent).active = "incidents"
         self.query_one("#incidents-table", DataTable).focus()
+
+    def action_focus_evaluation(self) -> None:
+        self.query_one(TabbedContent).active = "evaluation"
+        self.rebuild_evaluation_table()
+        self.query_one("#evaluation-table", DataTable).focus()
+
+    def action_toggle_eval_history(self) -> None:
+        self.evaluation_view = (
+            "history" if self.evaluation_view == "checks" else "checks"
+        )
+        self._eval_table_key = None
+        self.query_one(TabbedContent).active = "evaluation"
+        self.rebuild_evaluation_table()
+        self.query_one("#evaluation-table", DataTable).focus()
+        self.notify(
+            f"Evaluation view: {self.evaluation_view}",
+            severity="information",
+        )
 
     def action_cycle_source_filter(self) -> None:
         ids = [str(source.get("id")) for source in self.health.get("sources") or []]
@@ -2010,6 +2485,8 @@ class RadiotopPane(ServicePane):
         )
         self.render_event_log()
         self.rebuild_incident_table()
+        self._eval_table_key = None
+        self.rebuild_evaluation_table()
         self.notify(
             f"Display timezone: {tz_label(self.tz_offset_hours)}",
             severity="information",
@@ -2072,6 +2549,8 @@ class RadiotopPane(ServicePane):
             "I                    pipeline, ingest, worker, gazetteer and resolver status\n"
             "S                    audio retention settings\n"
             "H                    hotspot report\n"
+            "E                    focus nightly evaluation report\n"
+            "h                    toggle evaluation checks / history\n"
             "i                    focus incidents\n"
             "e / l                focus event log\n"
             "f                    filter incidents by source\n"

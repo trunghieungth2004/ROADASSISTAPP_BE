@@ -295,6 +295,13 @@ replays the existing transcript/ledger archive; optional address and ASR
 adapters score public dataset files when supplied locally. Public datasets are
 not bundled with the runtime.
 
+`tools/nightly_eval.py` runs the same offline overrides, archive and fuzzy
+suites against a temporary read-only snapshot, adds coverage/queue/fallback/
+resolver-integrity checks, records `runtime/audit/eval-daily.json` and
+`eval-history.jsonl`, and is scheduled by `radio-eval.timer` at 02:30
+Asia/Ho_Chi_Minh. It never publishes or mutates production records; reports
+are exposed through `GET /audit/evaluation` and the radiotop Evaluation tab.
+
 Reference baseline with the v2 artifact: override alignment improved from
 18/81 before authoritative override handling to 81/81 after backfill; the
 420-query synthetic corruption suite reached 91.9% top-1 / 96.2% top-5

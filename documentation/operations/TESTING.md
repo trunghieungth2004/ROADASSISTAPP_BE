@@ -1,6 +1,6 @@
 # Testing
 
-Backend tested with **Jest** across two tiers — 104 unit suites (1260 tests) and 25 integration suites (216 tests), all green:
+Backend tested with **Jest** across two tiers — 105 unit suites (1265 tests) and 25 integration suites (216 tests), all green:
 
 - **Unit tests** — mocked Firestore, run offline, no credentials needed.
 - **Integration tests** — real Firestore + Auth emulators, exercise the full request lifecycle.
@@ -38,18 +38,23 @@ cd ../watch-tiles/tools/watchtop && ./run --help >/dev/null
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Pytest covers 320 radio tests (42 skipped) for queue UTC/expiry/batching,
+Pytest covers 326 radio tests (42 skipped) for queue UTC/expiry/batching,
 queue-DB coverage accounting including skipped/failed segments and transcript
-fallback, sherpa tiny-tail chunk merging and sub-0.5 s clip guarding, worker
-publish filtering and music skip fail-open, music-gate `/score`
+fallback, sherpa tiny-tail chunk merging and sub-0.5 s clip guarding, nightly
+evaluation snapshot/read-only/verdict/baseline regression tests, evaluation
+API/staleness/health-summary tests, worker publish filtering and music skip
+fail-open, music-gate `/score`
 cache/watchdog/freshness, gate regression fixtures, cluster diameter cap,
 incremental projection equivalence and cursor queries, capture fallback/url
 refresh, backup/restore sanitization, health monitor thresholds,
 merged-HCMC candidate span clamping, and non-resolver error attribution; the
-Jest radio resolver suite adds 15 s timeout default/override coverage. The
-radiotop suite adds 41 client/UI tests including focus, Enter
+Jest radio resolver/resilience suites add 15 s timeout default/override
+coverage, Cloudflare confidence parity, Gemini 429 retry, quota circuit
+open/skip and circuit telemetry tests. The
+radiotop suite adds 47 client/UI tests including focus, Enter
 detail/dialogs, empty states, worker-music window errors, equal-height
-capture-exit rows and retention thresholds.
+capture-exit rows, retention thresholds, Evaluation tab KPI/checks/detail/
+history/badge, provider Gemini circuit display and evaluation client auth.
 The standalone fan suite adds 27 tests for curve
 steps, fixed/override modes, API validation, sysfs PWM, tach
 startup/recovery, fail-safe status, official Pi fan telemetry and fantop

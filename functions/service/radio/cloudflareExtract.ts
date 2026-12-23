@@ -72,8 +72,8 @@ evidenceQuote phải là đoạn nguyên văn trong bản tin, không diễn gi�
 evidenceQuote phải chứa tên đường hoặc mốc địa điểm cụ thể; không chọn ứng viên
 chỉ xuất hiện ở lời chào, quảng cáo hoặc cuối bản tin.
 confidence là số thực 0..1, ví dụ 0.95, không dùng 95.
-Chỉ dùng confidence từ 0.90 trở lên khi địa điểm và tình trạng đều rất rõ ràng;
-dùng 0.75 đến 0.89 khi thông tin còn mơ hồ, thiếu mốc hoặc chỉ suy đoán nhẹ.
+Chỉ dùng confidence từ 0.90 đến 0.99 khi rõ ràng; 0.85 khi đông chậm nhẹ nhưng địa điểm cụ thể;
+từ 0.70 đến 0.84 khi còn mơ hồ; dưới 0.70 thì không nên trả về.
 Không thổi phồng confidence; nêu lý do ngắn trong reason.
 Nếu không phải sự cố, isTrafficIncident=false và incidents=[].
 Nếu bản tin chỉ mô tả một địa điểm, incidents có đúng một object.`;

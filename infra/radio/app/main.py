@@ -61,6 +61,14 @@ _AUDIT_CACHE: dict[str, object] = {
     "size": None,
     "payload": None,
 }
+_EVAL_LOCK = threading.Lock()
+_EVAL_CACHE: dict[str, object] = {
+    "mtime": None,
+    "size": None,
+    "historyMtime": None,
+    "historySize": None,
+    "payload": None,
+}
 
 
 def _env_float(name: str, default: float) -> float:
@@ -531,6 +539,7 @@ def _health_payload() -> dict:
         "storage": app.state.worker.storage_stats(),
         "settings": app.state.worker.settings_snapshot(),
         "retention": app.state.worker.retention_stats(),
+        "evaluation": _evaluation_payload(settings.data_dir).get("summary"),
     }
 
 
@@ -563,6 +572,106 @@ def _get_health_payload() -> tuple[dict, bytes, str, bool]:
             "etag": etag,
         })
         return payload, body, etag, True
+
+
+def _evaluation_summary(report: dict) -> dict:
+    generated = report.get("generatedAt") if isinstance(report, dict) else None
+    age_seconds = None
+    if isinstance(generated, str):
+        try:
+            parsed = datetime.fromisoformat(generated.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            age_seconds = max(
+                0,
+                int((datetime.now(timezone.utc) - parsed).total_seconds()),
+            )
+        except ValueError:
+            age_seconds = None
+    summary_counts = (
+        report.get("summary") if isinstance(report, dict) else {}
+    )
+    if not isinstance(summary_counts, dict):
+        summary_counts = {}
+    return {
+        "available": bool(report),
+        "verdict": report.get("verdict") if isinstance(report, dict) else None,
+        "generatedAt": generated,
+        "ageSeconds": age_seconds,
+        "stale": age_seconds is None or age_seconds > 26 * 3600,
+        "checks": dict(summary_counts),
+        "failed": int(summary_counts.get("failed") or 0),
+        "warned": int(summary_counts.get("warned") or 0),
+    }
+
+
+def _evaluation_payload(data_dir: str) -> dict:
+    audit_dir = os.path.join(data_dir, "audit")
+    latest_path = os.path.join(audit_dir, "eval-daily.json")
+    history_path = os.path.join(audit_dir, "eval-history.jsonl")
+    try:
+        latest_stat = os.stat(latest_path)
+    except OSError:
+        return {
+            "available": False,
+            "report": {},
+            "history": [],
+            "summary": _evaluation_summary({}),
+        }
+    try:
+        history_stat = os.stat(history_path)
+        history_mtime = history_stat.st_mtime
+        history_size = history_stat.st_size
+    except OSError:
+        history_mtime = None
+        history_size = None
+    with _EVAL_LOCK:
+        cached = _EVAL_CACHE.get("payload")
+        if (
+            isinstance(cached, dict)
+            and _EVAL_CACHE.get("mtime") == latest_stat.st_mtime
+            and _EVAL_CACHE.get("size") == latest_stat.st_size
+            and _EVAL_CACHE.get("historyMtime") == history_mtime
+            and _EVAL_CACHE.get("historySize") == history_size
+        ):
+            return {
+                **cached,
+                "summary": _evaluation_summary(cached.get("report") or {}),
+            }
+    try:
+        with open(latest_path, encoding="utf-8") as handle:
+            report = json.load(handle)
+    except (OSError, ValueError, json.JSONDecodeError):
+        report = {}
+    if not isinstance(report, dict):
+        report = {}
+    history = []
+    try:
+        with open(history_path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    history.append(row)
+    except OSError:
+        history = []
+    payload = {
+        "available": bool(report),
+        "report": report,
+        "history": history[-60:],
+        "summary": _evaluation_summary(report),
+    }
+    with _EVAL_LOCK:
+        _EVAL_CACHE.update({
+            "mtime": latest_stat.st_mtime,
+            "size": latest_stat.st_size,
+            "historyMtime": history_mtime,
+            "historySize": history_size,
+            "payload": payload,
+        })
+    return payload
 
 
 def _invalidate_health_cache() -> None:
@@ -622,6 +731,7 @@ def _summary_from_health(payload: dict) -> dict:
         "storage": payload.get("storage"),
         "settings": payload.get("settings"),
         "retention": payload.get("retention"),
+        "evaluation": payload.get("evaluation"),
     }
 
 
@@ -797,6 +907,14 @@ def audit_report(
             "payload": payload,
         })
     return payload
+
+
+@app.get("/audit/evaluation")
+def evaluation_report(
+    x_radio_control: str | None = Header(default=None),
+):
+    _check_control(x_radio_control)
+    return _evaluation_payload(app.state.settings.data_dir)
 
 
 @app.post("/publish/pause")

@@ -68,6 +68,11 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.calls[0].url.path, "/settings")
         self.assertEqual(self.calls[0].headers["X-Radio-Control"], "secret")
 
+    def test_evaluation_uses_control_secret(self):
+        self.client.evaluation()
+        self.assertEqual(self.calls[0].url.path, "/audit/evaluation")
+        self.assertEqual(self.calls[0].headers["X-Radio-Control"], "secret")
+
     def test_load_secret_from_env_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"

@@ -135,7 +135,9 @@ class CoverageTests(unittest.TestCase):
                     "name": "VOH3",
                     "windows": "00:00-23:59",
                 }]}, handle)
-            stamp = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            stamp = (
+                datetime.now(timezone.utc) - timedelta(minutes=2)
+            ).replace(second=0, microsecond=0)
             with open(os.path.join(transcripts, "segments.jsonl"), "w", encoding="utf-8") as handle:
                 handle.write(json.dumps({
                     "segment": "segment-a",

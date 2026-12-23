@@ -142,6 +142,9 @@ class RadioClient:
     def audit(self) -> dict:
         return self._request("GET", "/audit")
 
+    def evaluation(self) -> dict:
+        return self._request("GET", "/audit/evaluation")
+
     def hotspots(self, days: int = 7) -> dict:
         return self._request(
             "GET",

@@ -10,6 +10,7 @@ difference between a stream failure and the host being powered off.
 | `radio-health.timer` | every 5 minutes after boot | `runtime/health/health.jsonl`, `runtime/health/latest.json`, `runtime/health/boots.jsonl` |
 | `radio-coverage.timer` | daily at 06:10 | `runtime/audit/coverage-daily.json` |
 | `radio-audit.timer` | daily at 06:15 | `runtime/audit/latest.json`, served by `GET /audit` |
+| `radio-eval.timer` | daily at 02:30 | `runtime/audit/eval-daily.json`, `eval-history.jsonl`, served by `GET /audit/evaluation` |
 | `radio-gazetteer.timer` | Sunday at 01:30 and 04:00 Asia/Ho_Chi_Minh | `runtime/gazetteer/state.json`, `runtime/gazetteer/current` |
 | `radio-backup.timer` | daily at 03:10 | rotated backups in `runtime/backups/` |
 | `radio-two-source.service` | continuous, every 5 minutes | `runtime/two-source-monitor.jsonl` |
@@ -24,7 +25,11 @@ pollers). The coverage report reads `config/sources.json` and segment jobs
 from `runtime/queue.db` (`DONE`, `SKIPPED` and `FAILED`, deduplicated by
 segment start), so music-only skipped segments count as captured audio; it
 falls back to transcript JSONL files only when `queue.db` is unavailable. The
-audit report reads the projection database and the coverage report.
+audit report reads the projection database and the coverage report. The
+nightly evaluation reads a temporary hard-linked/SQLite-backup snapshot of the
+same runtime data, runs the offline `eval_accuracy` overrides/archive/fuzzy
+suites plus queue/fallback/resolver/coverage/integrity checks, and writes only
+reports under `runtime/audit/`; it never publishes or reprocesses records.
 
 Compose services behind profiles must be started explicitly:
 
@@ -59,12 +64,13 @@ sudo tools/install_gazetteer_sync.sh --root "$PWD" --user "$USER" \
 systemctl list-timers 'radio-*'
 ```
 
-A healthy install lists five timers and the monitor service:
+A healthy install lists six timers and the monitor service:
 
 ```text
 radio-health.timer          every 5 minutes
 radio-coverage.timer        daily 06:10
 radio-audit.timer           daily 06:15
+radio-eval.timer           daily 02:30
 radio-gazetteer.timer       Sunday 01:30 and 04:00 Asia/Ho_Chi_Minh
 radio-backup.timer          daily 03:10
 radio-two-source.service    continuous, 5-minute samples
@@ -77,11 +83,15 @@ advances, and `runtime/gazetteer/state.json` reports `current` rather than
 SHA-256, counts, and SpatiaLite/schema versions. `GET /health` reports the
 resolver pipeline (`pipeline: "spatialite"`, format, path, schema, counts) and
 the last resolver engine/status. `radiotop` shows `geo:SPATIALITE` and
-`res:SPATIALITE`; `P` shows provider latency/error/fallback detail, `I` shows
+`res:SPATIALITE`; `P` shows provider latency/error/fallback detail plus Gemini
+circuit state/retries, `I` shows
 full pipeline/gazetteer details including schema/POI/intersection counts,
 resolver latency, compact retained-audio usage, worker music window errors and
 per-source ingest exits/stalls/reasons, and `S` edits the bounded audio
-retention cap live. The `RADIO SERVICE` card shows retained usage/cap/percent
+retention cap live. `E` focuses the Evaluation tab (`PASS/WARN/FAIL`, age,
+KPI cards with deltas/sparklines, checks table, Enter detail, `h` history);
+the header shows `eval:` and the tab badge turns `WARN` for an available
+stale/warn/fail evaluation. The `RADIO SERVICE` card shows retained usage/cap/percent
 and worker music errors in the last hour/consecutive failures. Source cards
 always render the exit row (`exits N/h  age  reason`, or
 `exits 0/h  -  no capture exits`), and the header surfaces recent capture exit
@@ -110,9 +120,9 @@ cloud, local and Pi. See [SQLITE_GAZETTEER.md](SQLITE_GAZETTEER.md) for the
 two-system architecture, known limitations and full rollout/teardown plan.
 
 The health service should exit with status 0 and print a JSON row containing
-`"ok": true` and both sources. The coverage and audit services are oneshot
-daily jobs; run their commands manually if you do not want to wait for the
-timer.
+`"ok": true` and both sources. The coverage, audit and evaluation services are
+oneshot daily jobs; run their commands manually if you do not want to wait for
+the timer.
 
 The optional custom 12V fan controller (`infra/fan`, `~/roadassist-fan` on
 the Pi) writes its own `runtime/fan/status.json` and has its own Compose
@@ -171,7 +181,13 @@ cd /home/archlinux/ROADASSISTAPP_BE/infra/radio
 python3 tools/healthcheck.py --root "$PWD"
 python3 tools/coverage.py --root "$PWD" --days 2 --gap-minutes 5
 python3 tools/audit_daily.py --root "$PWD" --days 2
+python3 tools/nightly_eval.py --root "$PWD" --days 2
 ```
+
+`nightly_eval.py` is read-only against production records: it snapshots into a
+temporary directory, never calls publish or provider APIs, and writes
+`runtime/audit/eval-daily.json` plus `runtime/audit/eval-history.jsonl` for the
+TUI and `GET /audit/evaluation`.
 
 The audit report also includes `ledger.overrideAlignment` (human decisions
 in `location-overrides.json` checked against the projected records: reject,
@@ -210,11 +226,17 @@ model:
 - `GET /health` exposes provider `timeouts`, `rateLimited`, `httpErrors`,
   `networkErrors`, `errorsByType`, `lastLatencyMs`, `latencyMsP50` and
   `latencyMsP95`, resolver latency percentiles and today's extraction/resolver
-  latency percentiles;
-- `GET /health` and `/health/summary` include `settings.audioRetentionGb` and
+  latency percentiles; `extractor.geminiCircuit` carries circuit state,
+  failures/threshold, cooldown and last status, with `lastGeminiAttempts` and
+  `lastGeminiRetries`;
+- `GET /health` and `/health/summary` include `settings.audioRetentionGb`,
   `retention` archive stats (`bytes`, `count`, `oldestAgeSeconds`,
-  `newestAgeSeconds`, `limitBytes`, `enabled`, `path`); `PATCH /settings`
+  `newestAgeSeconds`, `limitBytes`, `enabled`, `path`) and the compact
+  `evaluation` summary (`verdict`, `generatedAt`, `ageSeconds`, `stale`,
+  check counts); `PATCH /settings`
   emits a `control`/`settings` event.
+- `GET /audit/evaluation` returns the latest nightly evaluation report and
+  history; `GET /audit` continues to serve the daily audit.
 
 The daily audit's `geo` section flags records marked out of scope inside the
 merged-HCMC polygon, confirmed points outside the polygon, confirmed MapTiler
@@ -292,10 +314,11 @@ means 00:00 UTC.
 ## Check status and logs
 
 ```bash
-systemctl status radio-health.timer radio-coverage.timer radio-audit.timer
+systemctl status radio-health.timer radio-coverage.timer radio-audit.timer radio-eval.timer
 journalctl -u radio-health.service -n 50 --no-pager
 journalctl -u radio-coverage.service -n 50 --no-pager
 journalctl -u radio-audit.service -n 50 --no-pager
+journalctl -u radio-eval.service -n 50 --no-pager
 ```
 
 Inspect the latest health row:
@@ -431,7 +454,7 @@ sudo tools/install_monitoring.sh --root /new/path/infra/radio --user "$USER"
 Disable the timers without deleting the report files:
 
 ```bash
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer radio-backup.timer
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-eval.timer radio-gazetteer.timer radio-backup.timer
 ```
 
 Remove the units:
@@ -444,13 +467,15 @@ sudo tools/install_gazetteer_sync.sh --uninstall
 Remove the installed units:
 
 ```bash
-sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-gazetteer.timer radio-backup.timer
+sudo systemctl disable --now radio-health.timer radio-coverage.timer radio-audit.timer radio-eval.timer radio-gazetteer.timer radio-backup.timer
 sudo rm /etc/systemd/system/radio-health.service
 sudo rm /etc/systemd/system/radio-health.timer
 sudo rm /etc/systemd/system/radio-coverage.service
 sudo rm /etc/systemd/system/radio-coverage.timer
 sudo rm /etc/systemd/system/radio-audit.service
 sudo rm /etc/systemd/system/radio-audit.timer
+sudo rm /etc/systemd/system/radio-eval.service
+sudo rm /etc/systemd/system/radio-eval.timer
 sudo rm /etc/systemd/system/radio-gazetteer.service
 sudo rm /etc/systemd/system/radio-gazetteer.timer
 sudo systemctl daemon-reload
@@ -465,7 +490,8 @@ sudo systemctl daemon-reload
 | one source is down | `curl /sources`, `journalctl -u radio-health`, container capture log at `runtime/capture.log` |
 | coverage gap says `host_down` | inspect `journalctl --list-boots`; confirm BIOS restore-on-power-loss or RTC wake if the host must run 24/7 |
 | coverage gap says `capture_gap` | check the source stream, the capture worker and the segment finalizer for that source |
-| audit shows fallback incidents | check `/health` provider counters and backend Gemini/Cloudflare logs |
+| audit shows fallback incidents | check `/health` provider counters, Gemini circuit state and backend Gemini/Cloudflare logs |
+| Evaluation tab says `no evaluation yet` or `STALE` | run `python3 tools/nightly_eval.py --root "$PWD" --days 2`, check `journalctl -u radio-eval.service` and `runtime/audit/eval-daily.json` |
 | source alert never arrives | webhook is transition-only; check `latest.json` and configure the webhook before the next failure |
 | audit shows `precisionNone` | inspect `runtime/audit/latest.json` and apply a `--keep --precision` override |
 | no reports after install | `systemctl list-timers 'radio-*'`, then run each service once manually |

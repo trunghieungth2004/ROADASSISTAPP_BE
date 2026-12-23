@@ -158,6 +158,7 @@ security and remaining GCP actions are in [control plane](../routing/CONTROL_PLA
 | `FCM_ENABLED`, `CLOUD_TASKS_ENABLED`, `PUSH_DELIVER_URL`, `TASK_INVOKER_EMAIL`, `TASK_QUEUE_LOCATION` | `api` push paths | `functions/.env` (manual) + `push:setup` |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | `/radio/extract` | `functions/config/gemini.json` → `setup-secrets` |
 | `RADIO_GEO_RESOLVER_URL`, `RADIO_GEO_RESOLVER_AUTH`, `RADIO_GEO_RESOLVER_AUDIENCE`, `RADIO_GEO_RESOLVER_SECRET`, `RADIO_GEO_RESOLVER_TIMEOUT_MS` | `/radio/extract` | `functions/.env` (manual; required Spatialite resolver) |
+| `RADIO_FALLBACK_CONFIDENCE`, `RADIO_GEMINI_MAX_ATTEMPTS`, `RADIO_GEMINI_RETRY_BASE_MS`, `RADIO_GEMINI_CIRCUIT_FAILURES`, `RADIO_GEMINI_CIRCUIT_COOLDOWN_MS`, `RADIO_GEMINI_QUOTA_COOLDOWN_MS`, `RADIO_CLOUDFLARE_TIMEOUT_MS` | `/radio/extract` | `functions/.env` (manual; fallback parity, 429 retry and quota circuit) |
 | `MAPTILER_KEY`, `MAPTILER_GEOCODE_*` | `/radio/geocode` only | `functions/config/maptiler.json` → `setup-secrets` (same key as FE/MOBILE) |
 | `RADIO_INGEST_SECRET` | `/radio/publish`, `/radio/extract`, `/radio/geocode` | `functions/config/radioIngestSecret.json` → `setup-secrets` |
 | `ENGINE_REGISTRY_SECRET` | `/engines/register` | `functions/config/engineRegistrySecret.json` → `setup-secrets` |

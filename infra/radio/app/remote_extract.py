@@ -146,6 +146,9 @@ class RemoteExtractor:
             "latencyMsP95": None,
         }
         self._resolver_latency: deque[float] = deque(maxlen=200)
+        self._gemini_circuit: dict[str, Any] = {}
+        self._last_gemini_attempts = 0
+        self._last_gemini_retries = 0
 
     @staticmethod
     def _new_provider_stats() -> dict[str, Any]:
@@ -250,6 +253,9 @@ class RemoteExtractor:
                 "lastAt": self._fallback_stats.get("lastAt"),
             },
             "resolver": dict(self._resolver_stats),
+            "geminiCircuit": dict(self._gemini_circuit),
+            "lastGeminiAttempts": self._last_gemini_attempts,
+            "lastGeminiRetries": self._last_gemini_retries,
             "gate": self.gate.health(),
             "dedupe": self.deduper.health(),
             "transcripts": self.store.stats(self.source_id),
@@ -686,6 +692,15 @@ class RemoteExtractor:
             "incidents": incidents,
             "decision": decision,
         }
+        circuit = data.get("geminiCircuit")
+        if isinstance(circuit, dict):
+            self._gemini_circuit = dict(circuit)
+        attempts = data.get("geminiAttempts")
+        if isinstance(attempts, (int, float)):
+            self._last_gemini_attempts = int(attempts)
+        retries = data.get("geminiRetries")
+        if isinstance(retries, (int, float)):
+            self._last_gemini_retries = int(retries)
         engine = str(data.get("provider") or "gemini")
         resolver_engine = str(data.get("resolverEngine") or "spatialite")
         self._resolver_stats["engine"] = resolver_engine

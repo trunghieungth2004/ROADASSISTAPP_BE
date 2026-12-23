@@ -464,6 +464,39 @@ class RemoteExtractorTests(unittest.TestCase):
         )
 
     @patch("app.remote_extract.httpx.post")
+    def test_gemini_circuit_and_retry_telemetry_are_exposed(self, post):
+        post.return_value = FakeResponse(
+            {
+                "data": {
+                    "source": {},
+                    "transcript": "Va chạm ở Trường Chinh",
+                    "incidents": [],
+                    "decision": {
+                        "isTrafficIncident": False,
+                        "reason": "fallback",
+                    },
+                    "provider": "cloudflare",
+                    "fallbackReason": "provider_error",
+                    "geminiCircuit": {
+                        "state": "open",
+                        "failures": 3,
+                        "threshold": 3,
+                        "cooldownSeconds": 900,
+                    },
+                    "geminiAttempts": 2,
+                    "geminiRetries": 1,
+                }
+            }
+        )
+        extractor = RemoteExtractor(self.settings, EmptyGazetteer())
+        extractor.extract("Va chạm ở Trường Chinh")
+        health = extractor.health()
+        self.assertEqual(health["geminiCircuit"]["state"], "open")
+        self.assertEqual(health["geminiCircuit"]["cooldownSeconds"], 900)
+        self.assertEqual(health["lastGeminiAttempts"], 2)
+        self.assertEqual(health["lastGeminiRetries"], 1)
+
+    @patch("app.remote_extract.httpx.post")
     def test_resolver_health_tracks_success_and_error(self, post):
         post.return_value = FakeResponse(
             {
