@@ -1267,11 +1267,17 @@ same-label coordinate spread.
 host Python). It snapshots
 `incidents.jsonl`, overrides, transcripts, SQLite DBs and the gazetteer into
 a temporary directory under `runtime/audit/`, runs `eval_accuracy.py`
-(`overrides`, `archive`, `fuzzy`), checks queue failures, fallback rate,
+(`overrides`, `archive`, `fuzzy`), checks new queue failures, fallback rate,
 resolver p95, coverage and DB integrity, compares against
 `runtime/audit/eval-history.jsonl`, and writes
 `runtime/audit/eval-daily.json`. It never calls publish APIs, Gemini/Cloudflare
 or reprocess/backfill tools and only writes evaluation reports/history.
+The `queue.failures` check gates on failures since the previous evaluation:
+queue rows that transition to `FAILED` store `finished_at`, while the rolling
+two-day failed count is context only. `0` new failures passes, `1–4` warns and
+`>=5` fails; a first run with no baseline skips the verdict and records a
+baseline. Context details break failures into `asr_shape`, `audio_decode`,
+`rate_limit`, `validation_4xx`, `provider_timeout`, `provider_5xx` and `other`.
 `radio-eval.timer` runs it daily at `02:30 Asia/Ho_Chi_Minh` during radio
 downtime. `GET /audit/evaluation` returns the latest report plus history and
 `GET /health` exposes the compact `evaluation` summary. `E` in `radiotop`

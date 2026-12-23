@@ -252,7 +252,7 @@ def evaluation_cards_text(report: dict, history: list[dict]) -> str:
         item("resolver", "resolver.latency", "resolverLatencyP95", "ms"),
         item("coverage", "coverage.capture", "coverageMin", "ratio"),
         item("fallback", "provider.fallback", "fallbackRate", "ratio"),
-        item("failures", "queue.failures", "queueRecentFailed", "count"),
+        item("failures", "queue.failures", "queueNewFailed", "count"),
     ]
     rows = [
         "  ".join(cards[:4]),
@@ -286,7 +286,7 @@ CHECK_METRIC_KEYS = {
     "coverage.capture": ("coverageMin", "ratio"),
     "resolver.latency": ("resolverLatencyP95", "ms"),
     "provider.fallback": ("fallbackRate", "ratio"),
-    "queue.failures": ("queueRecentFailed", "count"),
+    "queue.failures": ("queueNewFailed", "count"),
     "integrity.databases": ("integrityOk", "count"),
     "integrity.gazetteer": ("gazetteerPresent", "count"),
 }
@@ -352,7 +352,12 @@ def evaluation_check_body(check: dict, report: dict, history: list[dict]) -> str
     elif check_id.startswith("fuzzy."):
         examples = (details.get("fuzzy") or {}).get("failures") or []
     elif check_id.startswith("queue."):
-        examples = (details.get("queue") or {}).get("recentFailedExamples") or []
+        queue_details = details.get("queue") or {}
+        examples = (
+            queue_details.get("newFailedExamples")
+            or queue_details.get("recentFailedExamples")
+            or []
+        )
     if examples:
         lines.extend(["", "EXAMPLES"])
         for example in examples[:5]:

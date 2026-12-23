@@ -308,6 +308,32 @@ class SourceTests(unittest.TestCase):
 
 
 
+    def test_queue_fail_records_finished_at_only_for_terminal_failure(self):
+        queue = JobQueue(os.path.join(self.directory.name, "queue.db"))
+        retry_path = os.path.join(self.directory.name, "retry.mp3")
+        queue.enqueue(retry_path)
+        claimed = queue.claim()
+        self.assertFalse(queue.fail(int(claimed["id"]), "first", max_attempts=2))
+        with sqlite3.connect(queue.path) as connection:
+            row = connection.execute(
+                "SELECT status, finished_at FROM jobs WHERE id = ?",
+                (int(claimed["id"]),),
+            ).fetchone()
+        self.assertEqual(row[0], "PENDING")
+        self.assertIsNone(row[1])
+        claimed = queue.claim()
+        self.assertTrue(queue.fail(int(claimed["id"]), "final", max_attempts=2))
+        with sqlite3.connect(queue.path) as connection:
+            row = connection.execute(
+                "SELECT status, finished_at FROM jobs WHERE id = ?",
+                (int(claimed["id"]),),
+            ).fetchone()
+        self.assertEqual(row[0], "FAILED")
+        self.assertRegex(row[1], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+
+
 class GateConfigTests(unittest.TestCase):
     def test_gate_configs_are_identical(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

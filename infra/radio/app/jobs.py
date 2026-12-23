@@ -153,13 +153,18 @@ class JobQueue:
                 return True
             attempts = int(row["attempts"]) + 1
             status = "FAILED" if attempts >= max_attempts else "PENDING"
+            finished_at = (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                if status == "FAILED" else None
+            )
             conn.execute(
                 """
                 UPDATE jobs
-                SET status = ?, attempts = ?, error = ?, started_at = NULL
+                SET status = ?, attempts = ?, error = ?, started_at = NULL,
+                    finished_at = ?
                 WHERE id = ?
                 """,
-                (status, attempts, error[:2000], job_id),
+                (status, attempts, error[:2000], finished_at, job_id),
             )
             return status == "FAILED"
 

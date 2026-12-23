@@ -32,7 +32,8 @@ REPORT = {
         "coverageMin": 0.99,
         "resolverLatencyP95": 1200.0,
         "fallbackRate": 0.4,
-        "queueRecentFailed": 1,
+        "queueRecentFailed": 14,
+        "queueNewFailed": 2,
         "queueFailed": 229,
         "queuePending": 0,
         "queueDone": 20000,
@@ -63,6 +64,18 @@ REPORT = {
             "status": "warn",
             "detail": "4/10 fallback",
         },
+        {
+            "id": "queue.failures",
+            "area": "pipeline",
+            "label": "New queue failures",
+            "value": 2,
+            "unit": "count",
+            "baseline": 0,
+            "delta": 2,
+            "threshold": ">=1 warn, >=5 fail",
+            "status": "warn",
+            "detail": "new 2; total failed 229; recent 2d 14",
+        },
     ],
     "details": {
         "overrides": {"failures": []},
@@ -73,7 +86,18 @@ REPORT = {
             }],
         },
         "fuzzy": {"failures": []},
-        "queue": {"recentFailedExamples": []},
+        "queue": {
+            "recentFailedExamples": [{
+                "path": "/data/segments/old.mp3",
+                "error": "radio extract API rate limited",
+                "category": "rate_limit",
+            }],
+            "newFailedExamples": [{
+                "path": "/data/segments/new.mp3",
+                "error": "Invalid input shape: {1,80}",
+                "category": "asr_shape",
+            }],
+        },
     },
 }
 
@@ -200,6 +224,7 @@ class EvaluationUiTests(unittest.IsolatedAsyncioTestCase):
         cards = evaluation_cards_text(REPORT, HISTORY)
         self.assertIn("override 100.0%", cards)
         self.assertIn("fallback 40.0%", cards)
+        self.assertIn("failures 2 ▲2", cards)
         self.assertIn("coverage", cards)
         check_body = evaluation_check_body(
             REPORT["checks"][1],
@@ -210,9 +235,18 @@ class EvaluationUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("delta", check_body)
         self.assertIn("HISTORY", check_body)
         self.assertIn("TREND" if False else "trend", check_body.lower())
+        queue_body = evaluation_check_body(
+            REPORT["checks"][2],
+            REPORT,
+            HISTORY,
+        )
+        self.assertIn("CHECK queue.failures", queue_body)
+        self.assertIn("/data/segments/new.mp3", queue_body)
+        self.assertNotIn("/data/segments/old.mp3", queue_body)
         history_body = evaluation_history_body(HISTORY[1])
         self.assertIn("verdict", history_body)
         self.assertIn("overridePassRate", history_body)
+        self.assertIn("queueNewFailed", history_body)
 
     async def test_evaluation_tab_focus_detail_and_history(self):
         app = RadiotopApp(EvaluationClient(), refresh_seconds=999)

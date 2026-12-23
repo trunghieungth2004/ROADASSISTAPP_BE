@@ -61,8 +61,11 @@ Press `E` for the Evaluation tab (nightly read-only report): header verdict,
 age and check counts, KPI cards with baseline deltas and sparklines, checks
 table (`area`, `check`, current, baseline, delta, threshold, status), Enter for
 check detail/history and failing examples, and `h` to toggle the run-history
-table. The header shows `eval:` and the tab badge turns `WARN` when an available
-evaluation is stale, warn or fail; the job never publishes or mutates records.
+table. The `failures` card and queue check track new failures since the
+previous run; the check detail keeps the rolling two-day failure count,
+category breakdown and recent historical examples as context. The header shows
+`eval:` and the tab badge turns `WARN` when an available evaluation is stale,
+warn or fail; the job never publishes or mutates records.
 Press `I` for the pipeline dialog with path, schema/SpatiaLite versions, build
 and admin metadata, entry/road/component/intersection/POI/anchor/alias counts,
 resolver status, latency percentiles, compact retained-audio usage, worker

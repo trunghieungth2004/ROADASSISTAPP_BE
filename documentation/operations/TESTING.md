@@ -38,10 +38,12 @@ cd ../watch-tiles/tools/watchtop && ./run --help >/dev/null
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Pytest covers 327 radio tests (42 skipped) for queue UTC/expiry/batching,
-queue-DB coverage accounting including skipped/failed segments and transcript
-fallback, sherpa tiny-tail chunk merging and sub-0.5 s clip guarding, nightly
-evaluation snapshot/read-only/verdict/baseline regression tests, evaluation
+Pytest covers 333 radio tests (42 skipped) for queue UTC/expiry/batching and
+terminal-failure `finished_at`, queue-DB coverage accounting including
+skipped/failed segments and transcript fallback, sherpa tiny-tail chunk
+merging and sub-0.5 s clip guarding, nightly evaluation snapshot/read-only/
+verdict/baseline regression tests including new-versus-historical queue
+failure delta, failure categories and baseline skip, evaluation
 API/staleness/health-summary tests, worker publish filtering and music skip
 fail-open, music-gate `/score`
 cache/watchdog/freshness, gate regression fixtures, cluster diameter cap,
@@ -54,7 +56,8 @@ open/skip and circuit telemetry tests. The
 radiotop suite adds 47 client/UI tests including focus, Enter
 detail/dialogs, empty states, worker-music window errors, equal-height
 capture-exit rows, retention thresholds, Evaluation tab KPI/checks/detail/
-history/badge, provider Gemini circuit display and evaluation client auth.
+history/badge with new-failure cards and new-vs-historical examples, provider
+Gemini circuit display and evaluation client auth.
 The standalone fan suite adds 27 tests for curve
 steps, fixed/override modes, API validation, sysfs PWM, tach
 startup/recovery, fail-safe status, official Pi fan telemetry and fantop

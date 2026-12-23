@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +25,8 @@ class NightlyEvalTests(unittest.TestCase):
                 path TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                finished_at TEXT,
+                error TEXT,
                 source_id TEXT NOT NULL
             )
             """
@@ -80,6 +82,274 @@ class NightlyEvalTests(unittest.TestCase):
             }) + "\n")
         (runtime / "location-overrides.json").write_text("{}\n", encoding="utf-8")
         return directory, root
+
+    def _insert_failed(
+        self,
+        path: Path,
+        job_path: str,
+        error: str,
+        created_at: datetime,
+        finished_at: datetime | None = None,
+    ) -> None:
+        connection = sqlite3.connect(path)
+        connection.execute(
+            """
+            INSERT INTO jobs
+                (path, status, created_at, finished_at, error, source_id)
+            VALUES (?, 'FAILED', ?, ?, ?, 'voh3')
+            """,
+            (
+                job_path,
+                created_at.astimezone(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                (
+                    finished_at.astimezone(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
+                    if finished_at is not None else None
+                ),
+                error,
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+    def _write_baseline(
+        self,
+        history: Path,
+        generated_at: str,
+        queue_failed: int,
+        queue_new_failed: int | None = None,
+    ) -> None:
+        metrics = {
+            "queueFailed": queue_failed,
+            "queueRecentFailed": 15,
+        }
+        if queue_new_failed is not None:
+            metrics["queueNewFailed"] = queue_new_failed
+        history.write_text(
+            json.dumps({
+                "generatedAt": generated_at,
+                "verdict": "warn",
+                "metrics": metrics,
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    def _evaluate(self, root: Path, history: Path, runtime=None) -> dict:
+        with patch.object(
+            nightly_eval.eval_accuracy,
+            "evaluate_overrides",
+            return_value={
+                "overrides": 1,
+                "passed": 1,
+                "failed": 0,
+                "passRate": 1.0,
+                "failures": [],
+            },
+        ), patch.object(
+            nightly_eval.eval_accuracy,
+            "evaluate_archive",
+            return_value={
+                "totals": {
+                    "records": 10,
+                    "accepted": 9,
+                    "rejected": 1,
+                    "errors": 0,
+                    "acceptRate": 0.9,
+                },
+                "drift": {},
+            },
+        ), patch.object(
+            nightly_eval.eval_accuracy,
+            "evaluate_fuzzy",
+            return_value={
+                "samples": 60,
+                "top1Recall": 0.8,
+                "top5Recall": 0.9,
+                "latencyMsPerQuery": 1.2,
+                "failures": [],
+            },
+        ), patch.object(
+            nightly_eval,
+            "_snapshot_coverage",
+            return_value=[{
+                "id": "voh3",
+                "coverage": 0.99,
+                "maxGapSeconds": 0,
+                "segments": 1400,
+            }],
+        ):
+            return nightly_eval.build_report(
+                root,
+                days=2,
+                history_path=history,
+                runtime_dir=runtime,
+            )
+
+    def test_historical_queue_failures_do_not_warn_without_new_failures(self):
+        directory, root = self._root()
+        self.addCleanup(directory.cleanup)
+        runtime = root / "runtime"
+        history = runtime / "audit" / "eval-history.jsonl"
+        now = datetime.now(timezone.utc)
+        old_finish = now - timedelta(minutes=5)
+        previous = now - timedelta(minutes=1)
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-a.mp3",
+            "radio extract API rate limited",
+            old_finish,
+            old_finish,
+        )
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-b.mp3",
+            "Invalid input shape: {1,80}",
+            old_finish,
+            old_finish,
+        )
+        self._write_baseline(history, previous.isoformat(), 2, 0)
+        report = self._evaluate(root, history)
+        check = next(
+            item for item in report["checks"]
+            if item["id"] == "queue.failures"
+        )
+        self.assertEqual(check["status"], "pass")
+        self.assertEqual(check["value"], 0)
+        self.assertEqual(check["baseline"], 0)
+        self.assertEqual(check["label"], "New queue failures")
+        self.assertIn("new 0", check["detail"])
+        self.assertIn("total failed 2", check["detail"])
+        self.assertIn("recent 2d 2", check["detail"])
+        self.assertIn("asr_shape=1", check["detail"])
+        self.assertIn("rate_limit=1", check["detail"])
+        self.assertEqual(report["verdict"], "pass")
+
+    def test_new_queue_failures_warn_then_fail(self):
+        directory, root = self._root()
+        self.addCleanup(directory.cleanup)
+        runtime = root / "runtime"
+        history = runtime / "audit" / "eval-history.jsonl"
+        now = datetime.now(timezone.utc)
+        previous = now.replace(microsecond=0)
+        self._write_baseline(history, previous.isoformat(), 2, 0)
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-new.mp3",
+            "radio extract API returned 502: upstream",
+            now,
+            now,
+        )
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-new2.mp3",
+            "Invalid input shape: {1,39}",
+            now,
+            now,
+        )
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-new3.mp3",
+            "radio extract API returned 400: bad request",
+            now,
+            now,
+        )
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-new4.mp3",
+            "radio extract API rate limited",
+            now,
+            now,
+        )
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-new5.mp3",
+            "radio extract API returned 502: timeout",
+            now,
+            now,
+        )
+        report = self._evaluate(root, history)
+        check = next(
+            item for item in report["checks"]
+            if item["id"] == "queue.failures"
+        )
+        self.assertEqual(check["status"], "fail")
+        self.assertEqual(check["value"], 5)
+        self.assertIn("new 5", check["detail"])
+        self.assertIn("total failed 5", check["detail"])
+        examples = report["details"]["queue"]["newFailedExamples"]
+        self.assertEqual(len(examples), 5)
+        self.assertEqual(
+            {item["category"] for item in examples},
+            {"provider_5xx", "asr_shape", "validation_4xx", "rate_limit"},
+        )
+
+    def test_single_new_queue_failure_warns(self):
+        directory, root = self._root()
+        self.addCleanup(directory.cleanup)
+        runtime = root / "runtime"
+        history = runtime / "audit" / "eval-history.jsonl"
+        now = datetime.now(timezone.utc)
+        self._write_baseline(history, now.replace(microsecond=0).isoformat(), 2, 0)
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-new.mp3",
+            "radio extract API rate limited",
+            now,
+            now,
+        )
+        report = self._evaluate(root, history)
+        check = next(
+            item for item in report["checks"]
+            if item["id"] == "queue.failures"
+        )
+        self.assertEqual(check["status"], "warn")
+        self.assertEqual(check["value"], 1)
+        self.assertEqual(report["verdict"], "warn")
+
+    def test_no_baseline_skips_queue_failure_verdict(self):
+        directory, root = self._root()
+        self.addCleanup(directory.cleanup)
+        runtime = root / "runtime"
+        now = datetime.now(timezone.utc)
+        self._insert_failed(
+            runtime / "queue.db",
+            "/data/segments/segment-old.mp3",
+            "radio extract API returned 502: upstream",
+            now,
+            None,
+        )
+        report = self._evaluate(root, runtime / "audit" / "missing.jsonl")
+        check = next(
+            item for item in report["checks"]
+            if item["id"] == "queue.failures"
+        )
+        self.assertEqual(check["status"], "skip")
+        self.assertEqual(check["threshold"], "baseline run")
+        self.assertIn("baseline established", check["detail"])
+        self.assertIn("recent 2d 1", check["detail"])
+        self.assertEqual(report["verdict"], "pass")
+
+    def test_failure_categories(self):
+        cases = {
+            "Non-zero status code ... Invalid input shape: {1,80}": "asr_shape",
+            "[mp3] Invalid frame size (288): Could not seek": "audio_decode",
+            "radio extract API rate limited": "rate_limit",
+            "radio extract API returned 429: quota": "rate_limit",
+            "radio extract API returned 400: bad request": "validation_4xx",
+            "radio extract API returned 502: bad gateway": "provider_5xx",
+            "Cloudflare request failed": "provider_5xx",
+            "The operation was aborted due to timeout": "provider_timeout",
+            "unexpected failure": "other",
+        }
+        for error, category in cases.items():
+            self.assertEqual(
+                nightly_eval.failure_category(error),
+                category,
+                error,
+            )
 
     def test_build_report_pass_baseline_and_fail_regression(self):
         directory, root = self._root()

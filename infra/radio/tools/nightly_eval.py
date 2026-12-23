@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -201,16 +202,58 @@ def _snapshot_coverage(
     return sources
 
 
-def _queue_metrics(snapshot: Path, since: datetime) -> dict:
+FAILURE_CATEGORIES = (
+    "asr_shape",
+    "audio_decode",
+    "rate_limit",
+    "validation_4xx",
+    "provider_timeout",
+    "provider_5xx",
+    "other",
+)
+
+
+def failure_category(error) -> str:
+    text = str(error or "").lower()
+    if "invalid input shape" in text:
+        return "asr_shape"
+    if "invalid frame size" in text or "could not seek" in text:
+        return "audio_decode"
+    if "rate limit" in text or "too many requests" in text or re.search(r"\b429\b", text):
+        return "rate_limit"
+    if re.search(r"\b4\d\d\b", text) and (
+        "returned" in text or "statuscode" in text or "error" in text
+    ):
+        return "validation_4xx"
+    if re.search(r"\b5\d\d\b", text) or "request failed" in text:
+        return "provider_5xx"
+    if "timed out" in text or "timeout" in text:
+        return "provider_timeout"
+    return "other"
+
+
+def _queue_metrics(
+    snapshot: Path,
+    since: datetime,
+    previous_generated_at: str | None = None,
+) -> dict:
     path = snapshot / "queue.db"
     result = {
         "counts": {},
         "recentFailed": 0,
+        "recentFailedByCategory": {},
         "recentFailedExamples": [],
+        "newFailedByTimestamp": 0,
+        "newFailedByCategory": {},
+        "newFailedExamples": [],
         "oldestPending": None,
     }
     if not path.is_file():
         return result
+    previous = (
+        coverage.moment(previous_generated_at)
+        if previous_generated_at else None
+    )
     try:
         connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
         connection.row_factory = sqlite3.Row
@@ -219,30 +262,42 @@ def _queue_metrics(snapshot: Path, since: datetime) -> dict:
                 "SELECT status, COUNT(*) AS total FROM jobs GROUP BY status"
             ):
                 result["counts"][str(row["status"])] = int(row["total"])
-            cutoff = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            result["recentFailed"] = int(connection.execute(
-                """
-                SELECT COUNT(*) AS total
-                FROM jobs
-                WHERE status = 'FAILED' AND created_at >= ?
-                """,
-                (cutoff,),
-            ).fetchone()["total"])
             for row in connection.execute(
                 """
-                SELECT path, error, created_at
+                SELECT path, error, created_at, finished_at
                 FROM jobs
-                WHERE status = 'FAILED' AND created_at >= ?
+                WHERE status = 'FAILED'
                 ORDER BY id DESC
-                LIMIT 5
-                """,
-                (cutoff,),
+                """
             ):
-                result["recentFailedExamples"].append({
-                    "path": row["path"],
-                    "error": row["error"],
-                    "createdAt": row["created_at"],
-                })
+                error = str(row["error"] or "")
+                category = failure_category(error)
+                created = coverage.moment(row["created_at"])
+                if created is not None and created >= since:
+                    result["recentFailed"] += 1
+                    categories = result["recentFailedByCategory"]
+                    categories[category] = categories.get(category, 0) + 1
+                    if len(result["recentFailedExamples"]) < 5:
+                        result["recentFailedExamples"].append({
+                            "path": row["path"],
+                            "error": error[:300],
+                            "category": category,
+                            "createdAt": row["created_at"],
+                            "finishedAt": row["finished_at"],
+                        })
+                finished = coverage.moment(row["finished_at"])
+                if previous is not None and finished is not None and finished >= previous:
+                    result["newFailedByTimestamp"] += 1
+                    new_categories = result["newFailedByCategory"]
+                    new_categories[category] = new_categories.get(category, 0) + 1
+                    if len(result["newFailedExamples"]) < 5:
+                        result["newFailedExamples"].append({
+                            "path": row["path"],
+                            "error": error[:300],
+                            "category": category,
+                            "createdAt": row["created_at"],
+                            "finishedAt": row["finished_at"],
+                        })
             pending = connection.execute(
                 """
                 SELECT created_at
@@ -259,7 +314,6 @@ def _queue_metrics(snapshot: Path, since: datetime) -> dict:
     except sqlite3.Error as error:
         result["error"] = str(error)
     return result
-
 
 def _incident_metrics(snapshot: Path, since: datetime) -> dict:
     records = _load_ledger(snapshot / "incidents.jsonl")
@@ -374,6 +428,7 @@ def evaluate_snapshot(
     fuzzy_samples: int,
     archive_limit: int,
     baseline: dict,
+    previous_generated_at: str | None = None,
 ) -> dict:
     zone = coverage.local_zone(timezone_name)
     now = datetime.now(timezone.utc)
@@ -408,7 +463,7 @@ def evaluate_snapshot(
             "error": "gazetteer database not found",
         }
     coverage_sources = _snapshot_coverage(root, snapshot, days, timezone_name)
-    queue = _queue_metrics(snapshot, since)
+    queue = _queue_metrics(snapshot, since, previous_generated_at)
     incidents = _incident_metrics(snapshot, since)
     integrity = {
         "radio.db": _integrity_check(snapshot / "radio.db"),
@@ -435,6 +490,24 @@ def evaluate_snapshot(
     fuzzy_top1 = float(fuzzy.get("top1Recall") or 0.0)
     fuzzy_top5 = float(fuzzy.get("top5Recall") or 0.0)
     fallback_warn, fallback_fail = _fallback_thresholds()
+    failed_total = int(queue["counts"].get("FAILED", 0))
+    baseline_failed = baseline.get("queueFailed")
+    baseline_failed_known = (
+        isinstance(baseline_failed, (int, float))
+        and not isinstance(baseline_failed, bool)
+    )
+    timestamped_new = int(queue.get("newFailedByTimestamp") or 0)
+    queue_baseline_supported = (
+        baseline_failed_known or previous_generated_at is not None
+    )
+    total_delta = (
+        max(0, failed_total - int(baseline_failed))
+        if baseline_failed_known else 0
+    )
+    if queue_baseline_supported:
+        new_failed = max(total_delta, timestamped_new)
+    else:
+        new_failed = 0
     metrics = {
         "overridePassRate": float(overrides.get("passRate") or 0.0),
         "overrideFailed": int(overrides.get("failed") or 0),
@@ -445,7 +518,8 @@ def evaluate_snapshot(
         "fuzzyTop1Recall": fuzzy_top1,
         "fuzzyTop5Recall": fuzzy_top5,
         "coverageMin": round(coverage_min, 4),
-        "queueFailed": int(queue["counts"].get("FAILED", 0)),
+        "queueFailed": failed_total,
+        "queueNewFailed": int(new_failed),
         "queuePending": int(queue["counts"].get("PENDING", 0)),
         "queueDone": int(queue["counts"].get("DONE", 0)),
         "queueSkipped": int(queue["counts"].get("SKIPPED", 0)),
@@ -653,30 +727,61 @@ def evaluate_snapshot(
         "ratio",
     ))
     recent_failed = int(queue.get("recentFailed") or 0)
-    if recent_failed >= 20:
-        queue_status = "fail"
-    elif recent_failed >= 5:
-        queue_status = "warn"
+    recent_breakdown = ", ".join(
+        f"{name}={count}"
+        for name, count in sorted(
+            (queue.get("recentFailedByCategory") or {}).items()
+        )
+    )
+    if not queue_baseline_supported:
+        queue_status = "skip"
+        queue_threshold = "baseline run"
+        queue_baseline = None
+        queue_detail = (
+            f"baseline established; new {new_failed} "
+            f"(total failed {failed_total}, recent 2d {recent_failed}"
+            + (f": {recent_breakdown}" if recent_breakdown else "")
+            + f"), pending {metrics['queuePending']}, "
+            f"done {metrics['queueDone']}, skipped {metrics['queueSkipped']}"
+        )
     else:
-        queue_status = "pass"
-    checks.append(_make_check(
-        "queue.failures",
-        "pipeline",
-        "Recent queue failures",
-        recent_failed,
-        baseline.get("queueRecentFailed"),
-        ">=5 warn, >=20 fail",
-        queue_status,
-        (
-            f"total failed {metrics['queueFailed']}, pending {metrics['queuePending']}, "
+        if new_failed >= 5:
+            queue_status = "fail"
+        elif new_failed >= 1:
+            queue_status = "warn"
+        else:
+            queue_status = "pass"
+        queue_threshold = ">=1 warn, >=5 fail"
+        baseline_new = baseline.get("queueNewFailed")
+        queue_baseline = (
+            int(baseline_new)
+            if isinstance(baseline_new, (int, float))
+            and not isinstance(baseline_new, bool)
+            else 0
+        )
+        queue_detail = (
+            f"new {new_failed} (total failed {failed_total}); "
+            f"recent 2d {recent_failed}"
+            + (f": {recent_breakdown}" if recent_breakdown else "")
+            + f"; pending {metrics['queuePending']}, "
             f"done {metrics['queueDone']}, skipped {metrics['queueSkipped']}"
             + (
                 f", oldest pending {queue.get('oldestPending')}"
                 if queue.get("oldestPending") else ""
             )
-        ),
+        )
+    checks.append(_make_check(
+        "queue.failures",
+        "pipeline",
+        "New queue failures",
+        new_failed,
+        queue_baseline,
+        queue_threshold,
+        queue_status,
+        queue_detail,
         "count",
     ))
+
     passed = sum(1 for check in checks if check["status"] == "pass")
     warned = sum(1 for check in checks if check["status"] == "warn")
     failed = sum(1 for check in checks if check["status"] == "fail")
@@ -733,9 +838,14 @@ def build_report(
         audit_dir / "eval-history.jsonl"
     )
     previous = load_history(history)
+    previous_entry = previous[-1] if previous else {}
     baseline = (
-        previous[-1].get("metrics") or {}
-        if previous else {}
+        previous_entry.get("metrics") or {}
+        if isinstance(previous_entry, dict) else {}
+    )
+    previous_generated_at = (
+        previous_entry.get("generatedAt")
+        if isinstance(previous_entry, dict) else None
     )
     started = time.monotonic()
     snapshot_path = Path(tempfile.mkdtemp(
@@ -759,6 +869,7 @@ def build_report(
             max(1, fuzzy_samples),
             max(0, archive_limit),
             baseline,
+            previous_generated_at,
         )
     finally:
         shutil.rmtree(snapshot_path, ignore_errors=True)

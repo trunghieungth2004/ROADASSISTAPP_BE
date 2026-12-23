@@ -81,11 +81,16 @@ On the production Pi, `radio-eval.timer` is installed in user scope
 `systemctl --user list-timers radio-eval.timer`; its wrapper
 `tools/nightly_eval.sh` runs inside the radio container, which bundles
 `mod_spatialite`. The root installer ships the equivalent system-scope unit.
-The first production run completed in about 14 minutes (420 fuzzy samples and
-2,868 archive records), finishing before the 03:10 backup: 8/9 checks passed
-with one `WARN` for 15 recent queue failures in the two-day window; overrides
-were 81/81, fuzzy top-1 89.5%, coverage 97.9/98.3%, fallback 21.7%, resolver
-p95 4,813 ms and DB/gazetteer integrity passed.
+The initial pre-fix production run completed in about 14 minutes (420 fuzzy
+samples and 2,868 archive records), finishing before the 03:10 backup: 8/9
+checks passed with one `WARN` for 15 historical queue failures in the
+two-day window; overrides were 81/81, fuzzy top-1 89.5%, coverage
+97.9/98.3%, fallback 21.7%, resolver p95 4,813 ms and DB/gazetteer integrity
+passed. The `queue.failures` check now gates on **new failures since the
+previous run** (`finished_at` plus failed-total delta): 0 passes, 1–4 warns,
+>=5 fails; the rolling two-day count and its category breakdown remain
+visible as context, and a baseline-less first run is skipped rather than
+warning on legacy failures.
 
 Gazetteer sync is installed only when `RADIO_GAZETTEER_SYNC=on` (or when the
 standalone installer is run). Confirm the timer is active, the current version
@@ -95,7 +100,9 @@ SHA-256, counts, and SpatiaLite/schema versions. `GET /health` reports the
 resolver pipeline (`pipeline: "spatialite"`, format, path, schema, counts) and
 the last resolver engine/status. `radiotop` shows `geo:SPATIALITE` and
 `res:SPATIALITE`; `P` shows provider latency/error/fallback detail plus Gemini
-circuit state/retries, `I` shows
+circuit state/retries, the Evaluation tab `failures` card and check detail
+show new failures since the previous run with the two-day historical category
+breakdown as context, `I` shows
 full pipeline/gazetteer details including schema/POI/intersection counts,
 resolver latency, compact retained-audio usage, worker music window errors and
 per-source ingest exits/stalls/reasons, and `S` edits the bounded audio
